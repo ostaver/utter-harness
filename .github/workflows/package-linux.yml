@@ -1,0 +1,65 @@
+name: Package Linux
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libx11-xcb-dev \
+            libvulkan-dev \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Inspect GPUI features
+        run: cargo +stable tree --locked -e features -i gpui_platform
+
+      - name: Test with an isolated profile
+        run: |
+          tmp="$(mktemp -d "$RUNNER_TEMP/utter-tests.XXXXXX")"
+          export TMPDIR="$tmp"
+          export UTTER_STATE_DIR="$tmp/state"
+          export UTTER_ENV_FILE="$tmp/missing.env"
+          mkdir "$UTTER_STATE_DIR"
+          unset API_KEY ABL_API_KEY SUBQ_API_KEY TAVILY_API_KEY
+          cargo +stable test --locked
+
+      - name: Build release binary
+        run: cargo +stable build --release --locked
+
+      - name: Package .tar.gz and checksums
+        run: |
+          bash scripts/package-linux.sh \
+            --bin target/release/utter-harness \
+            --out dist \
+            --arch x86_64
+
+      - name: Upload Linux package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: utter-harness-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30

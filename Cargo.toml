@@ -40,6 +40,9 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { version = "0.3", features = ["font-kit"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

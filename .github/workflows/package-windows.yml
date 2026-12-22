@@ -1,0 +1,36 @@
+name: Package Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build release binary
+        run: cargo +stable build --release --locked
+
+      - name: Package .zip and checksums
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 `
+            -Exe target/release/utter-harness.exe `
+            -Out dist
+
+      - name: Upload Windows package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: utter-harness-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
