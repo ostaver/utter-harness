@@ -1306,8 +1306,16 @@ mod tests {
             e.decide("read_file", &json!({"path": inside.to_string_lossy()})),
             Decision::Ask
         );
+        #[cfg(windows)]
+        let outside = "C:\\Windows\\win.ini";
+        #[cfg(not(windows))]
+        let outside = "/etc/hosts";
         assert_eq!(
-            e.decide("read_file", &json!({"path": "C:\\Windows\\win.ini"})),
+            e.decide("read_file", &json!({"path": outside})),
+            Decision::Deny
+        );
+        assert_eq!(
+            e.decide("read_file", &json!({"path": "../outside-utter-escape.txt"})),
             Decision::Deny
         );
     }

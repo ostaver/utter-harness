@@ -1813,9 +1813,14 @@ fn test_security_and_edge_case_regressions() {
     use serde_json::json;
     use std::collections::HashMap;
 
-    // 1. Windows reserved filenames
-    assert_eq!(sanitize_filename("CON.html").as_deref(), Some("_CON.html"));
-    assert_eq!(sanitize_filename("nul").as_deref(), Some("_nul"));
+    // 1. Windows reserved filenames (DOS device names are Windows-only; Unix allows e.g. aux.rs)
+    if cfg!(windows) {
+        assert_eq!(sanitize_filename("CON.html").as_deref(), Some("_CON.html"));
+        assert_eq!(sanitize_filename("nul").as_deref(), Some("_nul"));
+    } else {
+        assert_eq!(sanitize_filename("CON.html").as_deref(), Some("CON.html"));
+        assert_eq!(sanitize_filename("nul").as_deref(), Some("nul"));
+    }
 
     // 2. Title preserves snake_case and capitalizes Cyrillic
     assert_eq!(
