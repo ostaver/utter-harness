@@ -1,0 +1,53 @@
+# Tool harness
+
+[UI driver](../src/ui/harness.rs) → [permissions](../src/harness/permission.rs) → [registry](../src/harness/registry.rs). See [Security](SECURITY.md) for privacy and recovery.
+
+## One assistant turn
+
+When tools are available, Utter asks the model for brief progress updates on multi-step tasks. These appear alongside the actual operations in the [work timeline](FRONTEND.md#frames-and-tasks). Updates depend on the provider; the app does not invent commentary when the model sends only tool calls.
+
+Only requests that offered tools can start a tool round. Turning the harness on during a tools-off reply cannot authorize calls from that reply. Turning it off prevents pending calls from starting.
+
+`run_tool_round` serializes calls under the shared tool lock. Each `Role::Tool` card pairs by `tool_call_id`. Send `content` verbatim to the model; keep summary, diff and backup metadata on `ToolInfo`.
+
+1. Verify the tool exists in the shared registry, require a JSON object, canonicalize arguments and decide (rejecting unknown tools before opening the Approval Modal). For `Ask`, build the preview and unified diff (including `write_file` overwrites) off-thread via `spawn_blocking`, showing the full command and timeout or write/edit payload and replacement scope, capped at 400 diff lines with Show all / Show less, Jump to chat and Copy controls. No answer in 45 s means deny.
+2. Before granting or dispatching, require the same live, uncancelled run, enabled harness, identical re-canonicalized arguments and unchanged decision. Execute via Tokio `spawn_blocking`; discard stale results.
+3. Stop synthesizes cancelled replies for missing IDs. [Pairing repair](../src/compaction.rs) removes duplicates. Keep the provider `Route` across rounds. Count tool batches since the last user message, not calls. At the configured limit (default 25, range 1–50), request one final tools-disabled synthesis.
+
+## Permission order
+
+Persist `raw_roots()` even when offline (Settings → Agent Harness marks unresolvable roots `(offline)`, shows Allow/Deny/Ask rule badges and lets you remove individual session rules); authorize only against canonical `roots()`. Relative paths and omitted optional paths or `cwd` use the first root. Resolve existing parents for new paths; fail closed on dangling links. On Windows, `is_reparse_or_symlink` rejects name-surrogate reparse points (`IsReparseTagNameSurrogate`), allowing OneDrive/CompactOS/ProjFS workspaces while blocking symlinks and junctions. Reject NUL everywhere; Windows also rejects drive-relative paths, alternate streams, trailing dots/spaces and DOS devices.
+
+1. Invalid or escaped targets and any matching `Deny` win.
+2. Guarded shell syntax or destructive commands force `Ask` even over `Allow`. Test wrappers, quoted programs, nested shells and path-qualified executables. Normalize the program token without losing flags; don't treat quoted data as commands. This is a heuristic, **not a sandbox**: only `cwd` is confined, not command effects.
+3. Otherwise maximize `2 × non-* characters + exact-tool bonus (1)`. `Ask` wins ties and is the default. Match canonical paths or trimmed commands. Windows folds case for paths and shell denies.
+
+Once creates no rule. Session is in memory; Always persists. Never grant a primary value containing `*` or a guarded command (`PermissionEngine::can_grant`); the Approval Modal hides Session/Always buttons when ungrantable. `bash` grants are session-only, bound to exact trimmed command and canonical directory.
+
+## Execution limits
+
+[Readers](../src/harness/fs_read.rs) and [shell](../src/harness/shell.rs) truncate output at 24,000 characters.
+
+| Tool | Behavior and bounds |
+| --- | --- |
+| `read_file` | Numbered lines, 1-based offset, limit 1–5,000. Seek 64 MiB, line buffer 1 MiB, slice budget 512 KiB. |
+| `list_dir` | Scan 5,000 entries, return 500; mark links without following. |
+| `glob` | Recursive path pattern pruned to literal directory prefixes, 500 matches. Both recursive walkers skip links/name-surrogate reparse points and stop beyond depth 12. |
+| `grep` | Streamed regex, optional case folding, 500 hits; single-open binary skip, skips common build/dependency dirs, searches first 256 KiB of up to 2,000 files and centers long-line excerpts at 400 chars. |
+| `edit` | Unique literal replacement unless `replace_all`. Both writers verify identity and `ctx.roots` before reading and require existing text to be strict UTF-8 without NUL; input file and result each ≤2 MiB. |
+| `write_file` | Create or replace whole file (attaching unified diffs for both); identical content skips writing. |
+| `bash` | `timeout_s` 1–300; drain both pipes concurrently, retain 2 MiB each (preserving partial buffered output on timeout), wait ≤5 s per pipe. |
+
+Cancellation and deadlines are cooperative across every built-in tool. Context deadline uses the larger of configured and requested timeouts; shell also enforces its own requested or default timeout. Readers and walkers return a timed-out error instead of partial results. Writers check before backup and every rename attempt; an already-started atomic rename is allowed to finish rather than risking a partial target. Strip provider keys and `UTTER_ENV_FILE`. Prefer system PowerShell on Windows (preserving native `$LASTEXITCODE`, with Job Object and `taskkill` fallback on both abnormal and normal exit) or `/bin/sh -c` on Unix (own process group; on macOS, append existing standard user tool directories like Homebrew and Cargo to `PATH` when absent from a `.app` bundle environment without overriding system directories). Kill the tree on timeout, cancellation, **and normal shell exit** so background descendants cannot survive a completed tool call or hold its pipes open. Unix cleanup is best-effort after the child is reaped; the small PGID-reuse window is an OS limitation, not a sandbox guarantee.
+
+Readers, recursive walkers, grep files, and shell `cwd` re-resolve the target and its ancestors on the blocking worker immediately before I/O/spawn. The roots captured at approval remain authoritative; a root or parent swapped to a link outside them fails closed. These checks narrow TOCTOU races but do not turn a trusted folder into a sandbox.
+
+## Writes and restore
+
+[Writers](../src/harness/fs_write.rs) verify canonical identity and captured `ctx.roots` before initial reads, and recheck canonical identity and the exact approved content hash before backup and atomic rename; new-file writes also reject a target that appears meanwhile. Parent chains are verified before temp-file creation. Edits and overwrites attempt raw backups under `data_dir()/backups` (five per target, 128 files/64 MiB globally); record the post-write SHA-256 with the backup. The final check-to-rename interval remains a small OS-level race, so approval still requires reviewing the target and diff.
+
+Restore requires a target-bound backup, trusted target and no `write_file` denial. Review changed, missing or unverified targets and failed or oversized (>8 MiB) safety copies. Protect the selected backup from rotation. Bind consent to both paths and hashes; revalidate before every rename attempt.
+
+## Adding a tool
+
+Implement `Tool` and register in `default_registry()`. Validate arguments, bound I/O and poll both cancellation and the context deadline. Update path resolution, rule matching, approval preview and tool summary. Test success, escapes, denial, cancellation and limits beside the implementation. Run `cargo test --locked harness` in the [isolated environment](DEVELOPMENT.md).

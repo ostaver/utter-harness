@@ -1,0 +1,21 @@
+//! Embeds the app icon and version metadata into the Windows executable.
+
+fn main() {
+    // Re-run when the icon changes.
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=build.rs");
+    // winresource copies the package version into FileVersion/ProductVersion.
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/icon.ico");
+        res.set(
+            "FileDescription",
+            "Utter Harness — native AI chat & agent harness",
+        );
+        res.set("ProductName", "Utter Harness");
+        res.set("LegalCopyright", "© OSTAVER");
+        res.compile()
+            .unwrap_or_else(|e| panic!("failed to embed Windows resources: {e}"));
+    }
+}

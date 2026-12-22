@@ -1,0 +1,1359 @@
+//! English copy and its stable DevTerms message keys.
+
+use crate::models::{AgentPhase, ResponseSuggestion, SuggestionKind};
+use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, fmt};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Language {
+    DevTerms,
+    #[default]
+    #[serde(other)]
+    English,
+}
+
+// Static labels select a compiled string without allocating. Keys are independent
+// of English wording, Rust names, and GPUI control IDs.
+macro_rules! term {
+    ($language:expr, $key:literal, $english:literal $(,)?) => {
+        match $language {
+            $crate::app_text::Language::English => $english,
+            $crate::app_text::Language::DevTerms => concat!("⟦", $key, "⟧"),
+        }
+    };
+}
+pub(crate) use term;
+
+// Keep live arguments readable in DevTerms (paths, counts and provider errors,
+// for example) while identifying each named placeholder.
+macro_rules! phrase {
+    ($language:expr, $key:literal, $english:literal, $($arg:ident),+ $(,)?) => {
+        match $language {
+            Language::English => format!($english, $($arg = $arg),+),
+            Language::DevTerms => format!(
+                concat!("⟦", $key, $(" · {{", stringify!($arg), "}}={", stringify!($arg), "}",)+ "⟧"),
+                $($arg = $arg),+
+            ),
+        }
+    };
+}
+
+macro_rules! labels {
+    ($($name:ident => $key:literal, $english:literal;)*) => {
+        impl Language {
+            $(pub fn $name(self) -> &'static str { term!(self, $key, $english) })*
+        }
+    };
+}
+
+#[derive(Debug, Clone)]
+pub struct StarterSuggestionCopy {
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub subtitle: &'static str,
+    pub prompt: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct FormattedResponseSuggestion {
+    pub title: String,
+    pub description: String,
+    pub primary_label: String,
+    pub once_label: String,
+}
+
+labels! {
+    profile_locked => "profile.locked", "Another instance of Utter Harness is already using this profile. Close it and try again.";
+    profile_access_denied => "profile.access_denied", "Utter does not have permission to access this profile folder. Check folder and process permissions, or set UTTER_STATE_DIR to a writable folder.";
+    profile_open_failed => "profile.open_failed", "Utter could not open this profile folder. Check the path and disk access, or set UTTER_STATE_DIR to another folder.";
+    retry_answer => "retry.answer", "Retry";
+    continue_answer => "chat.continue_answer", "Continue";
+    answer_interrupted => "answer.interrupted", "Answer interrupted.";
+    import_chats_changed => "import.chats_changed", "Chats changed during backup. Nothing imported. Try again when replies have finished.";
+    toast_compact_no_savings => "toast.compact_no_savings", "The summary would not save space. Chat context is unchanged.";
+    book_index_failed => "book.index_failed", "Indexing failed. Retry in Book Index.";
+    unreadable_chat => "unreadable.chat", "Some chats could not be read. Their files were preserved.";
+    response_too_large => "response.too_large", "The response exceeded the 32 MiB streaming limit.";
+    request_too_large => "request.too_large", "The request exceeded the 48 MiB safety limit. Remove large images or attachments and try again.";
+    attachment_image_limit => "attachment.image_limit", "Images exceed the 24 MiB aggregate limit. Smaller images were kept; remove some and try again.";
+    book_images_omitted => "book.images_omitted", "Book Study includes document text but omits image payloads in this turn.";
+    credentials_unavailable => "credentials.unavailable", "Saved keys could not be read. Key changes cannot be saved until you restart and restore access.";
+    save_failed => "save.failed", "Could not save changes. Check disk space and folder access.";
+    reenter_key => "reenter.key", "Provider changed. Re-enter its key to authorize this address.";
+    new_chat => "chat.new", "New chat";
+    search_chats_placeholder => "sidebar.search", "Search chats…";
+    search_chats => "sidebar.search_open", "Search chats";
+    close_search => "sidebar.search_close", "Close search";
+    clear_search => "sidebar.search_clear", "Clear search";
+    collapse_sidebar => "sidebar.collapse", "Collapse sidebar";
+    expand_sidebar => "sidebar.expand", "Expand sidebar";
+    switch_light => "theme.switch_light", "Switch to light theme";
+    switch_dark => "theme.switch_dark", "Switch to dark theme";
+    rename_chat => "chat.rename", "Rename chat";
+    delete_chat => "chat.delete", "Delete chat";
+    close_tab => "tab.close", "Close tab";
+    close_panel => "panel.close", "Close panel";
+    recent => "recent", "Recent";
+    no_conversations => "no.conversations", "No conversations yet.";
+    no_matching_conversations => "no.matching_conversations", "No matching conversations.";
+    status_ready => "status.ready", "Ready";
+    status_stopped => "status.stopped", "Stopped";
+    status_generating => "status.generating", "Generating…";
+    provider_key_missing => "provider.key_missing", "Set the provider API key in Settings or in .env.";
+    chatgpt_sign_in_required => "chatgpt.sign_in_required", "Sign in with ChatGPT or switch to an API key in Settings → Providers.";
+    chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT plan usage limit reached. Try again later, adjust your app limit in ChatGPT settings, or switch to an API key.";
+    chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for plan sharing, or permission was revoked. Re-sign in or switch to an API key in Settings → Providers.";
+    chatgpt_mode => "provider.mode.chatgpt", "ChatGPT";
+    api_key_mode => "provider.mode.api_key", "API Key";
+    provider_connection => "provider.connection", "Connection";
+    chatgpt_sign_in_btn => "chatgpt.sign_in", "Sign in with ChatGPT";
+    chatgpt_signing_in => "chatgpt.signing_in", "Waiting for sign-in in your browser…";
+    chatgpt_sign_out_btn => "chatgpt.sign_out", "Sign out";
+    chatgpt_connected => "chatgpt.connected", "Connected with ChatGPT plan";
+    chatgpt_plan_hint => "chatgpt.plan_hint", "Uses your ChatGPT Plus or Pro plan directly — no API key needed. Tokens stay encrypted on this computer.";
+    chatgpt_not_signed_in => "chatgpt.not_signed_in", "Not signed in yet. You can connect now or later in Settings.";
+    chatgpt_toast_signed_in => "chatgpt.toast.signed_in", "Signed in with ChatGPT.";
+    chatgpt_toast_signed_out => "chatgpt.toast.signed_out", "Signed out of ChatGPT.";
+    chatgpt_open_browser_again => "chatgpt.open_browser", "Open browser";
+    provider_presets => "provider.presets", "Presets";
+    provider_request_failed => "provider.request_failed", "Could not reach the provider. Check the address and your connection.";
+    connection_timeout => "connection.timeout", "Timed out connecting to the provider.";
+    stream_idle_timeout => "stream.idle_timeout", "The provider stopped sending data and the connection timed out.";
+    completion_timeout => "completion.timeout", "The response exceeded the request time limit.";
+    response_unreadable => "response.unreadable", "Could not read the provider’s response.";
+    stream_malformed => "stream.malformed", "The provider sent invalid response data.";
+    stream_interrupted => "stream.interrupted", "The connection closed before the response was complete.";
+    stream_event_too_large => "stream.event_too_large", "A response event exceeded the 4 MiB limit.";
+    stream_token_limit => "stream.token_limit", "The model reached its token limit.";
+    stream_filtered => "stream.filtered", "The provider’s content filter stopped the response.";
+    stream_unfinished_tools => "stream.unfinished_tools", "The model sent incomplete or invalid tool calls. No tools were run.";
+    status_compacting => "status.compacting", "Compacting…";
+    settings => "settings.title", "Settings";
+    session_details => "session.details", "Session Details";
+    model => "model", "Model";
+    context_window => "context.window", "Context window";
+    context_used => "context.used", "Context used";
+    context_remaining => "context.remaining", "Context remaining";
+    session_tokens => "session.tokens", "Reported tokens";
+    cached_input => "session.cached_input", "Cached input tokens";
+    uncached_input => "session.uncached_input", "Uncached input tokens";
+    unclassified_input => "session.unclassified_input", "Input without cache data";
+    prediction_tokens => "session.prediction_tokens", "Prediction tokens";
+    prediction_requests => "session.prediction_requests", "Prediction requests";
+    messages => "messages", "Messages";
+    reasoning_effort => "reasoning.effort", "Reasoning effort";
+    starting_context => "starting.context", "Starting context";
+    default_utter => "default.utter", "Default (Utter)";
+    none_system_prompt => "none.system_prompt", "None (no system prompt)";
+    unavailable => "unavailable", "Unavailable";
+    tokens_unit => "tokens.unit", "tokens";
+    settings_theme => "settings.theme", "Theme";
+    theme_light => "theme.light", "Light";
+    theme_dark => "theme.dark", "Dark";
+    theme_midnight => "theme.midnight", "Midnight";
+    theme_auto => "theme.auto", "Auto";
+    settings_contrast => "settings.contrast", "Contrast";
+    contrast_off => "contrast.off", "Off";
+    contrast_on => "contrast.on", "On";
+    settings_send_on_enter => "settings.send_on_enter", "Send on Enter";
+    settings_predictions => "settings.predictions", "Predict my next message";
+    settings_predictions_hint => "settings.predictions.hint", "After a reply, Utter sends the conversation to the same model again for a suggestion. Your provider may charge for this extra request.";
+    settings_prediction_alternatives => "settings.predictions.alternatives", "Suggest up to four messages";
+    settings_prediction_timeout => "settings.predictions.timeout", "Prediction timeout (ms)";
+    tab_new_chat => "tab.new_chat", "New chat";
+    command_new_desc => "command.new_desc", "Start a fresh chat in a new tab";
+    command_export_desc => "command.export_desc", "Save this chat as a Markdown file";
+    command_theme_desc => "command.theme_desc", "Switch theme: light, dark, midnight, auto";
+    command_rename_desc => "command.rename_desc", "Rename this chat: /rename <title>";
+    command_stats_desc => "command.stats_desc", "Show chat and prediction usage";
+    reasoning_auto => "effort.auto", "Auto";
+    reasoning_low => "effort.low", "Low";
+    reasoning_med => "effort.medium", "Med";
+    reasoning_high => "effort.high", "High";
+    reasoning_max => "effort.max", "Max";
+    temperature => "temperature", "Temperature";
+    system_prompt => "system.prompt", "System prompt";
+    system_prompt_placeholder => "system.prompt_placeholder", "Leave empty to use Utter’s default prompt…";
+    changes_next_message => "changes.next_message", "Changes apply to the next message.";
+    reset_defaults => "reset.defaults", "Reset defaults";
+    export_all => "export.all", "Export all";
+    import_btn => "import.btn", "Import";
+    import_conflict_title => "import.conflict_title", "Resolve import conflicts";
+    import_keep_newer => "import.keep_newer", "Keep newer";
+    import_replace_all => "import.replace_all", "Replace matches";
+    settings_tab_general => "tab.general", "General";
+    settings_tab_model => "tab.model", "Model";
+    settings_tab_harness => "tab.harness", "Harness";
+    settings_tab_providers => "tab.providers", "Providers";
+    settings_reset_confirm => "settings.reset_confirm", "Confirm reset";
+    settings_reset_cancel => "settings.reset_cancel", "Cancel";
+    empty_title => "empty.title", "Whenever you’re ready";
+    empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
+    message_placeholder => "composer.placeholder", "Message Utter…";
+    deep_think => "deep.think", "Deep Think";
+    abliterated => "abliterated", "Abliterated";
+    attach_tooltip => "attach.tooltip", "Attach PDF, EPUB, DOCX, PPTX, images, Markdown, or text";
+    commands_tooltip => "commands.tooltip", "Slash commands & skills (/)";
+    deep_think_tooltip => "deep.think_tooltip", "Set reasoning effort to Max";
+    abliterated_tooltip => "abliterated.tooltip", "Switch to an abliterated model (UNCENSORED)";
+    disclaimer => "disclaimer", "Utter can make mistakes. Check important info.";
+    editing_banner => "editing.banner", "Editing message — sending will replace it and later replies.";
+    cancel => "cancel", "Cancel";
+    copy => "copy", "Copy";
+    copied => "copied", "Copied";
+    preview => "preview", "Preview";
+    edit => "edit", "Edit";
+    regenerate => "regenerate", "Regenerate";
+    thinking => "thinking", "Thinking";
+    thinking_working => "thinking.working", "Thinking…";
+    work_live => "work.live", "Working…";
+    work_history => "work.history", "Work history";
+    work_reasoning => "work.reasoning", "Model reasoning";
+    done_thinking => "thinking.done", "Done thinking";
+    no_response => "no.response", "No response received from the model.";
+    dismiss => "dismiss", "Dismiss";
+    abliterated_eyebrow => "abliterated.eyebrow", "Abliterated model";
+    slash_menu_title => "slash.menu_title", "Commands & Skills";
+    slash_kind_skill => "slash.kind_skill", "Skill";
+    slash_kind_action => "slash.kind_action", "Action";
+    command_book_desc => "command.book_desc", "Full-book study mode — complete indexing, exact citations & recall";
+    command_compact_desc => "command.compact_desc", "Compress chat history into a summary to free tokens";
+    book_skill_label => "book.skill_label", "Book Mode";
+    book_index_empty => "book.index_empty", "Attach a readable document to index it.";
+    book_index_loading => "book.index_loading", "Indexing documents…";
+    book_index_retry => "book.index_retry", "Retry indexing";
+    book_skill_attach => "book.skill_attach", "Attach book";
+    book_skill_context => "book.skill_context", "Book Mode (Full-Book Study)";
+    book_index_btn => "book.index_btn", "Book Index";
+    book_index_search_placeholder => "book.index_search_placeholder", "Filter chapters, pages, or topics…";
+    book_index_full_context => "book.index_full_context", "Full book in context";
+    book_index_hybrid_context => "book.index_hybrid_context", "Indexed · Dynamic retrieval";
+    book_index_study => "book.index_study", "Study";
+    book_index_quiz => "book.index_quiz", "Quiz";
+    book_index_no_matches => "book.index_no_matches", "No chapters match your filter.";
+    compact_action_btn => "compact.action_btn", "Compact";
+    compacted_title => "compacted.title", "Conversation compacted";
+    compacted_view_summary => "compacted.view_summary", "View summary";
+    compacted_hide_summary => "compacted.hide_summary", "Hide summary";
+    toast_undo => "toast.undo", "Undo";
+    toast_settings_reset => "toast.settings_reset", "Settings reset to defaults.";
+    toast_exported_markdown => "toast.exported_markdown", "Conversation exported as Markdown.";
+    toast_exported_all => "toast.exported_all", "All conversations exported.";
+    toast_no_export => "toast.no_export", "There are no conversations to export.";
+    toast_stop_before_edit => "toast.stop_before_edit", "Stop generating before editing a message.";
+    toast_book_activated => "toast.book_activated", "Book Mode active — attach a book (PDF, EPUB, DOCX, TXT) to study it in full.";
+    toast_book_deactivated => "toast.book_deactivated", "Book Mode turned off.";
+    toast_compact_empty => "toast.compact_empty", "Add a few messages before compacting the chat.";
+    toast_compact_already => "toast.compact_already", "Already compacted up to the latest message.";
+    intro_presents => "intro.presents", "P\u{2009}R\u{2009}E\u{2009}S\u{2009}E\u{2009}N\u{2009}T\u{2009}S";
+    intro_continue => "intro.continue", "Continue";
+    intro_start => "intro.start", "Start chatting";
+    intro_skip => "intro.skip", "Skip";
+    intro_appearance => "intro.appearance", "Appearance";
+    intro_light => "intro.theme.light", "Light";
+    intro_dark => "intro.theme.dark", "Dark";
+    intro_demo_prompt => "intro.demo_prompt", "What is a black hole, in one sentence?";
+    intro_demo_answer => "intro.demo_answer", "A region of space where gravity is so strong that nothing, not even light, can escape it.";
+    intro_api_key => "intro.api_key", "API key";
+    intro_key_saved => "intro.key_saved", "Key saved on this computer";
+    intro_key_env => "intro.key_env", "Key found in .env";
+    intro_key_missing => "intro.key_missing", "No key yet. You can add one later in Settings.";
+    harness_running => "harness.running", "Running";
+    harness_failed => "harness.failed", "Failed";
+    approval_title => "approval.title", "Permission requested";
+    approval_tool_label => "approval.tool_label", "Tool";
+    approval_args_label => "approval.args_label", "Arguments";
+    approval_allow_once => "approval.allow_once", "Allow once";
+    approval_allow_session => "approval.allow_session", "Allow for session";
+    approval_allow_always => "approval.allow_always", "Always for this workspace";
+    approval_deny => "approval.deny", "Deny";
+    approval_timeout => "approval.timeout", "Auto-denied (timeout)";
+    settings_harness => "settings.harness", "Agent Harness";
+    settings_harness_enable => "harness.enable", "Enable agent tools";
+    settings_harness_hint => "harness.hint", "The assistant can read, edit and run commands in your trusted folders — always with your approval.";
+    settings_trusted_folders => "harness.folders", "Trusted folders";
+    settings_trusted_folders_empty => "harness.folders.empty", "No trusted folders yet. File and shell tools need one.";
+    settings_add_folder => "settings.add_folder", "Add folder";
+    settings_remove => "settings.remove", "Remove";
+    settings_max_iterations => "harness.max_rounds", "Max tool rounds";
+    settings_shell_timeout => "harness.shell_timeout", "Shell timeout (seconds)";
+    status_tool_round => "status.tool_round", "Running tools";
+    toast_harness_budget => "toast.harness_budget", "Stopped: tool round limit reached";
+    toast_folder_added => "toast.folder_added", "Trusted folder added";
+    toast_folder_removed => "toast.folder_removed", "Trusted folder removed";
+    settings_saved_rules => "settings.saved_rules", "Saved tool rules";
+    harness_cancelled => "harness.cancelled", "cancelled";
+    harness_revert => "harness.revert", "Revert";
+    harness_restored => "harness.restored", "Restored";
+    approval_bash_warning => "approval.bash_warning", "Runs a shell command with access to your workspace.";
+    open_export_folder => "open.export_folder", "Open folder";
+    export_folder_denied => "export.folder_denied", "Export saved. Access denied opening the folder. Open it manually.";
+    toast_import_failed => "toast.import_failed", "Import was interrupted. Please try again.";
+    attachment_picker_filter => "attachment.picker_filter", "Documents & Code";
+    attachment_busy => "attachment.busy", "Wait for the current files or cancel before adding more.";
+    attachment_stop_first => "attachment.stop_first", "Stop the response before attaching files.";
+    attachment_submit_blocked => "attachment.submit_blocked", "Wait for the files or cancel before sending.";
+    attachment_mode_limit => "attachment.mode_limit", "Files exceed this mode’s limit. Switch to /book or remove files before sending.";
+    attachment_shortened => "attachment.shortened", "Partial";
+    restore_busy => "restore.busy", "A tool is running. Try reverting when it finishes.";
+    restore_working => "restore.working", "Checking files for restore…";
+    restore_unavailable => "restore.unavailable", "Could not safely restore. Check the file, backup and trusted folder, then try again.";
+    restore_changed => "restore.changed", "This file changed after the agent wrote it. Replace it?";
+    restore_missing => "restore.missing", "This file was removed. Recreate it from the backup?";
+    restore_unknown => "restore.unknown", "Utter can’t verify whether this file changed. Replace it?";
+    restore_direction => "restore.direction", "− Current file   + Restored version";
+    restore_excerpt => "restore.excerpt", "Excerpt at the first difference (byte offset): − current, + restored";
+    restore_same => "restore.same", "No content differences.";
+    restore_oversized => "restore.oversized", "This file exceeds 8 MiB. Reverting will discard its current contents without a safety backup.";
+    restore_copy_failed => "restore.copy_failed", "Couldn’t save a safety backup. Reverting will discard the current contents.";
+    restore_without_backup => "restore.without_backup", "Revert without backup";
+    note_safety_backup_skipped => "note.safety_backup_skipped", "(current file too large for safety backup; restore proceeded without one)";
+    note_safety_backup_failed => "note.safety_backup_failed", "(safety backup failed; restore proceeded without one)";
+    powered_by => "powered.by", "Powered by";
+    label_api_key => "label.api_key", "API Key";
+    label_api_base_url => "label.api_base_url", "API Base URL";
+    label_abl_key => "label.abl_key", "Abliterated API Key";
+    label_abl_base_url => "label.abl_base_url", "Abliterated Base URL";
+    label_abl_model => "label.abl_model", "Abliterated Model";
+    refresh_models => "refresh.models", "Refresh Models";
+    toast_refreshing_models => "toast.refreshing_models", "Refreshing model catalog…";
+    find_placeholder => "find.placeholder", "Find in conversation…";
+    rename_placeholder => "chat.rename.placeholder", "Chat title…";
+    api_key_placeholder => "api.key_placeholder", "sk-… (or set API_KEY in .env)";
+    abl_key_placeholder => "abl.key_placeholder", "Abliterated API key (optional)";
+    root_label => "root.label", "(root)";
+    settings_motion => "settings.motion", "Motion";
+    motion_full => "motion.full", "Full";
+    motion_balanced => "motion.balanced", "Balanced";
+    motion_none => "motion.none", "None";
+    send => "send", "Send";
+    stop => "stop", "Stop";
+    scroll_to_bottom => "scroll.to_bottom", "Scroll to bottom";
+    settings_language => "settings.language", "Language";
+}
+
+impl Language {
+    pub fn worked_for(self, duration: &str) -> String {
+        phrase!(self, "work.duration", "Worked for {duration}", duration)
+    }
+
+    pub fn activity_group(self, tool: &str, count: usize) -> String {
+        match tool {
+            "read_file" => phrase!(self, "work.read_group", "Read {count} files", count),
+            "list_dir" => phrase!(self, "work.list_group", "Listed {count} directories", count),
+            "grep" | "glob" => phrase!(self, "work.search_group", "Ran {count} searches", count),
+            "edit" => phrase!(self, "work.edit_group", "Made {count} edits", count),
+            "write_file" => phrase!(self, "work.write_group", "Wrote {count} files", count),
+            "bash" => phrase!(self, "work.shell_group", "Ran {count} commands", count),
+            _ => phrase!(
+                self,
+                "work.other_group",
+                "Called {tool} {count} times",
+                tool,
+                count
+            ),
+        }
+    }
+
+    pub fn activity_label(self, tool: &str, args: &str, running: bool) -> String {
+        match (tool, running) {
+            ("read_file", true) => phrase!(self, "work.reading", "Reading {args}", args),
+            ("read_file", false) => phrase!(self, "work.read", "Read {args}", args),
+            ("list_dir", true) => phrase!(self, "work.listing", "Listing {args}", args),
+            ("list_dir", false) => phrase!(self, "work.listed", "Listed {args}", args),
+            ("glob" | "grep", true) => {
+                phrase!(self, "work.searching", "Searching for {args}", args)
+            }
+            ("glob" | "grep", false) => phrase!(self, "work.searched", "Searched for {args}", args),
+            ("edit", true) => phrase!(self, "work.editing", "Editing {args}", args),
+            ("edit", false) => phrase!(self, "work.edited", "Edited {args}", args),
+            ("write_file", true) => phrase!(self, "work.writing", "Writing {args}", args),
+            ("write_file", false) => phrase!(self, "work.written", "Wrote {args}", args),
+            ("bash", true) => phrase!(self, "work.running", "Running {args}", args),
+            ("bash", false) => phrase!(self, "work.ran", "Ran {args}", args),
+            _ => phrase!(self, "work.other", "{tool} {args}", tool, args),
+        }
+    }
+
+    pub fn context_readout(self, used: usize, window: Option<u64>) -> String {
+        let Some(limit) = window.filter(|&n| n > 0) else {
+            return phrase!(self, "context.count", "{used} tokens", used);
+        };
+        let percent = (used as f64 * 100.0 / limit as f64).min(100.0);
+        if limit >= 1000 {
+            let thousands = limit as f64 / 1000.0;
+            phrase!(
+                self,
+                "context.ratio_k",
+                "{percent:.1}%/{thousands:.0}K",
+                percent,
+                thousands
+            )
+        } else {
+            let pct_str = format!("{percent:.1}");
+            phrase!(self, "context.ratio", "{pct_str}%/{limit}", pct_str, limit)
+        }
+    }
+
+    pub fn prediction_more(self, count: usize) -> String {
+        phrase!(
+            self,
+            "composer.prediction.more",
+            " <tab> {count} more",
+            count
+        )
+    }
+
+    pub fn continue_prompt(self) -> &'static str {
+        "Continue from where the previous answer stopped, without repeating it."
+    }
+
+    pub fn storage_corrupt_state(self, backup: Option<&str>) -> String {
+        match backup {
+            Some(backup) => phrase!(
+                self,
+                "storage.corrupt_state.backup",
+                "Recovered from corrupt state.json (backup saved to {backup})",
+                backup
+            ),
+            None => term!(
+                self,
+                "storage.corrupt_state",
+                "Recovered from corrupt state.json"
+            )
+            .into(),
+        }
+    }
+
+    pub fn storage_state_read(self, error: &str, backup: Option<&str>) -> String {
+        match backup {
+            Some(backup) => phrase!(
+                self,
+                "storage.state_read.backup",
+                "state.json could not be read ({error}); the original was preserved as {backup} and settings were reset",
+                error,
+                backup
+            ),
+            None => phrase!(
+                self,
+                "storage.state_read",
+                "state.json could not be read ({error}); settings were reset",
+                error
+            ),
+        }
+    }
+
+    pub fn storage_legacy_backup(self, error: &str) -> String {
+        phrase!(
+            self,
+            "storage.legacy_backup",
+            "Could not back up legacy inline chats: {error}",
+            error
+        )
+    }
+
+    pub fn storage_duplicates(self, count: usize) -> String {
+        phrase!(
+            self,
+            "storage.duplicates",
+            "Preserved {count} duplicate conversation record(s); recovered copies were kept instead of overwritten",
+            count
+        )
+    }
+
+    pub fn storage_corrupt_chats(self, count: usize) -> String {
+        phrase!(
+            self,
+            "storage.corrupt_chats",
+            "Backed up {count} corrupt conversation file(s)",
+            count
+        )
+    }
+
+    pub fn storage_pending_secrets(self, error: &str) -> String {
+        phrase!(
+            self,
+            "storage.pending_secrets",
+            "Preserved unreadable secrets.pending.json as a backup: {error}",
+            error
+        )
+    }
+
+    pub fn shutdown_state_save_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "shutdown.state_save_failed",
+            "Could not save changes during shutdown: {reason}",
+            reason
+        )
+    }
+
+    pub fn window_bounds_save_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "window.bounds_save_failed",
+            "Could not save the window position: {reason}",
+            reason
+        )
+    }
+
+    pub fn font_registration_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "font.registration_failed",
+            "Could not load the bundled fonts: {reason}",
+            reason
+        )
+    }
+
+    pub fn edit_scope(self, all: bool) -> &'static str {
+        if all {
+            term!(self, "tool.edit.all", "Replace all matches")
+        } else {
+            term!(self, "tool.edit.unique", "Replace one unique match")
+        }
+    }
+
+    pub fn provider_error(self, status: Option<u16>, detail: &str) -> String {
+        match (status, detail.is_empty()) {
+            (Some(status), false) => phrase!(
+                self,
+                "provider.error.status_detail",
+                "Provider error ({status}): {detail}",
+                status,
+                detail
+            ),
+            (Some(status), true) => phrase!(
+                self,
+                "provider.error.status",
+                "Provider error ({status})",
+                status
+            ),
+            (None, false) => phrase!(
+                self,
+                "provider.error.detail",
+                "Provider error: {detail}",
+                detail
+            ),
+            (None, true) => term!(self, "provider.error", "Provider error").into(),
+        }
+    }
+
+    pub fn stream_unexpected_finish(self, reason: &str) -> String {
+        let reason = &reason[..reason
+            .char_indices()
+            .nth(80)
+            .map_or(reason.len(), |(end, _)| end)];
+        phrase!(
+            self,
+            "stream.unexpected_finish",
+            "The provider stopped the response: {reason}",
+            reason
+        )
+    }
+
+    pub fn custom_context(self, chars: usize) -> String {
+        phrase!(self, "custom.context", "Custom ({chars} chars)", chars)
+    }
+
+    pub fn toast_theme(self, name: &str) -> String {
+        phrase!(self, "theme.changed", "Theme: {name}", name)
+    }
+
+    pub fn import_conflict_description(self, conflicts: usize) -> String {
+        phrase!(
+            self,
+            "import.conflict_description",
+            "{conflicts} incoming conversation(s) match existing IDs. A private backup is made first. Keep the newer local versions, or explicitly replace every match.",
+            conflicts
+        )
+    }
+
+    pub fn toast_import_backup_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.import_backup_failed",
+            "Import cancelled; the backup could not be written: {reason}",
+            reason
+        )
+    }
+
+    pub fn new_chat_hint(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            term!(self, "chat.new_hint", "New chat · ⌘K")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            term!(self, "chat.new_hint", "New chat · Ctrl+K")
+        }
+    }
+
+    pub fn settings_hint(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            term!(self, "settings.hint", "Settings · ⌘,")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            term!(self, "settings.hint", "Settings · Ctrl+,")
+        }
+    }
+
+    pub fn settings_shortcut_hint(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            "⌘,"
+        } else {
+            "Ctrl+,"
+        }
+    }
+
+    pub fn starter_suggestions(self) -> [StarterSuggestionCopy; 4] {
+        [
+            StarterSuggestionCopy {
+                icon: "sparkles",
+                label: term!(self, "starter.explain.label", "Explain a concept"),
+                subtitle: term!(
+                    self,
+                    "starter.explain.subtitle",
+                    "Quantum entanglement, simply"
+                ),
+                prompt: "Explain quantum entanglement with a clear everyday analogy.",
+            },
+            StarterSuggestionCopy {
+                icon: "code",
+                label: term!(self, "starter.code.label", "Write code"),
+                subtitle: term!(self, "starter.code.subtitle", "TypeScript debounce helper"),
+                prompt: "Write a TypeScript function that debounces another function.",
+            },
+            StarterSuggestionCopy {
+                icon: "mail",
+                label: term!(self, "starter.email.label", "Draft an email"),
+                subtitle: term!(self, "starter.email.subtitle", "Post-interview follow-up"),
+                prompt: "Draft a friendly follow-up email after a job interview.",
+            },
+            StarterSuggestionCopy {
+                icon: "bulb",
+                label: term!(self, "starter.brainstorm.label", "Brainstorm"),
+                subtitle: term!(
+                    self,
+                    "starter.brainstorm.subtitle",
+                    "A weekend creative project"
+                ),
+                prompt: "Brainstorm five approachable creative projects I can finish in a weekend.",
+            },
+        ]
+    }
+
+    pub fn phase(self, phase: AgentPhase) -> &'static str {
+        match phase {
+            AgentPhase::Thinking => self.thinking(),
+            AgentPhase::Reasoning => term!(self, "phase.reasoning", "Reasoning"),
+            AgentPhase::Writing => term!(self, "phase.writing", "Writing"),
+            AgentPhase::Done => term!(self, "phase.done", "Done"),
+        }
+    }
+
+    pub fn format_response_suggestion(
+        self,
+        suggestion: &ResponseSuggestion,
+        abliterated_model: Option<&str>,
+    ) -> FormattedResponseSuggestion {
+        match suggestion.kind {
+            SuggestionKind::Abliterated => {
+                let model = abliterated_model.map(str::trim).filter(|s| !s.is_empty());
+                FormattedResponseSuggestion {
+                title: term!(self, "suggestion.abliterated.title", "Try the abliterated model?").into(),
+                description: match model {
+                    Some(model) => phrase!(self, "suggestion.abliterated.model", "This response looks like a standard refusal. Switch to {model} and retry your prompt.", model),
+                    None => term!(self, "suggestion.abliterated.description", "This response looks like a standard refusal. Switch to Abliterated mode and retry your prompt.").into(),
+                },
+                primary_label: term!(self, "suggestion.abliterated.switch", "Switch to Abliterated & Retry").into(),
+                once_label: term!(self, "suggestion.abliterated.once", "Try once").into(),
+            }
+            }
+        }
+    }
+
+    pub fn book_banner_status(self, title: &str, pages: usize, full_context: bool) -> String {
+        if full_context {
+            phrase!(
+                self,
+                "book.banner.full",
+                "{title} · {pages} pages · Full book in context",
+                title,
+                pages
+            )
+        } else {
+            phrase!(
+                self,
+                "book.banner.indexed",
+                "{title} · {pages} pages · Indexed",
+                title,
+                pages
+            )
+        }
+    }
+
+    pub fn compacted_saved(self, tokens: usize) -> String {
+        phrase!(self, "compacted.saved", "−{tokens} tokens", tokens)
+    }
+
+    pub fn toast_deleted(self, title: &str) -> String {
+        phrase!(self, "chat.deleted", "Deleted “{title}”", title)
+    }
+
+    pub fn toast_compacted(self, tokens: usize) -> String {
+        phrase!(
+            self,
+            "toast.compacted",
+            "Compacted chat · freed ~{tokens} tokens",
+            tokens
+        )
+    }
+
+    pub fn toast_compact_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.compact_failed",
+            "Compaction failed: {reason}",
+            reason
+        )
+    }
+
+    pub fn toast_imported_outcome(
+        self,
+        added: usize,
+        replaced: usize,
+        kept_local: usize,
+    ) -> String {
+        phrase!(
+            self,
+            "toast.imported_outcome",
+            "Imported {added} new and {replaced} replaced conversations; kept {kept_local} newer/local match(es). Backup saved.",
+            added,
+            replaced,
+            kept_local
+        )
+    }
+
+    pub fn intro_models_available(self, n: usize) -> String {
+        phrase!(self, "intro.models_available", "{n} models available", n)
+    }
+
+    pub fn chatgpt_connected_as(self, account: &str) -> String {
+        phrase!(
+            self,
+            "chatgpt.connected_as",
+            "Connected as {account}",
+            account
+        )
+    }
+
+    pub fn intro_step(self, step: usize) -> (&'static str, &'static str, &'static str) {
+        match step {
+            0 => (
+                term!(self, "intro.welcome.chip", "Welcome"),
+                term!(self, "intro.welcome.title", "Welcome to Utter"),
+                term!(
+                    self,
+                    "intro.welcome.body",
+                    "OSTAVER's AI assistant, a quiet order in the midst of chaos. Choose a look. You can change it later in Settings."
+                ),
+            ),
+            1 => (
+                term!(self, "intro.stream.chip", "How it works"),
+                term!(self, "intro.stream.title", "Ask. Watch it think"),
+                term!(
+                    self,
+                    "intro.stream.body",
+                    "Answers stream in as they are written, with a live status of what the model is doing. Stop, regenerate, or edit any message."
+                ),
+            ),
+            2 => (
+                term!(self, "intro.tools.chip", "Tools"),
+                term!(self, "intro.tools.title", "Tools when you need them"),
+                term!(
+                    self,
+                    "intro.tools.body",
+                    "Deep Think for harder problems, Agent Tools for files and shell, and / for skills like Book study and Compact."
+                ),
+            ),
+            3 => (
+                term!(self, "intro.provider.chip", "Provider"),
+                term!(self, "intro.provider.title", "Connect your model"),
+                term!(
+                    self,
+                    "intro.provider.body",
+                    "Sign in with your ChatGPT plan to start immediately, or use an API key for OpenAI, Mistral, OpenRouter, Ollama, or any compatible endpoint."
+                ),
+            ),
+            _ => (
+                term!(self, "intro.ready.chip", "All set"),
+                term!(self, "intro.ready.title", "You’re all set"),
+                term!(
+                    self,
+                    "intro.ready.body",
+                    "A few keys to keep you moving. Everything else lives one click away in Settings."
+                ),
+            ),
+        }
+    }
+
+    pub fn intro_tools(self) -> [(&'static str, &'static str, &'static str); 6] {
+        [
+            (
+                "icons/atom.svg",
+                self.deep_think(),
+                term!(self, "intro.tool.reasoning", "Max reasoning"),
+            ),
+            (
+                "icons/code.svg",
+                term!(self, "intro.tool.agent", "Agent Tools"),
+                term!(self, "intro.tool.agent.detail", "Files & shell"),
+            ),
+            (
+                "icons/book-open.svg",
+                term!(self, "intro.tool.book", "Book"),
+                "/book",
+            ),
+            ("icons/compact.svg", self.compact_action_btn(), "/compact"),
+            (
+                "icons/paperclip.svg",
+                term!(self, "intro.tool.attach", "Attach files"),
+                term!(self, "intro.tool.attach.detail", "Drop anywhere"),
+            ),
+            (
+                "icons/bolt.svg",
+                self.abliterated(),
+                term!(self, "intro.tool.abliterated.detail", "Uncensored Agent"),
+            ),
+        ]
+    }
+
+    pub fn intro_shortcuts(self) -> [(&'static [&'static str], &'static str); 5] {
+        let new_chat_keys: &'static [&'static str] = if cfg!(target_os = "macos") {
+            &["⌘", "K"]
+        } else {
+            &["Ctrl", "K"]
+        };
+        [
+            (&["Enter"], self.send()),
+            (
+                &["Shift", "Enter"],
+                term!(self, "intro.shortcut.newline", "New line"),
+            ),
+            (new_chat_keys, self.new_chat()),
+            (&["/"], term!(self, "intro.shortcut.commands", "Commands")),
+            (
+                &["Esc"],
+                term!(self, "intro.shortcut.close", "Close panels"),
+            ),
+        ]
+    }
+
+    pub fn settings_clear_session(self, n: usize) -> String {
+        phrase!(self, "settings.clear_session", "Clear session ({n})", n)
+    }
+
+    pub fn approval_from_chat(self, title: &str) -> String {
+        phrase!(self, "approval.from_chat", "Chat: {title}", title)
+    }
+
+    pub fn approval_jump_to_chat(self) -> &'static str {
+        term!(self, "approval.jump_to_chat", "Jump to chat")
+    }
+
+    pub fn approval_once_only_hint(self) -> &'static str {
+        term!(
+            self,
+            "approval.once_only_hint",
+            "Complex or guarded commands require one-time approval."
+        )
+    }
+
+    pub fn show_all(self) -> &'static str {
+        term!(self, "action.show_all", "Show all")
+    }
+
+    pub fn show_less(self) -> &'static str {
+        term!(self, "action.show_less", "Show less")
+    }
+
+    pub fn save_file(self) -> &'static str {
+        term!(self, "action.save", "Save")
+    }
+
+    pub fn find_no_matches(self) -> &'static str {
+        term!(self, "find.no_matches", "No matching messages")
+    }
+
+    pub fn export_empty_chat(self) -> &'static str {
+        term!(
+            self,
+            "header.export.empty_chat",
+            "Send a message before exporting this chat."
+        )
+    }
+
+    pub fn rule_effect_label(self, effect: crate::harness::Effect) -> &'static str {
+        match effect {
+            crate::harness::Effect::Allow => term!(self, "harness.effect.allow", "Allow"),
+            crate::harness::Effect::Deny => term!(self, "harness.effect.deny", "Deny"),
+            crate::harness::Effect::Ask => term!(self, "harness.effect.ask", "Ask"),
+        }
+    }
+
+    pub fn settings_folder_offline(self) -> &'static str {
+        term!(self, "settings.folder_offline", "offline")
+    }
+
+    pub fn settings_session_rules(self) -> &'static str {
+        term!(self, "settings.session_rules", "Session rules")
+    }
+
+    pub fn toast_restore_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.restore_failed",
+            "Could not restore backup: {reason}",
+            reason
+        )
+    }
+
+    pub fn toast_backup_restored(self, name: &str) -> String {
+        phrase!(
+            self,
+            "toast.backup_restored",
+            "Restored backup for {name}",
+            name
+        )
+    }
+
+    pub fn toast_export_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.export_failed",
+            "Export failed: {reason}",
+            reason
+        )
+    }
+
+    pub fn toast_code_saved(self, name: &str) -> String {
+        phrase!(self, "toast.code_saved", "Saved {name}", name)
+    }
+
+    pub fn toast_code_save_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.code_save_failed",
+            "Could not save the file: {reason}",
+            reason
+        )
+    }
+
+    pub fn toast_open_folder_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.open_folder_failed",
+            "Could not open the folder: {reason}",
+            reason
+        )
+    }
+
+    pub(crate) fn toast_import_error(self, error: &crate::storage::ImportError) -> String {
+        use crate::storage::{ImportError, MAX_IMPORT_BYTES};
+        match error {
+            ImportError::Read(reason) => phrase!(
+                self,
+                "import.error.read",
+                "Could not read the import file: {reason}",
+                reason
+            ),
+            ImportError::TooLarge => {
+                let limit = MAX_IMPORT_BYTES / (1024 * 1024);
+                phrase!(
+                    self,
+                    "import.error.size",
+                    "Import failed: the file exceeds the {limit} MiB limit.",
+                    limit
+                )
+            }
+            ImportError::InvalidUtf8 => term!(
+                self,
+                "import.error.encoding",
+                "Import failed: save the JSON file as UTF-8."
+            )
+            .into(),
+            ImportError::InvalidJson { line, column } => {
+                phrase!(
+                    self,
+                    "import.error.json",
+                    "Invalid JSON at line {line}, column {column}.",
+                    line,
+                    column
+                )
+            }
+            ImportError::InvalidFormat => term!(
+                self,
+                "import.error.format",
+                "Import failed: choose an Utter export or a JSON array of conversations."
+            )
+            .into(),
+            ImportError::Empty => term!(
+                self,
+                "import.error.empty",
+                "The file contains no conversations to import."
+            )
+            .into(),
+            ImportError::InvalidIds => term!(
+                self,
+                "import.error.ids",
+                "Import failed: conversation IDs must be unique and not empty."
+            )
+            .into(),
+        }
+    }
+
+    pub fn attachment_clipboard_image(self) -> &'static str {
+        "Clipboard image"
+    }
+
+    pub fn attachment_progress(self, total: Option<usize>, completed: usize) -> String {
+        match total {
+            None => term!(
+                self,
+                "attachment.picker.waiting",
+                "Waiting for file selection…"
+            )
+            .into(),
+            Some(total) => phrase!(
+                self,
+                "attachment.preparing",
+                "Preparing files… {completed}/{total}",
+                completed,
+                total
+            ),
+        }
+    }
+
+    pub fn attachment_remaining(self, remaining: usize, shortened: bool) -> String {
+        if shortened {
+            phrase!(
+                self,
+                "attachment.remaining.partial",
+                "{remaining} characters left. Partial files include only the beginning.",
+                remaining
+            )
+        } else {
+            phrase!(
+                self,
+                "attachment.remaining",
+                "Text capacity left: {remaining} characters",
+                remaining
+            )
+        }
+    }
+
+    pub fn attachment_batch_error(
+        self,
+        failed: &[String],
+        interrupted: bool,
+        capacity_exceeded: bool,
+    ) -> String {
+        let stopped = if interrupted {
+            term!(
+                self,
+                "attachment.batch.interrupted",
+                "Preparation stopped. Reattach missing files."
+            )
+        } else {
+            ""
+        };
+        if failed.is_empty() {
+            return stopped.into();
+        }
+        let count = failed.len();
+        let files = AttachmentNames {
+            names: failed,
+            unnamed: term!(self, "attachment.unnamed", "Unnamed file"),
+        };
+        let failure = if capacity_exceeded {
+            phrase!(
+                self,
+                "attachment.batch.capacity",
+                "Could not attach {count}: {files}. Text limit reached. Free space and reattach.",
+                count,
+                files
+            )
+        } else {
+            phrase!(
+                self,
+                "attachment.batch.failed",
+                "Could not attach {count}: {files}. Check the file type and contents, then reattach.",
+                count,
+                files
+            )
+        };
+        if stopped.is_empty() {
+            failure
+        } else {
+            format!("{stopped} {failure}")
+        }
+    }
+
+    pub fn book_more_count(self, title: &str, extra: usize) -> String {
+        phrase!(
+            self,
+            "book.more_count",
+            "{title} (+{extra} more)",
+            title,
+            extra
+        )
+    }
+
+    pub fn chars_short(self, chars: usize) -> String {
+        let count_s = if chars >= 10_000 {
+            format!("{:.1}k", chars as f32 / 1000.0)
+        } else {
+            chars.to_string()
+        };
+        phrase!(self, "chars.short", "{count_s} ch", count_s)
+    }
+
+    pub fn reasoning_effort_label(self, effort: &str) -> &'static str {
+        match effort {
+            "minimal" => term!(self, "effort.minimal", "Minimal"),
+            "low" => self.reasoning_low(),
+            "medium" => self.reasoning_med(),
+            "high" => self.reasoning_high(),
+            "max" => self.reasoning_max(),
+            _ => term!(self, "effort.none", "None"),
+        }
+    }
+
+    pub fn server_default(self, model: &str) -> String {
+        phrase!(self, "server.default", "{model} (server default)", model)
+    }
+
+    pub fn book_index_meta(self, pages: usize, chars: usize) -> String {
+        phrase!(
+            self,
+            "book.index_meta",
+            "{pages} pages · {chars} chars",
+            pages,
+            chars
+        )
+    }
+
+    pub fn book_study_prompt(self, title: &str, start_p: usize, end_p: usize) -> String {
+        format!(
+            "Teach me \"{title}\" (pp. {start_p}–{end_p}) in depth with intuitive explanations and clear examples."
+        )
+    }
+
+    pub fn book_quiz_prompt(self, title: &str, start_p: usize, end_p: usize) -> String {
+        format!(
+            "Quiz me on \"{title}\" (pp. {start_p}–{end_p}) with 5 sharp conceptual questions — wait for my answers first."
+        )
+    }
+
+    pub fn page_range(self, start_p: usize, end_p: usize) -> String {
+        if start_p == end_p {
+            phrase!(self, "book.page", "p. {start_p}", start_p)
+        } else {
+            phrase!(self, "book.pages", "pp. {start_p}–{end_p}", start_p, end_p)
+        }
+    }
+
+    pub fn find_matches(self, count: usize) -> String {
+        if count == 1 {
+            phrase!(self, "find.matches.one", "{count} match", count)
+        } else {
+            phrase!(self, "find.matches.other", "{count} matches", count)
+        }
+    }
+
+    pub fn truncated_more_chars(self, count: usize) -> String {
+        phrase!(
+            self,
+            "truncated.more_chars",
+            "… [truncated, {count} more chars]",
+            count
+        )
+    }
+
+    pub fn truncated_more_lines(self, count: usize) -> String {
+        phrase!(
+            self,
+            "truncated.more_lines",
+            "… ({count} more lines)",
+            count
+        )
+    }
+
+    pub fn lines_and_bytes(self, lines: usize, bytes: usize) -> String {
+        phrase!(
+            self,
+            "lines.and_bytes",
+            "({lines} lines, {bytes} B)",
+            lines,
+            bytes
+        )
+    }
+
+    pub fn more_chars_paren(self, extra: usize) -> String {
+        phrase!(self, "more.chars_paren", "(+{extra} chars)", extra)
+    }
+
+    pub fn motion_description(self, motion: crate::models::MotionMode) -> &'static str {
+        match motion {
+            crate::models::MotionMode::Full => term!(
+                self,
+                "motion.full.hint",
+                "Full transitions, interactive effects, and ambient animation."
+            ),
+            crate::models::MotionMode::Balanced => term!(
+                self,
+                "motion.balanced.hint",
+                "Shorter transitions and quieter visual effects."
+            ),
+            crate::models::MotionMode::None => term!(
+                self,
+                "motion.none.hint",
+                "No animations or blinking. Changes appear instantly."
+            ),
+        }
+    }
+}
+
+struct AttachmentNames<'a> {
+    names: &'a [String],
+    unnamed: &'static str,
+}
+
+impl fmt::Display for AttachmentNames<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, name) in self.names.iter().take(3).enumerate() {
+            if index != 0 {
+                f.write_str(", ")?;
+            }
+            let name = if name.is_empty() { self.unnamed } else { name };
+            if let Some((end, _)) = name.char_indices().nth(48) {
+                f.write_str(&name[..end])?;
+                f.write_str("…")?;
+            } else {
+                f.write_str(name)?;
+            }
+        }
+        if self.names.len() > 3 {
+            write!(f, " (+{})", self.names.len() - 3)?;
+        }
+        Ok(())
+    }
+}
+
+/// App-generated chat notices. Saved conversations keep a readable English
+/// fallback; the UI renders this metadata in its current language.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Notice {
+    BookIndexFailed,
+    StreamUnfinishedTools,
+    StreamMalformed,
+    StreamIdleTimeout,
+    ResponseUnreadable,
+    StreamTokenLimit,
+    StreamFiltered,
+    StreamInterrupted,
+    StreamEventTooLarge,
+    RequestTooLarge,
+    ConnectionTimeout,
+    ProviderRequestFailed,
+    ProviderKeyMissing,
+    ChatGptSignInRequired,
+    ChatGptPlanLimit,
+    ChatGptNotEligible,
+    CompletionTimeout,
+    NoResponse,
+    ResponseTooLarge,
+    Stopped,
+    ToolCancelled,
+    UnexpectedFinish { reason: String },
+    Provider { status: Option<u16>, detail: String },
+}
+
+impl Notice {
+    pub fn render(&self, language: Language) -> Cow<'static, str> {
+        let label = match self {
+            Self::BookIndexFailed => language.book_index_failed(),
+            Self::StreamUnfinishedTools => language.stream_unfinished_tools(),
+            Self::StreamMalformed => language.stream_malformed(),
+            Self::StreamIdleTimeout => language.stream_idle_timeout(),
+            Self::ResponseUnreadable => language.response_unreadable(),
+            Self::StreamTokenLimit => language.stream_token_limit(),
+            Self::StreamFiltered => language.stream_filtered(),
+            Self::StreamInterrupted => language.stream_interrupted(),
+            Self::StreamEventTooLarge => language.stream_event_too_large(),
+            Self::RequestTooLarge => language.request_too_large(),
+            Self::ConnectionTimeout => language.connection_timeout(),
+            Self::ProviderRequestFailed => language.provider_request_failed(),
+            Self::ProviderKeyMissing => language.provider_key_missing(),
+            Self::ChatGptSignInRequired => language.chatgpt_sign_in_required(),
+            Self::ChatGptPlanLimit => language.chatgpt_plan_limit(),
+            Self::ChatGptNotEligible => language.chatgpt_not_eligible(),
+            Self::CompletionTimeout => language.completion_timeout(),
+            Self::NoResponse => language.no_response(),
+            Self::ResponseTooLarge => language.response_too_large(),
+            Self::Stopped => language.status_stopped(),
+            Self::ToolCancelled => language.harness_cancelled(),
+            Self::UnexpectedFinish { reason } => {
+                return language.stream_unexpected_finish(reason).into();
+            }
+            Self::Provider { status, detail } => {
+                return language.provider_error(*status, detail).into();
+            }
+        };
+        label.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devterms_identifies_the_same_field_without_changing_live_arguments() {
+        let title = "Plan {count} · план";
+        assert_eq!(
+            Language::English.toast_deleted(title),
+            "Deleted “Plan {count} · план”"
+        );
+        assert_eq!(
+            Language::DevTerms.toast_deleted(title),
+            "⟦chat.deleted · {title}=Plan {count} · план⟧"
+        );
+        assert_eq!(Language::English.find_matches(1), "1 match");
+        assert_eq!(Language::English.find_matches(2), "2 matches");
+        assert_eq!(
+            Language::DevTerms.find_matches(1),
+            "⟦find.matches.one · {count}=1⟧"
+        );
+        assert_eq!(
+            Language::DevTerms.find_matches(2),
+            "⟦find.matches.other · {count}=2⟧"
+        );
+    }
+
+    #[test]
+    fn starter_cards_show_keys_but_submit_the_english_prompt() {
+        let [first, ..] = Language::DevTerms.starter_suggestions();
+        assert_eq!(first.label, "⟦starter.explain.label⟧");
+        assert_eq!(first.subtitle, "⟦starter.explain.subtitle⟧");
+        assert_eq!(
+            first.prompt,
+            "Explain quantum entanglement with a clear everyday analogy."
+        );
+    }
+}

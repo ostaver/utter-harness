@@ -1,0 +1,4482 @@
+use crate::api::{build_http_client, fetch_models, run_compaction};
+use crate::app_text::Language;
+use crate::assets::FONT_SANS;
+use crate::attachments::{
+    AttachmentBudget, create_pasted_image_attachment, extract_attachment, fit_attachments_to_budget,
+};
+use crate::book::DEFAULT_BOOK_STUDY_PROMPT;
+use crate::commands::{SlashCommandId, parse_slash_command};
+use crate::compaction::estimate_tokens;
+use crate::models::MotionMode;
+use crate::models::{
+    AgentPhase, AttachmentFile, CompactionState, Conversation, EnvConfig, Message, PersistedState,
+    ProviderModel, ResponseSuggestion, Role, Settings, SkillId, SuggestionKind,
+};
+use crate::provider::Route;
+use crate::storage::{
+    ImportConflictPolicy, backup_conversations_before_import, export_all_json,
+    export_conversation_markdown, load_state_with_warning,
+    merge_imported_conversations_with_policy, read_import_json,
+};
+use crate::theme::{
+    ThemeLook, ThemeMode, UtterTheme, apply_window_icons, blend_themes, ease_crossfade, ease_glide,
+    reveal, sync_native_titlebar_theme,
+};
+use crate::title::title_from;
+use crate::ui::animations::{
+    BALANCED_DECOR_INTERVAL, DecorClock, DecorPacer, DnaHelixView, DnaState, HoverSet, MotionCue,
+    StarBorderState, WordmarkClock, render_slant_backdrop,
+};
+use crate::ui::intro::IntroState;
+use crate::ui::settings::{SettingsDismissStep, SettingsUiState, dismiss_step};
+use crate::ui::text_input::{TextInput, TextInputEvent, normalize_shortcut_key};
+use crate::ui::thread_find::ThreadFind;
+use crate::ui::toast_clock::ToastClock;
+use chrono::Utc;
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::runtime::{Handle, Runtime};
+use uuid::Uuid;
+
+const COPIED_FEEDBACK_TTL: Duration = Duration::from_millis(1200);
+const DONE_PILL_TTL: Duration = Duration::from_millis(850);
+
+/// Which header popover is currently playing its close animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverExit {
+    Details,
+    Settings,
+}
+
+struct TailGlide {
+    distance: f32,
+    started_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub enum ToastAction {
+    UndoDelete(Arc<Conversation>, usize),
+    OpenFolder(PathBuf),
+}
+
+pub(super) struct ToastState {
+    pub message: String,
+    pub action: Option<ToastAction>,
+    pub clock: ToastClock,
+}
+
+impl ToastState {
+    fn new(message: String, action: Option<ToastAction>, now: Instant, duration_ms: u64) -> Self {
+        Self {
+            message,
+            action,
+            clock: ToastClock::new(now, Duration::from_millis(duration_ms)),
+        }
+    }
+
+    pub fn take_action(&mut self, now: Instant) -> Option<ToastAction> {
+        if self.clock.remaining(now).is_zero() {
+            return None;
+        }
+        self.action.take()
+    }
+}
+
+/// Outcome of a permission approval prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    /// Approve this call only; no grant is remembered.
+    AllowOnce,
+    /// Approve and remember for the rest of the app session.
+    AllowSession,
+    /// Approve and persist the rule.
+    AllowAlways,
+    Deny,
+}
+
+/// A tool call waiting on the approval modal.
+pub struct PendingApproval {
+    #[allow(dead_code)]
+    pub chat_id: String,
+    pub call: crate::models::ToolCallData,
+    pub args_summary: SharedString,
+    pub has_styled_diff: bool,
+    pub show_all_diff: bool,
+    pub can_allow_session: bool,
+    pub can_allow_always: bool,
+    pub responder: flume::Sender<ApprovalOutcome>,
+    pub requested_at: Instant,
+}
+
+pub struct PendingImport {
+    pub conversations: Vec<Conversation>,
+    pub conflicts: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct CompletionOverrides {
+    pub route: Option<Route>,
+    pub abliterated: Option<bool>,
+    pub disable_tools: bool,
+    pub target_chat_id: Option<String>,
+    pub replace_id: Option<String>,
+}
+
+struct StashedDraft {
+    input: super::text_input::TextBuffer,
+    files: Vec<AttachmentFile>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AttachmentBatchId {
+    generation: u64,
+    operation: u64,
+}
+
+struct AttachmentBatch {
+    id: AttachmentBatchId,
+    cancel: Arc<AtomicBool>,
+    total: Option<usize>,
+    budget: AttachmentBudget,
+    files: Vec<AttachmentFile>,
+    failed: Vec<String>,
+    capacity_exceeded: bool,
+}
+
+impl Drop for AttachmentBatch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+enum AttachmentSource {
+    Paths(Vec<PathBuf>),
+    Image {
+        bytes: Vec<u8>,
+        ext: String,
+        name: String,
+    },
+}
+
+// Only one event is queued; keeping the file inline avoids a heap allocation for every load.
+#[allow(clippy::large_enum_variant)]
+enum AttachmentEvent {
+    Selected(usize),
+    File(Result<AttachmentFile, String>),
+    Settled { interrupted: bool },
+}
+
+enum AttachmentUpdate {
+    Progress,
+    Settled {
+        failed: Vec<String>,
+        interrupted: bool,
+        capacity_exceeded: bool,
+    },
+}
+
+impl AttachmentSource {
+    fn read(self, book_mode: bool, cancel: &AtomicBool, tx: &flume::Sender<AttachmentEvent>) {
+        let send = |event| !cancel.load(Ordering::Relaxed) && tx.send(event).is_ok();
+        let paths = match self {
+            Self::Paths(paths) => paths,
+            Self::Image { bytes, ext, name } => {
+                if !cancel.load(Ordering::Relaxed)
+                    && send(AttachmentEvent::File(
+                        create_pasted_image_attachment(&bytes, &ext).map_err(|_| name),
+                    ))
+                {
+                    send(AttachmentEvent::Settled { interrupted: false });
+                }
+                return;
+            }
+        };
+        for path in paths {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = extract_attachment(&path, book_mode).map_err(|error| {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let reason = error.to_string();
+                if reason.trim().is_empty() {
+                    name
+                } else {
+                    format!("{name} ({reason})")
+                }
+            });
+            if !send(AttachmentEvent::File(result)) {
+                return;
+            }
+        }
+        send(AttachmentEvent::Settled { interrupted: false });
+    }
+}
+
+#[derive(Default)]
+struct ComposerSession {
+    original: Option<StashedDraft>,
+    // Original edit files are immutable; don't recount millions of characters per frame.
+    edit_chars: usize,
+    // A message id alone cannot distinguish cancelling and reopening the same edit.
+    generation: u64,
+    next_operation: u64,
+    batch: Option<AttachmentBatch>,
+}
+
+impl ComposerSession {
+    fn can_submit(&self, streaming: bool) -> bool {
+        !streaming && self.batch.is_none()
+    }
+
+    fn take_submission_files(
+        &self,
+        streaming: bool,
+        staged: &mut Vec<AttachmentFile>,
+    ) -> Option<Vec<AttachmentFile>> {
+        self.can_submit(streaming).then(|| std::mem::take(staged))
+    }
+
+    fn cancel_batch(&mut self) -> bool {
+        self.batch.take().is_some()
+    }
+
+    fn invalidate_loads(&mut self) {
+        self.cancel_batch();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn start_batch(
+        &mut self,
+        total: Option<usize>,
+        budget: AttachmentBudget,
+    ) -> Option<(AttachmentBatchId, Arc<AtomicBool>)> {
+        if self.batch.is_some() {
+            return None;
+        }
+        let id = AttachmentBatchId {
+            generation: self.generation,
+            operation: self.next_operation,
+        };
+        self.next_operation = self.next_operation.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.batch = Some(AttachmentBatch {
+            id,
+            cancel: cancel.clone(),
+            total,
+            budget,
+            files: Vec::new(),
+            failed: Vec::new(),
+            capacity_exceeded: false,
+        });
+        Some((id, cancel))
+    }
+
+    fn accept_attachment_event(
+        &mut self,
+        id: AttachmentBatchId,
+        event: AttachmentEvent,
+        staged: &mut Vec<AttachmentFile>,
+    ) -> Option<AttachmentUpdate> {
+        let batch = self.batch.as_mut().filter(|batch| batch.id == id)?;
+        match event {
+            AttachmentEvent::Selected(total) => batch.total = Some(total),
+            AttachmentEvent::File(Ok(mut file)) => {
+                // Never show a successful chip for text the provider won't receive.
+                if file.kind == "IMAGE" {
+                    if batch.budget.fit_image(&file) {
+                        batch.files.push(file);
+                    } else {
+                        batch.capacity_exceeded = true;
+                        batch.failed.push(file.name);
+                    }
+                } else if file.text.trim().is_empty() {
+                    batch.failed.push(file.name);
+                } else if batch.budget.remaining() == 0 {
+                    batch.capacity_exceeded = true;
+                    batch.failed.push(file.name);
+                } else if batch.budget.fit_staged(&mut file) && file.text.trim().is_empty() {
+                    batch.budget.remove_staged(&file);
+                    batch.capacity_exceeded = true;
+                    batch.failed.push(file.name);
+                } else {
+                    batch.files.push(file);
+                }
+            }
+            AttachmentEvent::File(Err(name)) => batch.failed.push(name),
+            AttachmentEvent::Settled { interrupted } => {
+                let mut batch = self.batch.take().unwrap();
+                if staged.is_empty() {
+                    *staged = std::mem::take(&mut batch.files);
+                } else {
+                    staged.append(&mut batch.files);
+                }
+                return Some(AttachmentUpdate::Settled {
+                    failed: std::mem::take(&mut batch.failed),
+                    interrupted,
+                    capacity_exceeded: batch.capacity_exceeded,
+                });
+            }
+        }
+        Some(AttachmentUpdate::Progress)
+    }
+
+    fn begin(
+        &mut self,
+        input: &mut super::text_input::TextBuffer,
+        pending: &mut Vec<AttachmentFile>,
+    ) {
+        self.invalidate_loads();
+        if self.original.is_some() {
+            // Moving directly to another message abandons only this edit's additions.
+            pending.clear();
+        } else {
+            self.original = Some(StashedDraft {
+                input: std::mem::replace(input, super::text_input::TextBuffer::new(true)),
+                files: std::mem::take(pending),
+            });
+        }
+    }
+
+    fn finish(&mut self, pending: &mut Vec<AttachmentFile>) -> Option<StashedDraft> {
+        self.invalidate_loads();
+        self.edit_chars = 0;
+        let mut draft = self.original.take()?;
+        *pending = std::mem::take(&mut draft.files);
+        Some(draft)
+    }
+}
+
+fn apply_message_edit(
+    chat: &mut Conversation,
+    pos: usize,
+    prompt: String,
+    mut additions: Vec<AttachmentFile>,
+) -> bool {
+    let mut rejected_images = false;
+    let compaction_pos = chat.compaction.as_ref().and_then(|comp| {
+        chat.messages
+            .iter()
+            .position(|m| m.id == comp.through_message_id)
+    });
+    if chat.compaction.is_some() && compaction_pos.is_none_or(|comp_pos| pos <= comp_pos) {
+        // Editing summarized history invalidates the summary. A missing
+        // boundary is invalid too; never leave a dangling reference behind.
+        chat.compaction = None;
+    }
+    let message = &mut chat.messages[pos];
+    message.content = prompt;
+    if !additions.is_empty() {
+        // Recheck the current limits: the skill can change after staging.
+        let images_before = additions
+            .iter()
+            .filter(|attachment| attachment.kind == "IMAGE")
+            .count();
+        crate::attachments::fit_additions_to_budget(
+            &message.attachments,
+            &mut additions,
+            chat.skill == Some(SkillId::Book),
+        );
+        rejected_images = images_before
+            > additions
+                .iter()
+                .filter(|attachment| attachment.kind == "IMAGE")
+                .count();
+        if message.attachments.is_empty() {
+            message.attachments = additions;
+        } else {
+            message.attachments.extend(additions);
+        }
+    }
+    chat.invalidate_prediction();
+    chat.messages.truncate(pos + 1);
+    chat.updated_at = Utc::now().timestamp_millis();
+    rejected_images
+}
+
+/// Start at the most recent measured turn and estimate only the unreported
+/// suffix. A compacted prefix no longer occupies its original context.
+fn context_tokens(chat: &Conversation, skip: Option<&str>, replace: Option<&str>) -> usize {
+    let mut chars = 0usize;
+    for msg in chat.messages.iter().rev() {
+        if let Some(summary) = &chat.compaction
+            && summary.through_message_id == msg.id
+        {
+            chars += summary.summary.chars().count() + crate::compaction::COMPACTION_ACK.len();
+            break;
+        }
+        if skip == Some(&msg.id) || replace == Some(&msg.id) || msg.error.unwrap_or(false) {
+            continue;
+        }
+        if let Some(usage) = &msg.usage {
+            let reasoning = usage
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0);
+            if let Some(total) = usage.total_tokens.or_else(|| {
+                Some(
+                    usage
+                        .prompt_tokens?
+                        .saturating_add(usage.completion_tokens?),
+                )
+            }) {
+                // Provider reasoning tokens are not re-sent in subsequent prompts.
+                let effective = total.saturating_sub(reasoning);
+                return (effective as usize).saturating_add(estimate_tokens(chars));
+            }
+            if let Some(input) = usage.prompt_tokens {
+                return (input as usize)
+                    .saturating_add(estimate_tokens(chars + msg.content.chars().count()));
+            }
+        }
+        chars += msg.content.chars().count();
+        for file in &msg.attachments {
+            if file.kind != "IMAGE" {
+                chars += file.chars;
+            }
+        }
+    }
+    estimate_tokens(chars)
+}
+
+pub struct UtterApp {
+    /// Cloneable task handle; the owned runtime is shut down explicitly in Drop.
+    pub rt: Handle,
+    runtime: Option<Runtime>,
+    pub(crate) shutdown_reporter: crate::shutdown::ShutdownReporter,
+    pub http: reqwest::Client,
+    pub env: EnvConfig,
+
+    // Persisted state
+    pub chats: Vec<Arc<Conversation>>,
+    /// Bumped on every change to `chats`; keys the sidebar search cache.
+    pub chats_rev: u64,
+    context_estimate: Option<(u64, usize, usize)>,
+    pub sidebar_search: crate::ui::sidebar::SidebarSearch,
+    pub active_id: Option<String>,
+    pub settings: Settings,
+    pub theme_mode: ThemeMode,
+    pub synced_titlebar_theme: Option<ThemeLook>,
+    /// Cached OS light/dark appearance; drives `ThemeMode::Auto` resolution.
+    pub system_dark: bool,
+    pub sidebar_collapsed: bool,
+    pub intro_seen: bool,
+    /// Chats currently open as tabs (ordered); `active_id` is the active tab.
+    pub open_tabs: Vec<String>,
+    /// The composer holds an unsent new chat that has no id yet — rendered as
+    /// a transient "New chat" tab until the first message creates the chat.
+    pub new_tab_pending: bool,
+
+    // Animation & timing state, stepped per display frame in `advance_frame`
+    pub last_tick_at: Instant,
+    /// Whether the previous frame asked for another animation frame. When it didn't, the
+    /// gap since `last_tick_at` is idle time, not animation time.
+    pub frame_was_animating: bool,
+    /// Time base of decorative loops; stops while decoration is paused.
+    pub decor_clock: DecorClock,
+    /// Motion is enabled and the window is visible, regardless of focus.
+    pub decor_live: bool,
+    /// Paces decoration-only frames to the motion mode's rate.
+    pub decor_pacer: Rc<DecorPacer>,
+    /// Observe visibility for animation and activation for toast hover.
+    pub decor_observers: Vec<Subscription>,
+    pub sidebar_anim: f32, // 1.0 = open, 0.0 = collapsed
+    pub search_anim: f32,  // 1.0 = open, 0.0 = closed
+    pub scroll_btn_anim: f32,
+    pub pill_tooltip_anim: f32,
+    pub(super) composer_focus_anim: f32,
+    pub(super) composer_motion: super::composer::ComposerMotion,
+    pub(super) slash_palette: super::composer::SlashPalette,
+    pub(super) predictions: super::predictions::Controller,
+    pub(super) prediction_ui: super::composer::PredictionUi,
+    pub(super) chrome_selection: super::tabs::ChromeSelection,
+    pub(super) tab_motion: super::tabs::TabMotion,
+    pub dna_state: DnaState,
+    pub dna_helix: Entity<DnaHelixView>,
+    pub dna_pulse_seq: u64,
+    pub(super) prev_reasoning_effort: Option<String>,
+    pub(super) slash_tab_consumed: bool,
+    pub star_border: StarBorderState,
+    /// Animated phase age, independent of the status pill's real elapsed counter.
+    pill_phase: Option<(Instant, f32)>,
+    pub empty_opened_at: Instant,
+    pub popover_opened_at: Instant,
+    header_popover_opened_at: Instant,
+    /// `(which, started_at)` while a header popover is animating closed.
+    popover_exit: Option<(PopoverExit, Instant)>,
+    /// Entrance-only effects at or before this event have already been settled.
+    motion_settled_at: Option<Instant>,
+    pub copied_feedback: Option<(String, Instant)>,
+    pub hovered_pill: Option<&'static str>,
+    pub last_hovered_pill: Option<&'static str>,
+    pub ostaver_hovered: bool,
+    pub ostaver_hover_anim: f32,
+    pub scrollbar_dragging: bool,
+    pub scrollbar_drag_offset: f32,
+    tail_glide: Option<TailGlide>,
+    pub caret_reset_at: Instant,
+    pub input_focused_last_render: bool,
+    pub message_appeared_at: HashMap<String, Instant>,
+    pub(super) reply_reveal: Option<super::animations::ReplyReveal>,
+    pub(super) thinking_panel: Option<super::animations::ThinkingPanel>,
+    pub(super) activity_rows: super::thought_line::ActivityRows,
+    pub(super) expanded_groups: HashSet<String>,
+    pub done_pill_state: Option<(String, Instant, f32)>,
+    /// Eased per-element hover transitions (replaces instant `.hover()` flips).
+    pub hovers: Entity<HoverSet>,
+    /// The actual painted palette when the latest theme change occurred.
+    theme_from: UtterTheme,
+    theme_anim: f32,
+    theme_blend: Option<UtterTheme>,
+
+    // Runtime state
+    pub models: Vec<ProviderModel>,
+    model_refresh: u64,
+    pub(super) chatgpt_sign_in_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) chatgpt_sign_in_url: Option<String>,
+    pub(super) chatgpt_sign_in_error: Option<String>,
+    pub(super) generations: HashMap<String, super::generation::Generation>,
+    pub(super) tool_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) pending_restore: Option<super::harness::PendingRestore>,
+    pub persist_dirty_at: Option<Instant>,
+    pub(super) books_cache: Option<super::book_cache::BookCache>,
+
+    // Composer & editing state
+    pub composer_input: Entity<TextInput>,
+    pub pending_attachments: Vec<AttachmentFile>,
+    composer_session: ComposerSession,
+    pub pending_skill: Option<SkillId>,
+    pub editing_message_id: Option<String>,
+
+    // Sidebar search & rename
+    pub search_open: bool,
+    pub search_input: Entity<TextInput>,
+    pub search_query: String,
+    pub thread_find_open: bool,
+    pub thread_find_input: Entity<TextInput>,
+    pub thread_find_query: String,
+    pub renaming_chat_id: Option<String>,
+    pub rename_input: Entity<TextInput>,
+
+    // Popovers & Modals
+    pub settings_open: bool,
+    pub settings_ui: SettingsUiState,
+    pub model_dropdown_open: bool,
+    pub details_open: bool,
+    pub book_index_open: bool,
+    pub book_search_input: Entity<TextInput>,
+    pub book_search_query: String,
+    pub suggestion_modal: Option<(String, ResponseSuggestion)>,
+    pub pending_import: Option<PendingImport>,
+
+    // Settings inputs
+    pub system_prompt_input: Entity<TextInput>,
+    pub api_key_input: Entity<TextInput>,
+    pub api_base_url_input: Entity<TextInput>,
+    pub abl_key_input: Entity<TextInput>,
+    pub abl_base_url_input: Entity<TextInput>,
+    pub abl_model_input: Entity<TextInput>,
+
+    // Expandable message sections
+    pub expanded_thinking: HashSet<String>,
+    pub expanded_compaction: HashSet<String>,
+    pub expanded_tools: HashSet<String>,
+
+    // Harness (agent tools) state
+    pub permission_engine: crate::harness::PermissionEngine,
+    pub pending_approval: Option<PendingApproval>,
+    pub last_focused_approval_id: Option<String>,
+
+    // Scroll & toast
+    pub messages_scroll: ListState,
+    pub message_list_width: Pixels,
+    pub(super) message_list_chat: Option<String>,
+    pub(super) thread_find: ThreadFind,
+    pub(super) toast: Option<ToastState>,
+    pub temp_slider_dragging: bool,
+    pub temp_slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub pending_composer_focus: bool,
+    pub root_focus: FocusHandle,
+
+    // First-launch intro overlay (`None` once dismissed)
+    pub intro: Option<IntroState>,
+}
+
+fn repair_chat_selection(
+    chats: &[Arc<Conversation>],
+    active_id: Option<String>,
+    persisted_tabs: &[String],
+) -> (Option<String>, Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut tabs: Vec<String> = persisted_tabs
+        .iter()
+        .filter(|id| !id.trim().is_empty() && chats.iter().any(|c| c.id == id.as_str()))
+        .filter(|id| seen.insert((*id).clone()))
+        .cloned()
+        .collect();
+    let active = match active_id {
+        Some(id) if chats.iter().any(|c| c.id == id) => Some(id),
+        Some(_) => tabs
+            .first()
+            .cloned()
+            .or_else(|| chats.first().map(|c| c.id.clone())),
+        None => None,
+    };
+    if let Some(id) = &active
+        && !tabs.iter().any(|tab| tab == id)
+    {
+        tabs.push(id.clone());
+    }
+    (active, tabs)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GlobalShortcut {
+    CycleTab(bool),
+    Command(String),
+    None,
+}
+
+fn classify_global_shortcut(key: &str, modifiers: Modifiers) -> GlobalShortcut {
+    let command = modifiers.control || modifiers.platform;
+    // Tab is routed before the generic unshifted Command branch so both
+    // Ctrl+Tab and Ctrl+Shift+Tab reach the tab cycler.
+    if command && !modifiers.alt && key == "tab" {
+        return GlobalShortcut::CycleTab(modifiers.shift);
+    }
+    // Native macOS tab-cycling chords: Cmd+Shift+[ / Cmd+Shift+] (GPUI may report
+    // either the base bracket or shifted brace depending on layout).
+    if modifiers.platform && modifiers.shift && !modifiers.control && !modifiers.alt {
+        if matches!(key, "[" | "{") {
+            return GlobalShortcut::CycleTab(true);
+        }
+        if matches!(key, "]" | "}") {
+            return GlobalShortcut::CycleTab(false);
+        }
+    }
+    if command && !modifiers.alt && !modifiers.shift {
+        return GlobalShortcut::Command(normalize_shortcut_key(key).into_owned());
+    }
+    GlobalShortcut::None
+}
+
+impl UtterApp {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        shutdown_reporter: crate::shutdown::ShutdownReporter,
+    ) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let rt = runtime.handle().clone();
+        let http = build_http_client();
+        let env = EnvConfig::load();
+        let (persisted, load_warnings) = load_state_with_warning();
+        let language = persisted.settings.language;
+        let load_warning = load_warnings.map(|warnings| warnings.message(language));
+        let now = Instant::now();
+        let system_dark = !matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+        );
+        let chats = persisted.conversations;
+        // Repair persisted selection defensively: invalid active IDs and
+        // non-consecutive duplicate tabs must not survive a restart.
+        let (active_id, open_tabs) =
+            repair_chat_selection(&chats, persisted.active_id.clone(), &persisted.open_tabs);
+
+        sync_native_titlebar_theme(window, persisted.theme.resolve(system_dark));
+        apply_window_icons(window);
+        window
+            .observe_window_appearance({
+                let entity = cx.entity().downgrade();
+                move |window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        let sys_dark = !matches!(
+                            window.appearance(),
+                            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+                        );
+                        if sys_dark != this.system_dark {
+                            // In Auto mode the resolved look just flipped:
+                            // crossfade from the previous look like a toggle.
+                            if this.theme_mode == ThemeMode::Auto {
+                                this.retarget_theme();
+                            }
+                            this.system_dark = sys_dark;
+                        }
+                        // Force the titlebar re-sync with the resolved look.
+                        this.synced_titlebar_theme = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+
+        let send_on_enter = persisted.settings.send_on_enter;
+        let composer_input = cx.new(|cx| {
+            let mut input = TextInput::new(language.message_placeholder(), true, cx)
+                .with_media_paste(true)
+                .with_submit_on_enter(send_on_enter);
+            input.focus_handle = input.focus_handle.clone().tab_index(0).tab_stop(true);
+            input
+        });
+        let search_input =
+            cx.new(|cx| TextInput::new(language.search_chats_placeholder(), false, cx));
+        let thread_find_input = cx.new(|cx| TextInput::new(language.find_placeholder(), false, cx));
+        let rename_input = cx.new(|cx| TextInput::new(language.rename_placeholder(), false, cx));
+        let book_search_input =
+            cx.new(|cx| TextInput::new(language.book_index_search_placeholder(), false, cx));
+
+        let system_prompt_input = cx.new(|cx| {
+            TextInput::new(language.system_prompt_placeholder(), true, cx)
+                .with_submit_on_enter(false)
+                .with_max_len(8000)
+                .with_value(persisted.settings.system_prompt.clone())
+        });
+        let api_key_input = cx.new(|cx| {
+            TextInput::new(language.api_key_placeholder(), false, cx)
+                .with_masked(true)
+                .with_value(persisted.settings.api_key.clone())
+        });
+        let api_base_url_input = cx.new(|cx| {
+            TextInput::new(&env.api_base_url, false, cx)
+                .with_value(persisted.settings.api_base_url.clone())
+        });
+        let abl_key_input = cx.new(|cx| {
+            TextInput::new(language.abl_key_placeholder(), false, cx)
+                .with_masked(true)
+                .with_value(persisted.settings.abl_api_key.clone())
+        });
+        let abl_base_url_input = cx.new(|cx| {
+            TextInput::new(&env.abl_api_base_url, false, cx)
+                .with_value(persisted.settings.abl_api_base_url.clone())
+        });
+        let abl_model_input = cx.new(|cx| {
+            TextInput::new(&env.abl_model, false, cx)
+                .with_value(persisted.settings.abl_model.clone())
+        });
+
+        let hovers = cx.new(|_| HoverSet::default());
+
+        // Observe every inline-rendered TextInput + HoverSet so cursor moves,
+        // selections, rename typing, and code-block hovers repaint immediately
+        // without depending on an idle polling loop.
+        for ti in [
+            &composer_input,
+            &search_input,
+            &thread_find_input,
+            &rename_input,
+            &book_search_input,
+            &system_prompt_input,
+            &api_key_input,
+            &api_base_url_input,
+            &abl_key_input,
+            &abl_base_url_input,
+            &abl_model_input,
+        ] {
+            cx.observe(ti, |this, _, cx| {
+                this.caret_reset_at = Instant::now();
+                cx.notify();
+            })
+            .detach();
+        }
+        cx.observe(&hovers, |_, _, cx| cx.notify()).detach();
+
+        cx.subscribe(&composer_input, |this, _, event: &TextInputEvent, cx| {
+            if this.prediction_input_event(event, cx) {
+                return;
+            }
+            match event {
+                TextInputEvent::Change(val) => {
+                    this.slash_palette.update_query(val, this.settings.motion);
+                    cx.notify();
+                }
+                TextInputEvent::ArrowUp if this.slash_palette.is_open() => {
+                    this.slash_palette.move_selection(true);
+                    cx.notify();
+                }
+                TextInputEvent::ArrowDown if this.slash_palette.is_open() => {
+                    this.slash_palette.move_selection(false);
+                    cx.notify();
+                }
+                TextInputEvent::Tab if this.slash_palette.is_open() => {
+                    if let Some(cmd) = this.slash_palette.selected() {
+                        let trig = format!("{} ", cmd.trigger);
+                        this.composer_input
+                            .update(cx, |ti, cx| ti.set_value(trig, cx));
+                        this.close_slash_palette();
+                        this.slash_tab_consumed = true;
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    if let Some(cmd) = this.slash_palette.selected() {
+                        this.submit_slash_command(cmd.id, "", cx);
+                        return;
+                    }
+                    this.send_current_input(cx);
+                }
+                TextInputEvent::Escape => {
+                    this.close_top_overlay(cx);
+                }
+                TextInputEvent::PastePaths(paths) => {
+                    this.attach_paths(paths, cx);
+                }
+                TextInputEvent::PasteImage { bytes, ext } => {
+                    let name = Language::English.attachment_clipboard_image().to_string();
+                    this.load_attachments(
+                        Some(1),
+                        || AttachmentSource::Image {
+                            bytes: bytes.clone(),
+                            ext: ext.clone(),
+                            name,
+                        },
+                        cx,
+                    );
+                }
+                _ => {}
+            }
+        })
+        .detach();
+
+        cx.subscribe(&thread_find_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = event {
+                this.thread_find_query = val.clone();
+                cx.notify();
+            } else if matches!(event, TextInputEvent::Escape) {
+                this.close_top_overlay(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(
+            &search_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.search_query = val.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    if let Some(target_id) = this.sidebar_first_match() {
+                        this.select_chat(target_id, cx);
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.close_top_overlay(cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &rename_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(val) => {
+                    this.commit_rename(val.clone(), cx);
+                }
+                TextInputEvent::Escape => {
+                    this.close_top_overlay(cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe(&book_search_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = event {
+                this.book_search_query = val.clone();
+                cx.notify();
+            } else if matches!(event, TextInputEvent::Escape) {
+                this.close_top_overlay(cx);
+            }
+        })
+        .detach();
+
+        // Settings input subscriptions (debounced async persistence + Escape dismiss)
+        cx.subscribe(
+            &system_prompt_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(v) => {
+                    this.settings.system_prompt = v.clone();
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => this.close_top_overlay(cx),
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &api_key_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(_) if this.intro.is_some() => {
+                    this.intro_next(cx);
+                }
+                TextInputEvent::Change(v) => {
+                    this.settings.api_origin = crate::models::provider_origin(
+                        this.env.effective_api_base_url(&this.settings),
+                    );
+                    this.cancel_prediction();
+                    this.settings.api_key = v.clone();
+                    this.model_refresh = this.model_refresh.wrapping_add(1);
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => {
+                    if this.intro.is_some() {
+                        this.refresh_models(cx);
+                        this.finish_intro();
+                        cx.notify();
+                    } else {
+                        this.close_top_overlay(cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &api_base_url_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(_) if this.intro.is_some() => {
+                    this.intro_next(cx);
+                }
+                TextInputEvent::Change(v) => {
+                    this.cancel_prediction();
+                    this.settings.api_base_url = v.clone();
+                    this.model_refresh = this.model_refresh.wrapping_add(1);
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => {
+                    if this.intro.is_some() {
+                        this.refresh_models(cx);
+                        this.finish_intro();
+                        cx.notify();
+                    } else {
+                        this.close_top_overlay(cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &abl_key_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(v) => {
+                    this.settings.abl_origin = crate::models::provider_origin(
+                        this.env.effective_abl_base_url(&this.settings),
+                    );
+                    this.cancel_prediction();
+                    this.settings.abl_api_key = v.clone();
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => this.close_top_overlay(cx),
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &abl_base_url_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(v) => {
+                    this.cancel_prediction();
+                    this.settings.abl_api_base_url = v.clone();
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => this.close_top_overlay(cx),
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &abl_model_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(v) => {
+                    this.cancel_prediction();
+                    this.settings.abl_model = v.clone();
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => this.close_top_overlay(cx),
+                _ => {}
+            },
+        )
+        .detach();
+
+        // Housekeeping and real deadlines are independent of animation frames.
+        cx.spawn(async move |this, cx| {
+            const INTERVAL: Duration = Duration::from_millis(250);
+            let mut wait = INTERVAL;
+            let mut last_caret = false;
+            let mut last_status_second = None;
+            let mut last_approval_second = None;
+            loop {
+                smol::Timer::after(wait).await;
+                let Ok(next_wait) = this.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    let mut next_wait = INTERVAL;
+                    if crate::storage::take_save_failure() {
+                        this.show_toast(this.settings.language.save_failed().to_owned(), None, cx);
+                    }
+                    if let Some(dirty_at) = this.persist_dirty_at
+                        && now.saturating_duration_since(dirty_at) >= Duration::from_millis(300)
+                    {
+                        this.persist();
+                    }
+
+                    let mode = this.settings.motion;
+                    let caret = this.caret_on();
+                    let status_second = this.active_generation().map(|run| {
+                        (
+                            run.started,
+                            now.saturating_duration_since(run.started).as_secs(),
+                        )
+                    });
+                    let approval_second = this.pending_approval.as_ref().map(|approval| {
+                        now.saturating_duration_since(approval.requested_at)
+                            .as_secs()
+                    });
+                    let mut should_notify =
+                        (mode.animated() && this.input_focused_last_render && caret != last_caret)
+                            || (!mode.animated()
+                                && status_second.is_some()
+                                && status_second != last_status_second)
+                            || approval_second.is_some_and(|_| {
+                                mode.animated() || approval_second != last_approval_second
+                            })
+                            || (!this.frame_was_animating && this.decor_wake_due());
+                    last_caret = caret;
+                    last_status_second = status_second;
+                    last_approval_second = approval_second;
+
+                    // Wake at the semantic expiry, not repeatedly during the hold.
+                    for (started, ttl) in [
+                        (
+                            this.copied_feedback.as_ref().map(|(_, time)| *time),
+                            COPIED_FEEDBACK_TTL,
+                        ),
+                        (
+                            this.done_pill_state.as_ref().map(|(_, time, _)| *time),
+                            DONE_PILL_TTL,
+                        ),
+                    ] {
+                        if let Some(started) = started {
+                            let remaining = (started + ttl).saturating_duration_since(now);
+                            should_notify |= remaining.is_zero();
+                            if !remaining.is_zero() {
+                                next_wait = next_wait.min(remaining);
+                            }
+                        }
+                    }
+                    if let Some(toast) = &this.toast
+                        && !toast.clock.paused()
+                    {
+                        let remaining = toast.clock.remaining(now);
+                        let fade = Duration::from_secs_f32(mode.duration(MotionCue::ToastOut));
+                        if remaining <= fade {
+                            should_notify = true;
+                            if !remaining.is_zero() {
+                                next_wait = next_wait.min(remaining);
+                            }
+                        } else {
+                            next_wait = next_wait.min(remaining - fade);
+                        }
+                    }
+                    if should_notify {
+                        cx.notify();
+                    }
+                    next_wait
+                }) else {
+                    break;
+                };
+                wait = next_wait;
+            }
+        })
+        .detach();
+
+        let engine_roots: Vec<PathBuf> = persisted
+            .settings
+            .trusted_folders
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let permission_rules = persisted.settings.permission_rules.clone();
+        let sidebar_anim = if persisted.sidebar_collapsed {
+            0.0
+        } else {
+            1.0
+        };
+
+        let motion = persisted.settings.motion;
+        let tab_motion = super::tabs::TabMotion::new(&open_tabs, false, active_id.as_deref());
+        let initial_theme = UtterTheme::for_mode(persisted.theme.resolve(system_dark));
+        let dna_helix = cx.new(|_| DnaHelixView::new(initial_theme, motion));
+        let mut app = Self {
+            rt,
+            runtime: Some(runtime),
+            shutdown_reporter,
+            http,
+            env,
+            chats,
+            chats_rev: 0,
+            context_estimate: None,
+            sidebar_search: Default::default(),
+            active_id,
+            settings: persisted.settings,
+            theme_mode: persisted.theme,
+            synced_titlebar_theme: Some(persisted.theme.resolve(system_dark)),
+            system_dark,
+            sidebar_collapsed: persisted.sidebar_collapsed,
+            intro_seen: persisted.intro_seen,
+            open_tabs,
+            new_tab_pending: false,
+            last_tick_at: now,
+            frame_was_animating: false,
+            decor_clock: DecorClock::new(now),
+            decor_live: false,
+            decor_pacer: Rc::default(),
+            decor_observers: Vec::new(),
+            sidebar_anim,
+            search_anim: 0.0,
+            scroll_btn_anim: 0.0,
+            pill_tooltip_anim: 0.0,
+            composer_focus_anim: 0.0,
+            composer_motion: Default::default(),
+            slash_palette: Default::default(),
+            predictions: Default::default(),
+            prediction_ui: Default::default(),
+            chrome_selection: Default::default(),
+            tab_motion,
+            dna_state: DnaState::new(),
+            dna_helix,
+            dna_pulse_seq: 0,
+            prev_reasoning_effort: None,
+            slash_tab_consumed: false,
+            star_border: StarBorderState::new(),
+            pill_phase: None,
+            empty_opened_at: now,
+            popover_opened_at: now,
+            header_popover_opened_at: now,
+            popover_exit: None,
+            motion_settled_at: (!motion.animated()).then_some(now),
+            copied_feedback: None,
+            hovered_pill: None,
+            last_hovered_pill: None,
+            ostaver_hovered: false,
+            ostaver_hover_anim: 0.0,
+            scrollbar_dragging: false,
+            scrollbar_drag_offset: 0.0,
+            tail_glide: None,
+            caret_reset_at: now,
+            input_focused_last_render: false,
+            message_appeared_at: HashMap::new(),
+            reply_reveal: None,
+            thinking_panel: None,
+            activity_rows: Default::default(),
+            expanded_groups: HashSet::new(),
+            done_pill_state: None,
+            hovers,
+            theme_from: UtterTheme::for_mode(persisted.theme.resolve(system_dark)),
+            theme_anim: 1.0,
+            theme_blend: None,
+            models: Vec::new(),
+            model_refresh: 0,
+            chatgpt_sign_in_cancel: None,
+            chatgpt_sign_in_url: None,
+            chatgpt_sign_in_error: None,
+            generations: HashMap::new(),
+            tool_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_restore: None,
+            persist_dirty_at: None,
+            books_cache: None,
+            composer_input,
+            pending_attachments: Vec::new(),
+            composer_session: ComposerSession::default(),
+            pending_skill: None,
+            editing_message_id: None,
+            search_open: false,
+            search_input,
+            search_query: String::new(),
+            thread_find_open: false,
+            thread_find_input,
+            thread_find_query: String::new(),
+            renaming_chat_id: None,
+            rename_input,
+            settings_open: false,
+            settings_ui: SettingsUiState::default(),
+            model_dropdown_open: false,
+            details_open: false,
+            book_index_open: false,
+            book_search_input,
+            book_search_query: String::new(),
+            suggestion_modal: None,
+            pending_import: None,
+            system_prompt_input,
+            api_key_input,
+            api_base_url_input,
+            abl_key_input,
+            abl_base_url_input,
+            abl_model_input,
+            expanded_thinking: HashSet::new(),
+            expanded_compaction: HashSet::new(),
+            expanded_tools: HashSet::new(),
+            permission_engine: crate::harness::PermissionEngine::new(
+                engine_roots,
+                permission_rules,
+            ),
+            pending_approval: None,
+            last_focused_approval_id: None,
+            messages_scroll: ListState::new(0, ListAlignment::Top, px(400.0)),
+            message_list_width: Pixels::ZERO,
+            message_list_chat: None,
+            thread_find: ThreadFind::default(),
+            toast: load_warning.map(|message| ToastState::new(message, None, now, 6_000)),
+            temp_slider_dragging: false,
+            temp_slider_bounds: Rc::new(Cell::new(None)),
+            pending_composer_focus: false,
+            root_focus: cx.focus_handle(),
+            intro: (!persisted.intro_seen).then(|| IntroState::new(now, motion)),
+        };
+
+        app.composer_motion.settle(
+            false,
+            app.settings.reasoning_effort == "max",
+            app.settings.abliterated,
+        );
+        if app.intro.is_some() {
+            // Intro navigation (Enter / arrows / Esc) is handled by the root key listener
+            window.focus(&app.root_focus, cx);
+        }
+        if app.active_id.is_some() {
+            app.messages_scroll.set_follow_mode(FollowMode::Tail);
+        }
+        app.restore_prediction();
+        app.refresh_models(cx);
+        app
+    }
+
+    /// Resolves presentation from model targets before rendering. Only unfinished
+    /// visual work can request another animation frame; input and data notify separately.
+    fn advance_frame(&mut self, window: &mut Window, cx: &mut Context<Self>, can_send: bool) {
+        use MotionCue::*;
+
+        let now = Instant::now();
+        let motion = self.settings.motion;
+        let decor_live = self.sync_decor(window, now);
+        let dt = if self.frame_was_animating {
+            now.saturating_duration_since(self.last_tick_at)
+                .as_secs_f32()
+                .min(0.08)
+        } else {
+            // A new interaction gets a real starting sample after an idle gap.
+            0.0
+        };
+        self.last_tick_at = now;
+
+        let body_visible = !self.intro.as_ref().is_some_and(IntroState::is_opaque);
+        let phase_started = self.active_generation().map(|run| run.phase_started);
+        let streaming = phase_started.is_some();
+        self.pill_phase = phase_started.map(|at| {
+            let age = self
+                .pill_phase
+                .filter(|(previous, _)| *previous == at)
+                .map_or(0.0, |(_, age)| {
+                    if decor_live && body_visible {
+                        age + dt * motion.travel(1.0, 0.58)
+                    } else {
+                        age
+                    }
+                });
+            (at, age)
+        });
+        let helix_visible = self.sidebar_anim > 0.01;
+        let star_live = motion.expressive()
+            && (can_send || self.star_border.flash > 0.01 || !self.star_border.pulses.is_empty());
+        if decor_live && body_visible && star_live {
+            self.star_border.tick(dt);
+        }
+        let current_theme = self.theme();
+        let pulse_seq = self.dna_pulse_seq;
+        self.dna_helix.update(cx, |helix, _| {
+            helix.sync(
+                current_theme,
+                motion,
+                streaming,
+                helix_visible && body_visible,
+                decor_live,
+                pulse_seq,
+            );
+        });
+
+        self.hovers.update(cx, |h, _| h.tick(dt, motion));
+        let mut transitioning = motion.approach(Theme, &mut self.theme_anim, true, dt);
+        self.theme_blend = transitioning.then(|| {
+            blend_themes(
+                self.theme_from,
+                UtterTheme::for_mode(self.theme_look()),
+                ease_crossfade(self.theme_anim),
+            )
+        });
+        transitioning |= self.advance_tail_glide(now);
+        let tip_target = self.hovered_pill.is_some();
+        let scrolled_up = self.is_scrolled_up();
+        let composer_focused = self.composer_input.read(cx).focus_handle.is_focused(window);
+        for (value, target, cue) in [
+            (&mut self.sidebar_anim, !self.sidebar_collapsed, Sidebar),
+            (&mut self.search_anim, self.search_open, Search),
+            (&mut self.scroll_btn_anim, scrolled_up, ScrollButton),
+            (&mut self.pill_tooltip_anim, tip_target, Tooltip),
+            (
+                &mut self.ostaver_hover_anim,
+                self.ostaver_hovered,
+                WordmarkHover,
+            ),
+            (
+                &mut self.composer_focus_anim,
+                composer_focused,
+                ComposerFocus,
+            ),
+        ] {
+            transitioning |= motion.approach(cue, value, target, dt);
+        }
+        if self.pill_tooltip_anim == 0.0 && !tip_target {
+            self.last_hovered_pill = None;
+        }
+
+        if self
+            .copied_feedback
+            .as_ref()
+            .is_some_and(|(_, at)| now >= *at + COPIED_FEEDBACK_TTL)
+        {
+            self.copied_feedback = None;
+        }
+        if self
+            .done_pill_state
+            .as_ref()
+            .is_some_and(|(_, at, _)| now >= *at + DONE_PILL_TTL)
+        {
+            self.done_pill_state = None;
+        }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.clock.remaining(now).is_zero())
+        {
+            self.toast = None;
+        }
+        self.message_appeared_at.retain(|_, at| {
+            now.saturating_duration_since(*at).as_secs_f32() < motion.duration(Message)
+        });
+        if self.popover_exit.is_some_and(|(_, at)| {
+            motion.progress(PopoverOut, now.saturating_duration_since(at).as_secs_f32()) >= 1.0
+        }) {
+            self.popover_exit = None;
+        }
+
+        let slash_animating = self.slash_palette.advance(now, motion);
+        let composer_animating = self.composer_motion.advance(
+            motion,
+            now,
+            dt,
+            self.slash_palette.is_open(),
+            self.settings.reasoning_effort == "max",
+            self.settings.abliterated,
+        ) || slash_animating;
+        let chrome_animating = self.advance_chrome_selection(now);
+        let tabs_animating = self.advance_tab_motion(now);
+        let header_animating = self.popover_exit.is_some()
+            || ((self.details_open || self.settings_open)
+                && self.header_popover_progress(now) < 1.0);
+        let popover_animating = (self.book_index_open
+            || self.suggestion_modal.is_some()
+            || self.pending_import.is_some())
+            && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0;
+        let empty_span = motion
+            .duration(EmptyHero)
+            .max(motion.stagger(3, 3) + motion.duration(EmptyCard));
+        let empty_animating = self
+            .active_chat()
+            .is_none_or(|chat| chat.messages.is_empty())
+            && self.motion_age(self.empty_opened_at) < empty_span;
+        let toast_animating = self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.clock.animating(now, motion));
+        let done_animating = decor_live
+            && motion.expressive()
+            && self
+                .done_pill_state
+                .as_ref()
+                .is_some_and(|(_, at, _)| self.motion_age(*at) < DONE_PILL_TTL.as_secs_f32());
+
+        let revealing = self.advance_reply(now);
+        self.thinking_panel
+            .take_if(|panel| !decor_live || !panel.track.running(now, motion, ThinkingPanel));
+        let functional = decor_live
+            && (self.intro_animating()
+                || transitioning
+                || self.hovers.read(cx).is_animating()
+                || (body_visible
+                    && (chrome_animating
+                        || tabs_animating
+                        || composer_animating
+                        || self.settings_motion_running(now)
+                        || revealing
+                        || self.thinking_panel.is_some()
+                        || !self.message_appeared_at.is_empty()
+                        || empty_animating
+                        || header_animating
+                        || popover_animating
+                        || toast_animating)));
+        // Sidebar helix animates inside its own `DnaHelixView` child entity so
+        // idle frames do not rebuild the full root `UtterApp` tree.
+        let decor = decor_live
+            && body_visible
+            && (streaming || star_live || done_animating || self.decor_wake_due());
+        // GPUI already paces inactive windows at 30 Hz. Don't stack the Balanced
+        // pacer on top of it or a slightly early platform tick can cost a frame.
+        if functional || (decor && (motion.expressive() || !window.is_window_active())) {
+            self.decor_pacer.cancel();
+            window.request_animation_frame();
+        } else if decor {
+            self.decor_pacer
+                .schedule(window, cx.entity_id(), now, BALANCED_DECOR_INTERVAL);
+        } else {
+            self.decor_pacer.cancel();
+        }
+        self.frame_was_animating = functional || decor;
+    }
+
+    /// Focus changes affect frame pacing, not the animation timeline.
+    fn sync_decor(&mut self, window: &Window, now: Instant) -> bool {
+        let live = self.settings.motion.animated() && window.is_visible();
+        if live && !self.decor_live {
+            self.last_tick_at = now;
+            self.frame_was_animating = false;
+        }
+        self.decor_clock.set_running(live, now);
+        if !live {
+            self.decor_pacer.cancel();
+        }
+        self.decor_live = live;
+        live
+    }
+
+    /// Hidden windows may not get another frame until they are restored.
+    fn observe_decor_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_change = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let was_live = this.decor_live;
+            let now = Instant::now();
+            let resumed_toast = (!window.is_window_active() || !window.is_visible())
+                && this
+                    .toast
+                    .as_mut()
+                    .is_some_and(|toast| toast.clock.set_hovered(false, now));
+            if this.sync_decor(window, now) != was_live || resumed_toast {
+                cx.notify();
+            }
+        };
+        self.decor_observers = vec![
+            cx.observe_window_activation(window, on_change),
+            cx.observe_window_visibility(window, move |this, _, window, cx| {
+                on_change(this, window, cx)
+            }),
+        ];
+    }
+
+    /// Clocks for the footer OSTAVER wordmark under the current motion mode.
+    pub fn wordmark_clock(&self) -> WordmarkClock {
+        WordmarkClock::at(self.settings.motion, self.decor_clock.now_s(Instant::now()))
+    }
+
+    /// The idle heartbeat wakes the footer at the start of a decorative loop.
+    fn decor_wake_due(&self) -> bool {
+        self.decor_live
+            && !self.intro.as_ref().is_some_and(IntroState::is_opaque)
+            && WordmarkClock::in_motion(
+                self.settings.motion,
+                self.decor_clock.now_s(Instant::now()),
+                self.ostaver_hovered,
+            )
+    }
+
+    /// A steady streaming caret in Balanced and None; Full blinks while visible.
+    pub fn stream_caret_on(&self) -> bool {
+        !self.decor_live
+            || !self.settings.motion.expressive()
+            || ((self.decor_clock.now_s(Instant::now()) / 0.45) as u64).is_multiple_of(2)
+    }
+
+    /// Balanced dot patterns advance at a calmer tempo; None uses a fixed pose.
+    pub(super) fn pill_phase_s(&self) -> f32 {
+        self.pill_phase.map_or(0.0, |(_, age)| age)
+    }
+
+    pub(super) fn motion_age(&self, at: Instant) -> f32 {
+        if self.motion_settled_at.is_some_and(|settled| at <= settled) {
+            f32::INFINITY
+        } else {
+            at.elapsed().as_secs_f32()
+        }
+    }
+
+    pub fn set_motion(&mut self, mode: MotionMode, cx: &mut Context<Self>) {
+        if self.apply_motion(mode, cx) {
+            self.persist();
+            cx.notify();
+        }
+    }
+
+    fn apply_motion(&mut self, mode: MotionMode, cx: &mut Context<Self>) -> bool {
+        let old = self.settings.motion;
+        if old == mode {
+            return false;
+        }
+        let now = Instant::now();
+        let header_progress = self.header_popover_progress(now);
+        self.settings_ui.motion_changed(old, mode, now);
+        self.settings.motion = mode;
+        if let Some(glide) = &mut self.tail_glide {
+            let p = old.progress(
+                MotionCue::TailGlide,
+                now.saturating_duration_since(glide.started_at)
+                    .as_secs_f32(),
+            );
+            glide.started_at = motion_start_at(now, p, mode.duration(MotionCue::TailGlide));
+        }
+        self.motion_settled_at = Some(now);
+        self.slash_palette.settle();
+        self.tab_motion.settle(
+            &self.open_tabs,
+            self.new_tab_pending,
+            self.active_id.as_deref(),
+        );
+        self.composer_motion.settle(
+            self.slash_palette.is_open(),
+            self.settings.reasoning_effort == "max",
+            self.settings.abliterated,
+        );
+        self.snap_intro_motion();
+        self.message_appeared_at.clear();
+        self.reply_reveal = None;
+        self.thinking_panel = None;
+        self.decor_pacer.cancel();
+        if let Some(toast) = self.toast.as_mut() {
+            toast.clock.settle_entrance();
+        }
+        if mode.animated() {
+            if let Some((which, _)) = self.popover_exit {
+                self.popover_exit = Some((
+                    which,
+                    motion_start_at(
+                        now,
+                        1.0 - header_progress,
+                        mode.duration(MotionCue::PopoverOut),
+                    ),
+                ));
+            } else {
+                self.header_popover_opened_at =
+                    motion_start_at(now, header_progress, mode.duration(MotionCue::PopoverIn));
+            }
+        } else {
+            self.popover_exit = None;
+            self.theme_anim = 1.0;
+            self.theme_blend = None;
+            self.dna_state.rest();
+            self.pill_phase = None;
+            self.decor_clock.set_running(false, now);
+            self.decor_live = false;
+            self.hovers.update(cx, |hover, _| hover.tick(0.0, mode));
+        }
+        if !mode.expressive() {
+            self.star_border.settle();
+            self.dna_state.settle_flash();
+        }
+        self.caret_reset_at = now;
+        self.frame_was_animating = false;
+        true
+    }
+
+    /// Eased hover progress `0..=1` for `key`; marks the element rendered this frame.
+    pub fn hover_p(&self, key: &str, dur: f32, cx: &mut Context<Self>) -> f32 {
+        self.hovers.update(cx, |h, _| h.progress(key, dur))
+    }
+
+    /// Sets a hover target from a pointer event and repaints so the fade starts this frame.
+    pub fn set_hover(&self, key: &str, hovered: bool, cx: &mut Context<Self>) {
+        self.hovers.update(cx, |h, _| h.set(key, hovered));
+        cx.notify();
+    }
+
+    pub fn caret_on(&self) -> bool {
+        !self.decor_live
+            || ((self.caret_reset_at.elapsed().as_secs_f32() / 0.53) as u64).is_multiple_of(2)
+    }
+
+    pub fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.composer_input,
+            &self.search_input,
+            &self.thread_find_input,
+            &self.rename_input,
+            &self.book_search_input,
+            &self.system_prompt_input,
+            &self.api_key_input,
+            &self.api_base_url_input,
+            &self.abl_key_input,
+            &self.abl_base_url_input,
+            &self.abl_model_input,
+        ]
+        .iter()
+        .any(|ti| ti.read(cx).focus_handle.is_focused(window))
+    }
+
+    pub fn active_copied_key(&self) -> Option<&str> {
+        self.copied_feedback
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < COPIED_FEEDBACK_TTL)
+            .map(|(k, _)| k.as_str())
+    }
+
+    pub fn mark_copied(&mut self, key: impl Into<String>, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_feedback = Some((key.into(), Instant::now()));
+        cx.notify();
+    }
+
+    /// `(opacity, remaining slide travel)` of the popover or modal entrance.
+    pub fn popover_reveal(&self) -> (f32, f32) {
+        self.settings.motion.reveal(
+            MotionCue::PopoverIn,
+            self.motion_age(self.popover_opened_at),
+        )
+    }
+
+    pub(super) fn start_header_popover(&mut self, which: PopoverExit) {
+        let now = Instant::now();
+        let progress = if self
+            .popover_exit
+            .is_some_and(|(closing, _)| closing == which)
+        {
+            self.header_popover_progress(now)
+        } else {
+            0.0
+        };
+        self.popover_exit = None;
+        self.header_popover_opened_at = motion_start_at(
+            now,
+            progress,
+            self.settings.motion.duration(MotionCue::PopoverIn),
+        );
+    }
+
+    pub(super) fn popover_exit_is(&self, which: PopoverExit) -> bool {
+        self.popover_exit
+            .is_some_and(|(closing, _)| closing == which)
+            && self.header_popover_progress(Instant::now()) > 0.0
+    }
+
+    fn header_popover_progress(&self, now: Instant) -> f32 {
+        let motion = self.settings.motion;
+        if let Some((_, at)) = self.popover_exit {
+            return 1.0
+                - motion.progress(
+                    MotionCue::PopoverOut,
+                    now.saturating_duration_since(at).as_secs_f32(),
+                );
+        }
+        motion.progress(
+            MotionCue::PopoverIn,
+            now.saturating_duration_since(self.header_popover_opened_at)
+                .as_secs_f32(),
+        )
+    }
+
+    /// Close from the current reveal sample, including reversal during entrance.
+    pub fn begin_popover_exit(&mut self, which: PopoverExit) {
+        let now = Instant::now();
+        let progress = self.header_popover_progress(now);
+        let duration = self.settings.motion.duration(MotionCue::PopoverOut);
+        self.popover_exit = (duration > 0.0 && progress > 0.0)
+            .then(|| (which, motion_start_at(now, 1.0 - progress, duration)));
+    }
+
+    pub fn popover_reveal_exit(&self, which: PopoverExit) -> (f32, f32) {
+        let now = Instant::now();
+        if self
+            .popover_exit
+            .is_some_and(|(closing, _)| closing != which)
+        {
+            return reveal(
+                self.settings.motion.progress(
+                    MotionCue::PopoverIn,
+                    now.saturating_duration_since(self.header_popover_opened_at)
+                        .as_secs_f32(),
+                ),
+            );
+        }
+        reveal(self.header_popover_progress(now))
+    }
+
+    pub fn apply_temperature_drag(&mut self, mouse_x: f32) {
+        if let Some(bounds) = self.temp_slider_bounds.get() {
+            let w: f32 = bounds.size.width.into();
+            let ox: f32 = bounds.origin.x.into();
+            if w > 4.0 {
+                let frac = ((mouse_x - ox) / w).clamp(0.0, 1.0);
+                let val = ((frac * 20.0).round() as f64) * 0.1;
+                let rounded = (val * 10.0).round() / 10.0;
+                if (self.settings.temperature - rounded).abs() > 1e-4 {
+                    self.settings.temperature = rounded;
+                    self.schedule_persist();
+                }
+            }
+        }
+    }
+
+    /// Explicit navigation glides over at most one viewport so a distant jump
+    /// never lays out every intervening conversation row.
+    pub(super) fn jump_to_tail(&mut self, cx: &mut Context<Self>) {
+        let mode = self.settings.motion;
+        let max = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
+        let current = f32::from(self.messages_scroll.scroll_px_offset_for_scrollbar().y).abs();
+        let viewport = f32::from(self.messages_scroll.viewport_bounds().size.height);
+        let distance = (max - current).max(0.0).min(viewport);
+        if mode.animated() && distance > 1.0 {
+            self.tail_glide = Some(TailGlide {
+                distance,
+                started_at: Instant::now(),
+            });
+        } else {
+            self.tail_glide = None;
+            self.messages_scroll.set_follow_mode(FollowMode::Tail);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_tail_glide(&mut self) {
+        self.tail_glide = None;
+    }
+
+    fn advance_tail_glide(&mut self, now: Instant) -> bool {
+        let Some(glide) = &self.tail_glide else {
+            return false;
+        };
+        if self.active_id != self.message_list_chat {
+            self.cancel_tail_glide();
+            return false;
+        }
+        let p = self.settings.motion.progress(
+            MotionCue::TailGlide,
+            now.saturating_duration_since(glide.started_at)
+                .as_secs_f32(),
+        );
+        if p >= 1.0 {
+            self.tail_glide = None;
+            self.messages_scroll.set_follow_mode(FollowMode::Tail);
+            return false;
+        }
+        let max = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
+        let y = (max - glide.distance * (1.0 - ease_glide(p))).max(0.0);
+        self.messages_scroll
+            .set_offset_from_scrollbar(point(px(0.0), px(-y)));
+        true
+    }
+
+    pub fn apply_scrollbar_drag(&mut self, mouse_y: f32) {
+        let bounds = self.messages_scroll.viewport_bounds();
+        let h: f32 = bounds.size.height.into();
+        let oy: f32 = bounds.origin.y.into();
+        let max_y: f32 = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
+        if max_y > 4.0 && h >= 48.0 {
+            let track_top = oy + 8.0;
+            let track_h = (h - 16.0).max(16.0);
+            let viewport_ratio = (h / (h + max_y)).clamp(0.08, 0.85);
+            let thumb_h = (track_h * viewport_ratio).max(28.0);
+            let travel = (track_h - thumb_h).max(1.0);
+            let frac =
+                ((mouse_y - track_top - self.scrollbar_drag_offset) / travel).clamp(0.0, 1.0);
+            self.messages_scroll
+                .set_offset_from_scrollbar(point(px(0.0), px(-frac * max_y)));
+        }
+    }
+
+    pub fn is_scrolled_up(&self) -> bool {
+        let has_messages = self.active_chat().is_some_and(|c| !c.messages.is_empty());
+        if !has_messages {
+            return false;
+        }
+        let max_y = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
+        if max_y <= 32.0 {
+            return false;
+        }
+        let scrolled = f32::from(self.messages_scroll.scroll_px_offset_for_scrollbar().y).abs();
+        let dist_from_bottom = (max_y - scrolled).max(0.0);
+        dist_from_bottom > 72.0
+    }
+
+    /// The concrete palette look for the current mode (Auto resolves via the
+    /// cached OS appearance).
+    pub fn theme_look(&self) -> ThemeLook {
+        self.theme_mode.resolve(self.system_dark)
+    }
+
+    pub fn theme(&self) -> UtterTheme {
+        let mut theme = self
+            .theme_blend
+            .unwrap_or_else(|| UtterTheme::for_mode(self.theme_look()));
+        theme.contrast = self.settings.contrast;
+        theme
+    }
+
+    fn retarget_theme(&mut self) {
+        self.theme_from = self.theme();
+        self.theme_anim = if self.settings.motion.animated() {
+            0.0
+        } else {
+            1.0
+        };
+    }
+
+    /// Marks state dirty for debounced background save (used during continuous typing).
+    pub fn schedule_persist(&mut self) {
+        self.persist_dirty_at = Some(Instant::now());
+    }
+
+    /// Spawns a thread-safe serialized disk write off the UI thread.
+    pub fn persist(&mut self) {
+        self.persist_dirty_at = None;
+        let state = PersistedState {
+            conversations: self.chats.clone(),
+            active_id: self.active_id.clone(),
+            settings: self.settings.clone(),
+            theme: self.theme_mode,
+            sidebar_collapsed: self.sidebar_collapsed,
+            intro_seen: self.intro_seen,
+            open_tabs: self.open_tabs.clone(),
+        };
+        crate::storage::save_state_ordered(state);
+    }
+
+    pub fn active_chat(&self) -> Option<&Conversation> {
+        let id = self.active_id.as_deref()?;
+        self.chats.iter().find(|c| c.id == id).map(Arc::as_ref)
+    }
+
+    pub(super) fn chat_mut(&mut self, id: &str) -> Option<&mut Conversation> {
+        self.chats_rev += 1;
+        self.chats
+            .iter_mut()
+            .find(|c| c.id == id)
+            .map(Arc::make_mut)
+    }
+
+    pub fn active_chat_mut(&mut self) -> Option<&mut Conversation> {
+        let id = self.active_id.clone()?;
+        self.chat_mut(&id)
+    }
+
+    pub fn is_book_mode(&self) -> bool {
+        self.active_chat()
+            .and_then(|c| c.skill)
+            .or(self.pending_skill)
+            == Some(SkillId::Book)
+    }
+
+    pub fn effective_provider_mode(&self) -> crate::models::ProviderMode {
+        self.settings.effective_provider_mode(&self.env)
+    }
+
+    pub fn effective_default_model(&self) -> &str {
+        match self.effective_provider_mode() {
+            crate::models::ProviderMode::ChatGpt => crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
+            crate::models::ProviderMode::ApiKey => self.env.default_model.trim(),
+        }
+    }
+
+    pub fn effective_model(&self) -> &str {
+        if self.settings.abliterated && self.env.abliterated_enabled(&self.settings) {
+            return self.env.effective_abl_model(&self.settings);
+        }
+        if !self.settings.model.trim().is_empty() {
+            self.settings.model.trim()
+        } else {
+            self.effective_default_model()
+        }
+    }
+
+    pub fn effective_reasoning_effort(&self) -> String {
+        if !self.settings.reasoning_effort.trim().is_empty() {
+            self.settings.reasoning_effort.trim().to_string()
+        } else {
+            self.env.default_reasoning_effort.clone()
+        }
+    }
+
+    pub fn effective_context_window(&self) -> Option<u64> {
+        let model = self.effective_model();
+        self.models
+            .iter()
+            .find(|m| m.id == model)
+            .and_then(|m| m.context_window)
+            .filter(|&window| window > 0)
+    }
+
+    pub fn estimate_chat_tokens(&mut self) -> usize {
+        let Some(id) = self.active_id.as_ref() else {
+            return 0;
+        };
+        let Some(slot) = self.chats.iter().position(|chat| &chat.id == id) else {
+            return 0;
+        };
+        let chat = &self.chats[slot];
+        // Stream deltas change the revision every batch but not the request prefix.
+        if let Some(run) = self.active_generation()
+            && !run.in_tools
+            && let Some(assistant) = run.assistant_id.as_deref()
+        {
+            let base = run
+                .context_base
+                .get_or_init(|| context_tokens(chat, Some(assistant), run.replace_id.as_deref()));
+            return base.saturating_add(estimate_tokens(run.chars));
+        }
+        if let Some((rev, index, tokens)) = self.context_estimate
+            && rev == self.chats_rev
+            && index == slot
+        {
+            return tokens;
+        }
+        let tokens = context_tokens(chat, None, None);
+        self.context_estimate = Some((self.chats_rev, slot, tokens));
+        tokens
+    }
+
+    pub fn show_toast(
+        &mut self,
+        message: impl Into<String>,
+        action: Option<ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let duration_ms = if action.is_some() { 6_000 } else { 4_200 };
+        self.toast = Some(ToastState::new(
+            message.into(),
+            action,
+            Instant::now(),
+            duration_ms,
+        ));
+        cx.notify();
+    }
+
+    pub fn set_provider_mode(&mut self, mode: crate::models::ProviderMode, cx: &mut Context<Self>) {
+        if self.effective_provider_mode() == mode && self.settings.provider_mode == Some(mode) {
+            return;
+        }
+        self.settings.provider_mode = Some(mode);
+        self.settings.model.clear();
+        self.chatgpt_sign_in_error = None;
+        self.cancel_prediction();
+        self.persist();
+        self.refresh_models(cx);
+        cx.notify();
+    }
+
+    pub fn apply_provider_preset(&mut self, base_url: &str, cx: &mut Context<Self>) {
+        self.settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
+        self.settings.api_base_url = base_url.to_string();
+        self.settings.model.clear();
+        self.api_base_url_input
+            .update(cx, |ti, cx| ti.set_value(base_url, cx));
+        self.cancel_prediction();
+        self.persist();
+        self.refresh_models(cx);
+        cx.notify();
+    }
+
+    pub fn chatgpt_signing_in(&self) -> bool {
+        self.chatgpt_sign_in_cancel.is_some()
+    }
+
+    pub fn cancel_chatgpt_sign_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.chatgpt_sign_in_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.chatgpt_sign_in_url = None;
+        cx.notify();
+    }
+
+    pub fn reopen_chatgpt_sign_in_browser(&self, cx: &mut Context<Self>) {
+        if let Some(url) = self.chatgpt_sign_in_url.as_deref() {
+            crate::theme::open_external_url(url, cx);
+        }
+    }
+
+    pub fn start_chatgpt_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.settings.secrets_unavailable {
+            let msg = self.settings.language.credentials_unavailable();
+            self.show_toast(msg, None, cx);
+            return;
+        }
+        if let Some(flag) = self.chatgpt_sign_in_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.chatgpt_sign_in_url = None;
+        self.chatgpt_sign_in_error = None;
+        let host_id = self.settings.ensure_chatgpt_host_id().to_string();
+        let existing_client_id = (!self.settings.chatgpt_auth.client_id.trim().is_empty())
+            .then(|| self.settings.chatgpt_auth.client_id.clone());
+        self.persist();
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.chatgpt_sign_in_cancel = Some(cancel.clone());
+        let client = self.http.clone();
+        let rt = self.rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (url_tx, url_rx) =
+                flume::bounded::<Result<String, crate::chatgpt_auth::ChatGptAuthError>>(1);
+            let (done_tx, done_rx) = flume::bounded::<
+                Result<crate::chatgpt_auth::ChatGptAuth, crate::chatgpt_auth::ChatGptAuthError>,
+            >(1);
+            let cancel_worker = cancel.clone();
+            rt.spawn(async move {
+                let pending = match crate::chatgpt_auth::PendingSignIn::start(
+                    crate::chatgpt_auth::OAuthEndpoints::default(),
+                    existing_client_id.as_deref(),
+                    &host_id,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = url_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = url_tx.send(Ok(pending.authorize_url.clone()));
+                let res = pending.wait_and_exchange(&client, cancel_worker).await;
+                let _ = done_tx.send(res);
+            });
+
+            match url_rx.recv_async().await {
+                Ok(Ok(url)) => {
+                    let still_active = this
+                        .update(cx, |this, cx| {
+                            if !this
+                                .chatgpt_sign_in_cancel
+                                .as_ref()
+                                .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                            {
+                                return false;
+                            }
+                            this.chatgpt_sign_in_url = Some(url.clone());
+                            crate::theme::open_external_url(&url, cx);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !still_active {
+                        return;
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .chatgpt_sign_in_cancel
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                        {
+                            this.chatgpt_sign_in_cancel = None;
+                            this.chatgpt_sign_in_url = None;
+                            this.chatgpt_sign_in_error = Some(err.to_string());
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                Err(_) => return,
+            }
+
+            if let Ok(result) = done_rx.recv_async().await {
+                let _ = this.update(cx, |this, cx| {
+                    if !this
+                        .chatgpt_sign_in_cancel
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                    {
+                        return;
+                    }
+                    this.chatgpt_sign_in_cancel = None;
+                    this.chatgpt_sign_in_url = None;
+                    match result {
+                        Ok(auth) => {
+                            this.settings.chatgpt_auth = auth;
+                            this.settings.provider_mode =
+                                Some(crate::models::ProviderMode::ChatGpt);
+                            this.settings.model.clear();
+                            this.chatgpt_sign_in_error = None;
+                            this.cancel_prediction();
+                            this.persist();
+                            let msg = this.settings.language.chatgpt_toast_signed_in();
+                            this.show_toast(msg, None, cx);
+                            this.refresh_models(cx);
+                        }
+                        Err(crate::chatgpt_auth::ChatGptAuthError::Cancelled) => {}
+                        Err(err) => {
+                            this.chatgpt_sign_in_error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn sign_out_chatgpt(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.chatgpt_sign_in_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.chatgpt_sign_in_url = None;
+        self.chatgpt_sign_in_error = None;
+        self.settings.chatgpt_auth.clear();
+        self.cancel_prediction();
+        self.persist();
+        let msg = self.settings.language.chatgpt_toast_signed_out();
+        self.show_toast(msg, None, cx);
+        self.refresh_models(cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_refreshed_chatgpt_auth(&mut self, auth: crate::chatgpt_auth::ChatGptAuth) {
+        if self.settings.chatgpt_auth.is_signed_in() && !self.settings.secrets_unavailable {
+            self.settings.chatgpt_auth = auth;
+            self.persist();
+        }
+    }
+
+    pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        self.model_refresh = self.model_refresh.wrapping_add(1);
+        let refresh = self.model_refresh;
+        let client = self.http.clone();
+        let mode = self.effective_provider_mode();
+        let (base_url, api_key, default_model, protocol, chatgpt_auth) = match mode {
+            crate::models::ProviderMode::ChatGpt => (
+                crate::chatgpt_auth::CHATGPT_API_BASE_URL.to_string(),
+                self.settings.chatgpt_auth.access_token.trim().to_string(),
+                crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL.to_string(),
+                crate::provider::ApiProtocol::OpenAiResponses,
+                self.settings
+                    .chatgpt_auth
+                    .is_signed_in()
+                    .then(|| self.settings.chatgpt_auth.clone()),
+            ),
+            crate::models::ProviderMode::ApiKey => (
+                self.env.effective_api_base_url(&self.settings).to_string(),
+                self.env.effective_api_key(&self.settings).to_string(),
+                self.env.default_model.clone(),
+                crate::provider::ApiProtocol::ChatCompletions,
+                None,
+            ),
+        };
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = flume::bounded(1);
+            rt.spawn(async move {
+                let mut token = api_key;
+                let mut refreshed_auth = None;
+                if protocol == crate::provider::ApiProtocol::OpenAiResponses
+                    && let Some(auth) = chatgpt_auth.as_ref()
+                    && let Ok(Some(updated)) = crate::chatgpt_auth::ensure_fresh_auth(
+                        &client,
+                        &crate::chatgpt_auth::OAuthEndpoints::default(),
+                        auth,
+                    )
+                    .await
+                {
+                    token = updated.access_token.clone();
+                    refreshed_auth = Some(updated);
+                }
+                let list = fetch_models(&client, &base_url, &token, &default_model, protocol).await;
+                let _ = tx.send((list, refreshed_auth));
+            });
+            if let Ok((models, refreshed_auth)) = rx.recv_async().await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(auth) = refreshed_auth {
+                        this.apply_refreshed_chatgpt_auth(auth);
+                    }
+                    if this.model_refresh != refresh {
+                        return;
+                    }
+                    // Surface the configured SubQ Savant provider as a picker
+                    // option alongside the primary provider's catalog, so it is
+                    // selectable in Settings ("all models" list). Selecting it
+                    // routes requests through api.subq.ai.
+                    let mut models = models;
+                    let subq_model = this.env.effective_subq_model().to_string();
+                    if this.env.subq_enabled()
+                        && !subq_model.is_empty()
+                        && !models.iter().any(|m| m.id == subq_model)
+                    {
+                        models.push(ProviderModel {
+                            id: subq_model,
+                            context_window: None,
+                        });
+                    }
+                    this.models = models;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.retarget_theme();
+        self.theme_mode = self.theme_mode.quick_toggle(self.system_dark);
+        self.persist();
+        cx.notify();
+    }
+
+    /// Explicit theme selection (settings control, intro wizard). Crossfades
+    /// from the currently resolved look.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode == mode {
+            return;
+        }
+        if self.theme_look() != mode.resolve(self.system_dark) {
+            self.retarget_theme();
+        }
+        self.theme_mode = mode;
+        self.persist();
+        cx.notify();
+    }
+
+    /// "Send on Enter" setting: when off, bare Enter inserts a newline and
+    /// only Ctrl+Enter sends.
+    pub fn set_send_on_enter(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.send_on_enter = on;
+        self.composer_input
+            .update(cx, |ti, _| ti.set_submit_on_enter(on));
+        self.schedule_persist();
+        cx.notify();
+    }
+
+    pub(super) fn set_contrast(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.contrast == on {
+            return;
+        }
+        self.settings.contrast = on;
+        self.persist();
+        cx.notify();
+    }
+
+    pub(super) fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        self.update_language_placeholders(cx);
+        self.persist();
+        cx.notify();
+    }
+
+    fn update_language_placeholders(&self, cx: &mut Context<Self>) {
+        let language = self.settings.language;
+        for (input, placeholder) in [
+            (&self.composer_input, language.message_placeholder()),
+            (&self.search_input, language.search_chats_placeholder()),
+            (&self.thread_find_input, language.find_placeholder()),
+            (&self.rename_input, language.rename_placeholder()),
+            (
+                &self.book_search_input,
+                language.book_index_search_placeholder(),
+            ),
+            (
+                &self.system_prompt_input,
+                language.system_prompt_placeholder(),
+            ),
+            (&self.api_key_input, language.api_key_placeholder()),
+            (&self.abl_key_input, language.abl_key_placeholder()),
+        ] {
+            input.update(cx, |input, _| input.placeholder = placeholder.to_owned());
+        }
+    }
+
+    pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        let previous_language = self.settings.language;
+        let api_key = self.settings.api_key.clone();
+        let api_base = self.settings.api_base_url.clone();
+        let abl_key = self.settings.abl_api_key.clone();
+        let abl_base = self.settings.abl_api_base_url.clone();
+        let abl_model = self.settings.abl_model.clone();
+        let provider_mode = self.settings.provider_mode;
+        let chatgpt_host_id = self.settings.chatgpt_host_id.clone();
+        let chatgpt_auth = self.settings.chatgpt_auth.clone();
+        self.settings = Settings {
+            provider_mode,
+            chatgpt_host_id,
+            chatgpt_auth,
+            api_origin: self.settings.api_origin.clone(),
+            abl_origin: self.settings.abl_origin.clone(),
+            secrets_unavailable: self.settings.secrets_unavailable,
+            api_key,
+            api_base_url: api_base,
+            abl_api_key: abl_key,
+            abl_api_base_url: abl_base,
+            abl_model,
+            motion: self.settings.motion,
+            ..Settings::default()
+        };
+        self.sync_predictions();
+        self.apply_motion(MotionMode::default(), cx);
+        if previous_language != self.settings.language {
+            self.update_language_placeholders(cx);
+        }
+        self.system_prompt_input.update(cx, |ti, cx| ti.clear(cx));
+        self.permission_engine.clear_session_rules();
+        self.sync_engine_from_settings();
+        self.settings_ui.cancel_reset();
+        self.persist();
+        let msg = self.settings.language.toast_settings_reset();
+        self.show_toast(msg, None, cx);
+    }
+
+    pub fn export_active_markdown(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self
+            .active_id
+            .as_ref()
+            .and_then(|id| self.chats.iter().find(|chat| &chat.id == id))
+            .cloned()
+        else {
+            self.show_toast(self.settings.language.toast_no_export(), None, cx);
+            return;
+        };
+        let name =
+            crate::code_file::sanitize_filename(&chat.title).unwrap_or_else(|| "utter-chat".into());
+        self.save_export(
+            format!("{name}.md"),
+            ("Markdown", "md"),
+            move |path| {
+                crate::storage::atomic_write(path, export_conversation_markdown(&chat).as_bytes())
+            },
+            Language::toast_exported_markdown,
+            cx,
+        );
+    }
+
+    pub fn export_all_chats(&mut self, cx: &mut Context<Self>) {
+        if self.chats.is_empty() {
+            self.show_toast(self.settings.language.toast_no_export(), None, cx);
+            return;
+        }
+        let chats = self.chats.clone();
+        self.save_export(
+            "utter-chats.json".into(),
+            ("JSON", "json"),
+            move |path| export_all_json(path, &chats),
+            Language::toast_exported_all,
+            cx,
+        );
+    }
+
+    fn save_export(
+        &self,
+        filename: String,
+        (format, extension): (&'static str, &'static str),
+        write: impl FnOnce(&std::path::Path) -> anyhow::Result<()> + Send + 'static,
+        success: fn(Language) -> &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new()
+                .set_file_name(filename)
+                .add_filter(format, &[extension])
+                .save_file()
+                .await
+            else {
+                return;
+            };
+            let mut path = handle.path().to_path_buf();
+            let result = rt
+                .spawn_blocking(move || -> anyhow::Result<PathBuf> {
+                    write(&path)?;
+                    path.pop();
+                    Ok(path)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(folder) => this.show_toast(
+                    success(this.settings.language),
+                    Some(ToastAction::OpenFolder(folder)),
+                    cx,
+                ),
+                Err(error) => this.show_toast(
+                    this.settings
+                        .language
+                        .toast_export_failed(&error.root_cause().to_string()),
+                    None,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_code_block(
+        &mut self,
+        filename: String,
+        content: Arc<str>,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new()
+                .set_file_name(filename)
+                .save_file()
+                .await
+            else {
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            let result = rt
+                .spawn_blocking(move || -> anyhow::Result<(String, PathBuf)> {
+                    crate::storage::atomic_write(&path, content.as_bytes())?;
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".into());
+                    let folder = path.parent().unwrap_or(&path).to_path_buf();
+                    Ok((name, folder))
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| match result {
+                Ok((name, folder)) => {
+                    let message = this.settings.language.toast_code_saved(&name);
+                    this.show_toast(message, Some(ToastAction::OpenFolder(folder)), cx);
+                }
+                Err(error) => {
+                    let message = this
+                        .settings
+                        .language
+                        .toast_code_save_failed(&error.root_cause().to_string());
+                    this.show_toast(message, None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_import_list(
+        &mut self,
+        list: Vec<Conversation>,
+        policy: ImportConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        // A large backup must not block GPUI. Never replace a newer chat with
+        // a version that wasn't covered by the completed backup.
+        let revision = self.chats_rev;
+        let snapshot = self.chats.clone();
+        let backup = self
+            .rt
+            .spawn_blocking(move || backup_conversations_before_import(&snapshot));
+        cx.spawn(async move |this, cx| {
+            let result = backup.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    let msg = this
+                        .settings
+                        .language
+                        .toast_import_backup_failed(&error.root_cause().to_string());
+                    this.show_toast(msg, None, cx);
+                } else if revision != this.chats_rev {
+                    this.show_toast(this.settings.language.import_chats_changed(), None, cx);
+                } else {
+                    this.merge_backed_up_chats(list, policy, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn merge_backed_up_chats(
+        &mut self,
+        list: Vec<Conversation>,
+        policy: ImportConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_prediction();
+        self.stop_all_generations(cx);
+        let outcome = merge_imported_conversations_with_policy(&mut self.chats, list, policy);
+        if outcome.duplicate_ids > 0 {
+            let msg = self.settings.language.toast_import_failed().to_string();
+            self.show_toast(msg, None, cx);
+            return;
+        }
+        self.chats_rev += 1;
+        self.books_cache = None;
+        self.message_list_chat = None;
+        if self.active_id.is_none() {
+            self.active_id = self.chats.first().map(|c| c.id.clone());
+            if let Some(id) = &self.active_id
+                && !self.open_tabs.contains(id)
+            {
+                self.open_tabs.push(id.clone());
+            }
+            self.new_tab_pending = false;
+        }
+        self.persist();
+        let msg = self.settings.language.toast_imported_outcome(
+            outcome.added,
+            outcome.replaced,
+            outcome.kept_local,
+        );
+        self.show_toast(msg, None, cx);
+    }
+
+    pub fn apply_pending_import(&mut self, replace: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_import.take() else {
+            return;
+        };
+        self.apply_import_list(
+            pending.conversations,
+            if replace {
+                ImportConflictPolicy::Replace
+            } else {
+                ImportConflictPolicy::KeepNewer
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn import_chats(&mut self, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new()
+                .add_filter("JSON", &["json"])
+                .pick_file()
+                .await
+            else {
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            let result = rt.spawn_blocking(move || read_import_json(&path)).await;
+            let _ = this.update(cx, |this, cx| {
+                let list = match result {
+                    Ok(Ok(list)) => list,
+                    Ok(Err(error)) => {
+                        this.show_toast(
+                            this.settings.language.toast_import_error(&error),
+                            None,
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        this.show_toast(this.settings.language.toast_import_failed(), None, cx);
+                        return;
+                    }
+                };
+                let conflicts = list
+                    .iter()
+                    .filter(|incoming| this.chats.iter().any(|existing| existing.id == incoming.id))
+                    .count();
+                if conflicts > 0 {
+                    this.pending_import = Some(PendingImport {
+                        conversations: list,
+                        conflicts,
+                    });
+                    this.popover_opened_at = Instant::now();
+                    cx.notify();
+                } else {
+                    this.apply_import_list(list, ImportConflictPolicy::KeepNewer, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        if self.composer_session.batch.is_some() {
+            self.show_toast(self.settings.language.attachment_busy(), None, cx);
+            return;
+        }
+        if self.streaming() {
+            self.show_toast(self.settings.language.attachment_stop_first(), None, cx);
+            return;
+        }
+        let book_mode = self.is_book_mode();
+        let (budget, _) = self.draft_budget(book_mode);
+        let Some((id, cancel)) = self.composer_session.start_batch(None, budget) else {
+            return;
+        };
+        self.star_border.set_hovered(false);
+        let filter = self.settings.language.attachment_picker_filter();
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .add_filter(filter, crate::attachments::SUPPORTED_EXTENSIONS)
+                .pick_files()
+                .await
+                .map(|handles| {
+                    handles
+                        .into_iter()
+                        .map(|h| h.path().to_path_buf())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if picked.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    this.composer_session.accept_attachment_event(
+                        id,
+                        AttachmentEvent::Selected(0),
+                        &mut this.pending_attachments,
+                    );
+                    this.composer_session.accept_attachment_event(
+                        id,
+                        AttachmentEvent::Settled { interrupted: false },
+                        &mut this.pending_attachments,
+                    );
+                    cx.notify();
+                });
+                return;
+            }
+            let count = picked.len();
+            let accepted = this
+                .update(cx, |this, cx| {
+                    let ok = matches!(
+                        this.composer_session.accept_attachment_event(
+                            id,
+                            AttachmentEvent::Selected(count),
+                            &mut this.pending_attachments,
+                        ),
+                        Some(AttachmentUpdate::Progress)
+                    );
+                    cx.notify();
+                    ok
+                })
+                .unwrap_or(false);
+            if !accepted {
+                return;
+            }
+            Self::run_attachment_worker(
+                this,
+                id,
+                book_mode,
+                cancel,
+                AttachmentSource::Paths(picked),
+                cx,
+            )
+            .await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if !paths.is_empty() {
+            self.load_attachments(
+                Some(paths.len()),
+                || AttachmentSource::Paths(paths.to_vec()),
+                cx,
+            );
+        }
+    }
+
+    fn load_attachments(
+        &mut self,
+        total: Option<usize>,
+        source: impl FnOnce() -> AttachmentSource,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_session.batch.is_some() {
+            self.show_toast(self.settings.language.attachment_busy(), None, cx);
+            return;
+        }
+        if self.streaming() {
+            self.show_toast(self.settings.language.attachment_stop_first(), None, cx);
+            return;
+        }
+        let book_mode = self.is_book_mode();
+        let (budget, _) = self.draft_budget(book_mode);
+        let Some((id, cancel)) = self.composer_session.start_batch(total, budget) else {
+            return;
+        };
+        self.star_border.set_hovered(false);
+        let source = source();
+        cx.spawn(async move |this, cx| {
+            Self::run_attachment_worker(this, id, book_mode, cancel, source, cx).await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    async fn run_attachment_worker(
+        this: WeakEntity<Self>,
+        id: AttachmentBatchId,
+        book_mode: bool,
+        cancel: Arc<AtomicBool>,
+        source: AttachmentSource,
+        cx: &mut AsyncApp,
+    ) {
+        let (tx, rx) = flume::bounded(1);
+        // If the thread cannot start, its sender is dropped and the receiver
+        // reports an interrupted batch just as it would on worker loss.
+        let _worker = std::thread::Builder::new()
+            .name("attachment-staging".into())
+            .spawn(move || source.read(book_mode, &cancel, &tx));
+        loop {
+            let event = rx
+                .recv_async()
+                .await
+                .unwrap_or(AttachmentEvent::Settled { interrupted: true });
+            let loading = this.update(cx, |this, cx| {
+                match this.composer_session.accept_attachment_event(
+                    id,
+                    event,
+                    &mut this.pending_attachments,
+                ) {
+                    Some(AttachmentUpdate::Progress) => {
+                        cx.notify();
+                        true
+                    }
+                    Some(AttachmentUpdate::Settled {
+                        failed,
+                        interrupted,
+                        capacity_exceeded,
+                    }) => {
+                        if interrupted || !failed.is_empty() {
+                            let msg = this.settings.language.attachment_batch_error(
+                                &failed,
+                                interrupted,
+                                capacity_exceeded,
+                            );
+                            this.show_toast(msg, None, cx);
+                        }
+                        cx.notify();
+                        false
+                    }
+                    None => false,
+                }
+            });
+            if !matches!(loading, Ok(true)) {
+                break;
+            }
+        }
+    }
+
+    fn draft_budget(&self, book_mode: bool) -> (AttachmentBudget, bool) {
+        let mut budget = AttachmentBudget::from_used(book_mode, self.composer_session.edit_chars);
+        let fits = budget.account_draft(&self.pending_attachments);
+        (budget, fits)
+    }
+
+    pub(super) fn attachment_capacity(&self, book_mode: bool) -> Option<String> {
+        if self.pending_attachments.is_empty() && self.composer_session.batch.is_none() {
+            return None;
+        }
+        let (mut budget, fits) = self.draft_budget(book_mode);
+        let fits = fits
+            && self
+                .composer_session
+                .batch
+                .as_ref()
+                .is_none_or(|batch| budget.account_draft(&batch.files));
+        Some(if fits {
+            self.settings.language.attachment_remaining(
+                budget.remaining(),
+                self.pending_attachments
+                    .iter()
+                    .any(|file| file.truncated == Some(true)),
+            )
+        } else {
+            self.settings.language.attachment_mode_limit().into()
+        })
+    }
+
+    fn draft_fits(&mut self, book_mode: bool, cx: &mut Context<Self>) -> bool {
+        if self.pending_attachments.is_empty() || self.draft_budget(book_mode).1 {
+            return true;
+        }
+        self.show_toast(self.settings.language.attachment_mode_limit(), None, cx);
+        false
+    }
+
+    pub(super) fn has_attachment_escape(&self) -> bool {
+        !self.has_blocking_modal()
+            && !self.slash_palette.is_open()
+            && !self.prediction_ui.is_open()
+            && !self.model_dropdown_open
+            && !self.details_open
+            && !self.thread_find_open
+            && self.renaming_chat_id.is_none()
+    }
+
+    pub(super) fn attachment_progress(&self) -> Option<String> {
+        let batch = self.composer_session.batch.as_ref()?;
+        Some(
+            self.settings
+                .language
+                .attachment_progress(batch.total, batch.files.len() + batch.failed.len()),
+        )
+    }
+
+    pub(super) fn cancel_attachment_batch(&mut self, cx: &mut Context<Self>) {
+        if self.composer_session.cancel_batch() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn remove_pending_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(file) = self.pending_attachments.get(index) else {
+            return;
+        };
+        if let Some(batch) = &mut self.composer_session.batch {
+            batch.budget.remove_staged(file);
+        }
+        self.pending_attachments.remove(index);
+        cx.notify();
+    }
+
+    fn edit_target(&self) -> Option<(usize, &Message)> {
+        let id = self.editing_message_id.as_deref()?;
+        self.active_chat()?
+            .messages
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.role == Role::User && m.id == id)
+    }
+
+    fn execute_slash_command(&mut self, id: SlashCommandId, args: &str, cx: &mut Context<Self>) {
+        match id {
+            SlashCommandId::Book => {
+                if args.trim().eq_ignore_ascii_case("off") && self.is_book_mode() {
+                    self.exit_book_mode(cx);
+                    return;
+                }
+                if let Some(chat) = self.active_chat_mut() {
+                    chat.skill = Some(SkillId::Book);
+                } else {
+                    self.pending_skill = Some(SkillId::Book);
+                }
+                self.persist();
+                let msg = self.settings.language.toast_book_activated();
+                self.show_toast(msg, None, cx);
+                if !args.trim().is_empty() {
+                    self.submit_prompt(args.trim().to_string(), CompletionOverrides::default(), cx);
+                }
+            }
+            SlashCommandId::Compact => {
+                let focus = if args.trim().is_empty() {
+                    None
+                } else {
+                    Some(args.trim().to_string())
+                };
+                self.run_compact(focus, cx);
+            }
+            SlashCommandId::New => {
+                self.new_chat(cx);
+            }
+            SlashCommandId::Export => {
+                self.export_active_markdown(cx);
+            }
+            SlashCommandId::Theme => {
+                let arg = args.trim().to_ascii_lowercase();
+                let next = match arg.as_str() {
+                    "" => {
+                        // No argument: cycle through the four modes.
+                        match self.theme_mode {
+                            ThemeMode::Light => ThemeMode::Dark,
+                            ThemeMode::Dark => ThemeMode::Midnight,
+                            ThemeMode::Midnight => ThemeMode::Auto,
+                            ThemeMode::Auto => ThemeMode::Light,
+                        }
+                    }
+                    "light" => ThemeMode::Light,
+                    "dark" => ThemeMode::Dark,
+                    "midnight" => ThemeMode::Midnight,
+                    "auto" => ThemeMode::Auto,
+                    _ => {
+                        let msg = self.settings.language.command_theme_desc().to_string();
+                        self.show_toast(msg, None, cx);
+                        return;
+                    }
+                };
+                let lang = self.settings.language;
+                let label = match next {
+                    ThemeMode::Light => lang.theme_light(),
+                    ThemeMode::Dark => lang.theme_dark(),
+                    ThemeMode::Midnight => lang.theme_midnight(),
+                    ThemeMode::Auto => lang.theme_auto(),
+                };
+                self.set_theme_mode(next, cx);
+                let msg = lang.toast_theme(label);
+                self.show_toast(msg, None, cx);
+            }
+            SlashCommandId::Stats => {
+                self.close_settings();
+                self.details_open = true;
+                self.start_header_popover(PopoverExit::Details);
+            }
+            SlashCommandId::Rename => {
+                let title = args.trim();
+                let Some(id) = self.active_id.clone() else {
+                    return;
+                };
+                if title.is_empty() {
+                    // No title given: open the inline rename on the active chat.
+                    let current = self
+                        .chats
+                        .iter()
+                        .find(|c| c.id == id)
+                        .map(|c| c.title.clone())
+                        .unwrap_or_default();
+                    self.start_rename(id, current, cx);
+                } else {
+                    if let Some(c) = self.chat_mut(&id) {
+                        c.title = title.to_string();
+                        c.updated_at = Utc::now().timestamp_millis();
+                    }
+                    self.renaming_chat_id = None;
+                    self.persist();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn exit_book_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.skill = None;
+        }
+        self.pending_skill = None;
+        self.persist();
+        let msg = self.settings.language.toast_book_deactivated();
+        self.show_toast(msg, None, cx);
+    }
+
+    pub fn run_compact(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
+        if self.streaming() {
+            return;
+        }
+        let Some(chat) = self
+            .active_id
+            .as_ref()
+            .and_then(|id| self.chats.iter().find(|chat| &chat.id == id))
+            .cloned()
+        else {
+            let msg = self.settings.language.toast_compact_empty();
+            self.show_toast(msg, None, cx);
+            return;
+        };
+        if chat.messages.len() < 2 {
+            let msg = self.settings.language.toast_compact_empty();
+            self.show_toast(msg, None, cx);
+            return;
+        }
+        let last_id = chat
+            .messages
+            .last()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        if chat
+            .compaction
+            .as_ref()
+            .is_some_and(|c| c.through_message_id == last_id)
+        {
+            let msg = self.settings.language.toast_compact_already();
+            self.show_toast(msg, None, cx);
+            return;
+        }
+
+        let Route {
+            model,
+            api_key,
+            base_url,
+            protocol,
+            chatgpt_auth,
+            ..
+        } = Route::resolve(&self.env, &self.settings, None);
+        let client = self.http.clone();
+        let rt = self.rt.clone();
+        let chat_id = chat.id.clone();
+
+        let stream_gen = self.begin_generation(
+            &chat_id,
+            AgentPhase::Thinking,
+            super::generation::GenerationStatus::Compacting,
+            None,
+        );
+        let cancel = stream_gen.clone();
+        // The send button just unmounted for the stop button: unmounted
+        // elements never fire `on_hover(false)`, so release the star-border
+        // hover flag here or `advance_frame` keeps animating at display rate
+        // forever (see docs/FRONTEND.md, "Add a control").
+        self.star_border.set_hovered(false);
+        if self.settings.motion.expressive() {
+            self.dna_state.pulse();
+            self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
+        }
+        self.details_open = false;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = flume::bounded(1);
+            let focus_clone = focus.clone();
+            rt.spawn(async move {
+                // Build compaction messages off the GPUI UI thread without
+                // embedding multi-MB book attachments or base64 image blobs.
+                let outgoing = crate::compaction::build_model_messages_with_parts(
+                    &chat.messages,
+                    chat.compaction.as_ref(),
+                    |m| crate::attachments::message_parts_for_model(m, false),
+                    None,
+                );
+                if outgoing.is_empty() {
+                    let _ = tx.send(Err(anyhow::anyhow!("nothing to compact")));
+                    return;
+                }
+                let before_chars: usize = outgoing.iter().map(|m| m.content.chars().count()).sum();
+                let before_tokens = estimate_tokens(before_chars);
+                drop(chat);
+                let wait_cancel = async {
+                    while !cancel.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                let mut effective_key = api_key;
+                if protocol == crate::provider::ApiProtocol::OpenAiResponses
+                    && let Some(auth) = chatgpt_auth.as_ref()
+                    && let Ok(Some(updated)) = crate::chatgpt_auth::ensure_fresh_auth(
+                        &client,
+                        &crate::chatgpt_auth::OAuthEndpoints::default(),
+                        auth,
+                    )
+                    .await
+                {
+                    effective_key = updated.access_token;
+                }
+                let res = tokio::select! {
+                    r = run_compaction(
+                        &client,
+                        &base_url,
+                        &effective_key,
+                        &model,
+                        &outgoing,
+                        focus_clone.as_deref(),
+                        protocol,
+                    ) => Some(r.map(|(s, u)| (s, u, before_tokens))),
+                    _ = wait_cancel => None,
+                };
+                if let Some(r) = res {
+                    let _ = tx.send(r);
+                }
+            });
+
+            let received = rx.recv_async().await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.is_current(&chat_id, &stream_gen) {
+                    return;
+                }
+                this.generations.remove(&chat_id);
+                match received {
+                    Ok(Ok((summary, _usage, before_tokens))) => {
+                        let Some(saved) =
+                            crate::compaction::compaction_savings(before_tokens, &summary)
+                        else {
+                            this.show_toast(
+                                this.settings.language.toast_compact_no_savings(),
+                                None,
+                                cx,
+                            );
+                            return;
+                        };
+                        if let Some(c) = this.chat_mut(&chat_id) {
+                            c.invalidate_prediction();
+                            c.compaction = Some(CompactionState {
+                                summary,
+                                through_message_id: last_id,
+                                created_at: Utc::now().timestamp_millis(),
+                                saved_tokens: saved,
+                                focus,
+                            });
+                            c.updated_at = Utc::now().timestamp_millis();
+                            this.persist();
+                            let msg = this.settings.language.toast_compacted(saved);
+                            this.show_toast(msg, None, cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let msg = this.settings.language.toast_compact_failed(&e.to_string());
+                        this.show_toast(msg, None, cx);
+                    }
+                    Err(_) => {
+                        let msg = this.settings.language.toast_compact_failed("cancelled");
+                        this.show_toast(msg, None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn can_submit(&self) -> bool {
+        !self.has_blocking_modal() && self.composer_session.can_submit(self.streaming())
+    }
+
+    fn guard_submit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.can_submit() {
+            return true;
+        }
+        if self.composer_session.batch.is_some() {
+            self.show_toast(self.settings.language.attachment_submit_blocked(), None, cx);
+        }
+        false
+    }
+
+    fn take_submission_files(&mut self, cx: &mut Context<Self>) -> Option<Vec<AttachmentFile>> {
+        if !self.draft_fits(self.is_book_mode(), cx) {
+            return None;
+        }
+        let streaming = self.streaming();
+        let files = self
+            .composer_session
+            .take_submission_files(streaming, &mut self.pending_attachments);
+        if files.is_none() {
+            self.guard_submit(cx);
+        }
+        files
+    }
+
+    pub(super) fn submit_slash_command(
+        &mut self,
+        id: SlashCommandId,
+        args: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_submit(cx)
+            || (matches!(id, SlashCommandId::Book)
+                && !args.trim().is_empty()
+                && !self.draft_fits(true, cx))
+        {
+            return;
+        }
+        self.close_slash_palette();
+        if self.editing_message_id.is_none() {
+            self.composer_input.update(cx, |ti, cx| ti.clear(cx));
+        }
+        // /book with arguments can send files; never expose the stashed draft
+        // until the command has run. /new can itself finish the edit.
+        self.execute_slash_command(id, args, cx);
+        if self.editing_message_id.is_some() {
+            self.restore_edit_draft(cx);
+        }
+    }
+
+    pub fn send_current_input(&mut self, cx: &mut Context<Self>) {
+        if !self.guard_submit(cx) {
+            return;
+        }
+        let trimmed = self.composer_input.read(cx).value.trim();
+        if let Some(parsed) = parse_slash_command(trimmed) {
+            self.submit_slash_command(parsed.id, &parsed.args, cx);
+            return;
+        }
+
+        let target = self.edit_target();
+        if self.editing_message_id.is_some() && target.is_none() {
+            self.restore_edit_draft(cx);
+            return;
+        }
+        let has_files = !self.pending_attachments.is_empty()
+            || target.is_some_and(|(_, m)| !m.attachments.is_empty());
+        if trimmed.is_empty() && !has_files {
+            return;
+        }
+        let edit_pos = target.map(|(pos, _)| pos);
+        let prompt = if trimmed.is_empty() && self.is_book_mode() {
+            DEFAULT_BOOK_STUDY_PROMPT.to_string()
+        } else {
+            trimmed.to_string()
+        };
+
+        if self.settings.motion.expressive() {
+            self.star_border.trigger_pulse();
+        }
+        self.close_slash_palette();
+        if let Some(pos) = edit_pos {
+            let Some(additions) = self.take_submission_files(cx) else {
+                return;
+            };
+            let rejected_images = if let Some(chat) = self.active_chat_mut() {
+                apply_message_edit(chat, pos, prompt, additions)
+            } else {
+                false
+            };
+            if rejected_images {
+                let msg = self.settings.language.attachment_image_limit();
+                self.show_toast(msg, None, cx);
+            }
+            self.restore_edit_draft(cx);
+            self.persist();
+            self.run_completion(CompletionOverrides::default(), cx);
+            return;
+        }
+
+        if self.submit_prompt(prompt, CompletionOverrides::default(), cx) {
+            self.composer_input.update(cx, |ti, cx| ti.clear(cx));
+        }
+    }
+
+    /// For actions that supply their own prompt. A rejected action must leave its
+    /// modal and draft alone; on success only the staged files are consumed here.
+    pub(super) fn submit_prompt(
+        &mut self,
+        prompt: String,
+        overrides: CompletionOverrides,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut attachments) = self.take_submission_files(cx) else {
+            return false;
+        };
+        let images_before = attachments
+            .iter()
+            .filter(|attachment| attachment.kind == "IMAGE")
+            .count();
+        if !attachments.is_empty() {
+            let book_mode = self.is_book_mode();
+            if let Some((_, target)) = self.edit_target() {
+                crate::attachments::fit_additions_to_budget(
+                    &target.attachments,
+                    &mut attachments,
+                    book_mode,
+                );
+            } else {
+                fit_attachments_to_budget(&mut attachments, book_mode);
+            }
+        }
+        let rejected_images = images_before
+            > attachments
+                .iter()
+                .filter(|attachment| attachment.kind == "IMAGE")
+                .count();
+        if rejected_images {
+            let msg = self.settings.language.attachment_image_limit();
+            self.show_toast(msg, None, cx);
+        }
+        self.append_prompt(prompt, attachments, overrides, cx);
+        true
+    }
+
+    fn append_prompt(
+        &mut self,
+        prompt: String,
+        attachments: Vec<AttachmentFile>,
+        overrides: CompletionOverrides,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Utc::now().timestamp_millis();
+
+        if self.active_id.is_none() {
+            let new_id = Uuid::new_v4().to_string();
+            let title = if !prompt.is_empty() {
+                title_from(&prompt)
+            } else if let Some(first) = attachments.first() {
+                title_from(&first.name)
+            } else {
+                "New chat".to_string()
+            };
+            let conv = Conversation {
+                id: new_id.clone(),
+                title,
+                messages: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                skill: self.pending_skill.take(),
+                compaction: None,
+                prediction_usage: Vec::new(),
+            };
+            self.chats.insert(0, Arc::new(conv));
+            self.chats_rev += 1;
+            self.active_id = Some(new_id.clone());
+            // The freshly created chat replaces the transient "New chat" tab.
+            if !self.open_tabs.iter().any(|t| t == &new_id) {
+                self.open_tabs.push(new_id);
+            }
+            self.new_tab_pending = false;
+        }
+
+        let user_msg = Message {
+            id: Uuid::new_v4().to_string(),
+            role: Role::User,
+            content: prompt,
+            error: None,
+            interruption: None,
+            notice: None,
+            thinking: None,
+            thought_ms: None,
+            work_ms: None,
+            model: None,
+            usage: None,
+            tokens_per_second: None,
+            attachments,
+            suggestion: None,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_info: None,
+        };
+        if self.settings.motion.animated() {
+            self.message_appeared_at
+                .insert(user_msg.id.clone(), Instant::now());
+        }
+
+        if let Some(chat) = self.active_chat_mut() {
+            chat.messages.push(user_msg);
+            chat.updated_at = now;
+        }
+        self.persist();
+        self.run_completion(overrides, cx);
+    }
+
+    pub fn regenerate_last(&mut self, mut overrides: CompletionOverrides, cx: &mut Context<Self>) {
+        if self.streaming() {
+            return;
+        }
+        let Some(chat) = self.active_chat() else {
+            return;
+        };
+        overrides.replace_id = chat
+            .messages
+            .last()
+            .filter(|m| m.role == Role::Assistant)
+            .map(|m| m.id.clone());
+        self.run_completion(overrides, cx);
+    }
+
+    pub(super) fn continue_answer(&mut self, cx: &mut Context<Self>) {
+        if self.streaming() {
+            return;
+        }
+        // Continue adds a turn but does not submit or invalidate the next draft.
+        self.append_prompt(
+            Language::English.continue_prompt().into(),
+            Vec::new(),
+            CompletionOverrides::default(),
+            cx,
+        );
+    }
+
+    /// Also invalidates in-flight file loads when switching chats without an edit.
+    pub fn restore_edit_draft(&mut self, cx: &mut Context<Self>) {
+        self.editing_message_id = None;
+        if let Some(draft) = self.composer_session.finish(&mut self.pending_attachments) {
+            self.close_slash_palette();
+            self.composer_input.update(cx, |ti, cx| {
+                ti.buffer = draft.input;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn begin_edit_message(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        if self.streaming() {
+            let msg = self.settings.language.toast_stop_before_edit();
+            self.show_toast(msg, None, cx);
+            return;
+        }
+        if self.editing_message_id.as_ref() == Some(&msg_id) {
+            return;
+        }
+        let Some(target) = self.active_chat().and_then(|c| {
+            c.messages
+                .iter()
+                .find(|m| m.id == msg_id && m.role == Role::User)
+        }) else {
+            return;
+        };
+        let content = target.content.clone();
+        let edit_chars = crate::attachments::MAX_CHARS_TOTAL_BOOK
+            - AttachmentBudget::new(true, &target.attachments).remaining();
+        self.composer_input.update(cx, |ti, cx| {
+            self.composer_session
+                .begin(&mut ti.buffer, &mut self.pending_attachments);
+            self.composer_session.edit_chars = edit_chars;
+            ti.set_value(content, cx);
+        });
+        self.close_slash_palette();
+        self.cancel_prediction();
+        self.editing_message_id = Some(msg_id);
+        cx.notify();
+    }
+
+    pub fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        self.restore_edit_draft(cx);
+    }
+
+    pub fn apply_suggestion(
+        &mut self,
+        kind: SuggestionKind,
+        persist_setting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_submit(cx) {
+            return;
+        }
+        self.suggestion_modal = None;
+        if let Some(chat) = self.active_chat_mut()
+            && let Some(last) = chat.messages.last_mut()
+        {
+            last.suggestion = None;
+        }
+        let mut overrides = CompletionOverrides::default();
+        match kind {
+            SuggestionKind::Abliterated => {
+                if persist_setting {
+                    self.settings.abliterated = true;
+                    self.persist();
+                } else {
+                    overrides.abliterated = Some(true);
+                }
+            }
+        }
+        self.regenerate_last(overrides, cx);
+    }
+
+    pub fn dismiss_response_suggestion(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut()
+            && let Some(m) = chat.messages.iter_mut().find(|m| m.id == msg_id)
+        {
+            m.suggestion = None;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// Closes the Settings popover with its exit animation and resets transient UI state.
+    pub fn close_settings(&mut self) {
+        if self.settings_open {
+            self.begin_popover_exit(PopoverExit::Settings);
+        }
+        self.settings_open = false;
+        self.model_dropdown_open = false;
+        self.settings_ui.on_close();
+    }
+
+    /// Toggles the Settings popover open or closed.
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings();
+        } else {
+            self.settings_open = true;
+            self.details_open = false;
+            self.model_dropdown_open = false;
+            self.start_header_popover(PopoverExit::Settings);
+        }
+        cx.notify();
+    }
+
+    pub fn close_top_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.pending_restore.is_some() {
+            self.cancel_restore(cx);
+            return;
+        }
+        if self.pending_approval.is_some() {
+            self.resolve_approval(ApprovalOutcome::Deny, cx);
+        } else if self.pending_import.is_some() {
+            self.pending_import = None;
+        } else if self.suggestion_modal.is_some() {
+            self.suggestion_modal = None;
+        } else if self.book_index_open {
+            self.book_index_open = false;
+            self.book_search_query.clear();
+            self.book_search_input.update(cx, |ti, cx| ti.clear(cx));
+        } else if self.prediction_ui.is_open() {
+            self.prediction_ui.close();
+        } else if self.slash_palette.is_open() {
+            self.close_slash_palette();
+        } else {
+            match dismiss_step(
+                self.model_dropdown_open,
+                self.settings_ui.confirm_reset,
+                self.settings_open,
+            ) {
+                SettingsDismissStep::CloseModelDropdown => {
+                    self.model_dropdown_open = false;
+                }
+                SettingsDismissStep::CancelResetConfirm => {
+                    self.settings_ui.cancel_reset();
+                }
+                SettingsDismissStep::CloseSettings => {
+                    self.close_settings();
+                }
+                SettingsDismissStep::None => {
+                    if self.details_open {
+                        self.begin_popover_exit(PopoverExit::Details);
+                        self.details_open = false;
+                    } else if self.thread_find_open {
+                        self.thread_find_open = false;
+                        self.thread_find_query.clear();
+                        self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
+                        self.pending_composer_focus = true;
+                    } else if self.search_open {
+                        self.search_open = false;
+                        self.search_query.clear();
+                        self.search_input.update(cx, |ti, cx| ti.clear(cx));
+                        self.pending_composer_focus = true;
+                    } else if self.renaming_chat_id.is_some() {
+                        self.renaming_chat_id = None;
+                    } else if self.composer_session.batch.is_some() {
+                        self.cancel_attachment_batch(cx);
+                        return;
+                    } else if self.editing_message_id.is_some() {
+                        self.cancel_edit(cx);
+                        return;
+                    } else if self.streaming() {
+                        self.stop_generation(cx);
+                        return;
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn has_blocking_modal(&self) -> bool {
+        self.pending_restore.is_some()
+            || self.pending_approval.is_some()
+            || self.pending_import.is_some()
+            || self.suggestion_modal.is_some()
+            || self.book_index_open
+            || self.settings_open
+            || self.intro.is_some()
+    }
+
+    fn handle_global_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // TextInput handles editing repeats in its own listener before they
+        // bubble here. Global actions and intro navigation must run only on
+        // the initial press, otherwise holding Ctrl+W or Enter repeats them.
+        if event.is_held {
+            return;
+        }
+        let ks = &event.keystroke;
+        if self.handle_intro_key(ks.key.as_str(), cx) {
+            return;
+        }
+        let ctrl = (ks.modifiers.control || ks.modifiers.platform)
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift;
+        if ks.key.as_str() == "escape" {
+            // Do not let Escape in another tab silently deny a background chat's approval.
+            if self
+                .pending_approval
+                .as_ref()
+                .is_some_and(|pa| self.active_id.as_deref() != Some(pa.chat_id.as_str()))
+                && self.pending_restore.is_none()
+            {
+                return;
+            }
+            self.close_top_overlay(cx);
+            return;
+        }
+        if self.pending_restore.is_some() {
+            if !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && normalize_shortcut_key(ks.key.as_str()).as_ref() == "enter"
+            {
+                self.confirm_pending_restore(cx);
+            }
+            return;
+        }
+        if let Some(pa) = &self.pending_approval {
+            // Never treat typing in an unrelated chat as approval for a background tool.
+            if self.active_id.as_deref() != Some(pa.chat_id.as_str()) {
+                return;
+            }
+            if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                let can_session = pa.can_allow_session;
+                let can_always = pa.can_allow_always;
+                let norm = normalize_shortcut_key(ks.key.as_str());
+                match norm.as_ref() {
+                    "enter" | "y" => self.resolve_approval(ApprovalOutcome::AllowOnce, cx),
+                    "s" if can_session => self.resolve_approval(ApprovalOutcome::AllowSession, cx),
+                    "a" if can_always => self.resolve_approval(ApprovalOutcome::AllowAlways, cx),
+                    "d" | "n" => self.resolve_approval(ApprovalOutcome::Deny, cx),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if ctrl
+            && self.intro.is_none()
+            && self.pending_restore.is_none()
+            && self.pending_approval.is_none()
+            && self.pending_import.is_none()
+            && self.suggestion_modal.is_none()
+            && !self.book_index_open
+        {
+            let norm_key = normalize_shortcut_key(ks.key.as_str());
+            if norm_key.as_ref() == "," {
+                self.toggle_settings(cx);
+                return;
+            }
+        }
+        if self.has_blocking_modal() {
+            return;
+        }
+        if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt {
+            if std::mem::take(&mut self.slash_tab_consumed) || self.slash_palette.is_open() {
+                cx.stop_propagation();
+                return;
+            }
+            if ks.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl+1..9 jumps directly to the Nth open tab (9 jumps to last tab).
+        if ctrl && ks.key.len() == 1 {
+            let b = ks.key.as_bytes()[0];
+            if (b'1'..=b'9').contains(&b) && !self.open_tabs.is_empty() {
+                let idx = if b == b'9' {
+                    self.open_tabs.len() - 1
+                } else {
+                    ((b - b'1') as usize).min(self.open_tabs.len() - 1)
+                };
+                let id = self.open_tabs[idx].clone();
+                self.select_chat(id, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        match classify_global_shortcut(ks.key.as_str(), ks.modifiers) {
+            GlobalShortcut::CycleTab(backwards) => {
+                self.cycle_tab(backwards, cx);
+            }
+            GlobalShortcut::Command(norm_key) => {
+                if norm_key == "k" {
+                    self.new_chat(cx);
+                } else if norm_key == "f" {
+                    let has_messages = self.active_chat().is_some_and(|c| !c.messages.is_empty());
+                    if !self.thread_find_open && !has_messages {
+                        return;
+                    }
+                    if !self.thread_find_open {
+                        self.thread_find_open = true;
+                    } else {
+                        self.thread_find_input
+                            .update(cx, |ti, _| ti.buffer.select_all());
+                    }
+                    let handle = self.thread_find_input.read(cx).focus_handle.clone();
+                    window.focus(&handle, cx);
+                    cx.notify();
+                } else if norm_key == "t" {
+                    // New tab (unsent chat; its tab materializes on first send).
+                    self.new_chat(cx);
+                } else if norm_key == "w" {
+                    self.close_active_tab(cx);
+                }
+            }
+            GlobalShortcut::None => {}
+        }
+    }
+}
+
+fn motion_start_at(now: Instant, progress: f32, duration: f32) -> Instant {
+    now - Duration::from_secs_f32(progress * duration)
+}
+
+impl Render for UtterApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::perf::frame(cx);
+        self.sync_predictions();
+        if self.decor_observers.is_empty() {
+            self.observe_decor_pause(window, cx);
+        }
+        // Settle before choosing focus so None can dismiss and focus in one paint.
+        self.settle_intro();
+        if self.pending_composer_focus && self.intro.is_none() {
+            self.pending_composer_focus = false;
+            let fh = self.composer_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        }
+        if self.pending_restore.is_some() && !self.root_focus.is_focused(window) {
+            window.focus(&self.root_focus, cx);
+        }
+        let intro_opaque = self.intro.as_ref().is_some_and(IntroState::is_opaque);
+        let can_send = !intro_opaque && self.send_enabled(cx);
+        self.advance_frame(window, cx, can_send);
+        self.input_focused_last_render = self.any_text_input_focused(window, cx);
+        if self.synced_titlebar_theme != Some(self.theme_look()) {
+            sync_native_titlebar_theme(window, self.theme_look());
+            self.synced_titlebar_theme = Some(self.theme_look());
+        }
+        let theme = self.theme();
+        let sb_eased = ease_glide(self.sidebar_anim);
+        let stage_ml = px(10.0 * (1.0 - sb_eased));
+
+        div()
+            .id("utter-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::handle_global_key))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if this.composer_session.batch.is_some() || !this.has_blocking_modal() {
+                    this.attach_paths(paths.paths(), cx);
+                }
+            }))
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .font_family(FONT_SANS)
+            .bg(theme.sidebar)
+            .text_color(theme.fg)
+            .overflow_hidden()
+            // Skip building & painting the entire hidden app while the opaque intro covers it
+            .when(!intro_opaque, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .pt(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
+                        // Smooth animated collapsible sidebar (`--sidebar-w: 280px`)
+                        .when(self.sidebar_anim > 0.01, |el| {
+                            el.child(self.render_sidebar(window, cx))
+                        })
+                        // Main Stage reaches straight up to the titlebar bottom edge so
+                        // folder tabs inside the titlebar fuse directly into its top edge.
+                        .child({
+                            let stage_tl = self.tab_motion.stage_tl_radius_with_sidebar(sb_eased);
+                            let stage_r = super::tabs::STAGE_RADIUS;
+                            let stage_b = super::tabs::stage_border(theme.contrast);
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .pb(px(10.0))
+                                .pr(px(10.0))
+                                .pl(stage_ml)
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .flex_col()
+                                        .size_full()
+                                        .rounded_tl(px(stage_tl))
+                                        .rounded_tr(px(stage_r))
+                                        .rounded_b(px(stage_r))
+                                        .when(stage_b > 0.0, |el| {
+                                            el.border(px(stage_b)).border_color(theme.line)
+                                        })
+                                        .bg(theme.bg)
+                                        .shadow(theme.shadow_md())
+                                        .overflow_hidden()
+                                        // Crisp architectural -9deg slant backdrop behind content
+                                        .child(render_slant_backdrop(theme))
+                                        // Header
+                                        .child(self.render_header(window, cx))
+                                        // Scrollable chat area (empty state or messages)
+                                        .child(self.render_chat_area(window, cx))
+                                        // Composer
+                                        .child(self.render_composer(window, cx, can_send))
+                                        // Toast notification
+                                        .when(self.toast.is_some(), |el| {
+                                            el.child(self.render_toast(cx))
+                                        }),
+                                )
+                        }),
+                )
+            })
+            // Custom Utter Harness titlebar + folder tabs: painted AFTER the body so active
+            // folder-tab concave outer fillets seamlessly cover the main stage's top edge,
+            // and active above intro & modals for native drag/min/max/close.
+            .child(self.render_titlebar(window, cx))
+            .when(!intro_opaque, |el| {
+                el
+                    // Full-window transparent click-outside catcher for open popovers (covers both sidebar & main stage)
+                    .when(
+                        self.details_open || self.settings_open || self.slash_palette.is_open(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("popover-dismiss-catcher")
+                                    .absolute()
+                                    .top(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            // This catcher is dispatched BEFORE the
+                                            // toggle buttons underneath it (bubble
+                                            // order runs last-painted first), so
+                                            // pre-closing a popover whose own toggle
+                                            // was just clicked would be immediately
+                                            // un-done by the button's flip — the
+                                            // popover re-ran its open animation on
+                                            // every click. Hover is bounds-based
+                                            // through this non-occluding overlay,
+                                            // so a hovered toggle marks the popover
+                                            // its click will own: leave that flag
+                                            // to the button handler.
+                                            let on_settings_btn =
+                                                this.hovers.read(cx).is_hovered("hdr:settings");
+                                            let on_details_btn =
+                                                this.hovers.read(cx).is_hovered("hdr:details");
+                                            let on_slash_pill =
+                                                this.hovers.read(cx).is_hovered("cmp:pill:slash");
+                                            if !on_details_btn {
+                                                if this.details_open {
+                                                    this.begin_popover_exit(PopoverExit::Details);
+                                                }
+                                                this.details_open = false;
+                                            }
+                                            if !on_settings_btn && this.settings_open {
+                                                this.close_settings();
+                                            }
+                                            this.model_dropdown_open = false;
+                                            if !on_slash_pill {
+                                                this.close_slash_palette();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                        },
+                    )
+                    // Popovers (Details & Settings) anchored above the catcher so they never clip & work across the full window.
+                    // Animated modes keep a short exit; None unmounts immediately.
+                    .when(
+                        self.details_open || self.popover_exit_is(PopoverExit::Details),
+                        |el| el.child(self.render_details_popover(window, cx)),
+                    )
+                    .when(
+                        self.settings_open || self.popover_exit_is(PopoverExit::Settings),
+                        |el| el.child(self.render_settings_popover(window, cx)),
+                    )
+                    // Modals (Book Index & Suggestion Modal)
+                    .when(self.book_index_open, |el| {
+                        el.child(self.render_book_index_modal(window, cx))
+                    })
+                    .when(self.pending_import.is_some(), |el| {
+                        el.child(self.render_import_modal(cx))
+                    })
+                    .when(self.suggestion_modal.is_some(), |el| {
+                        el.child(self.render_suggestion_modal(cx))
+                    })
+                    // Harness permission approval
+                    .when(self.pending_approval.is_some(), |el| {
+                        el.child(self.render_approval_modal(window, cx))
+                    })
+                    .when(self.pending_restore.is_some(), |el| {
+                        el.child(self.render_restore_modal(cx))
+                    })
+            })
+            // First-launch intro covers everything below the titlebar until dismissed
+            .when(self.intro.is_some(), |el| {
+                el.child(self.render_intro(window, cx))
+            })
+    }
+}
+
+impl Drop for UtterApp {
+    fn drop(&mut self) {
+        if let Some(flag) = self.chatgpt_sign_in_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.cancel_prediction();
+        self.composer_session.cancel_batch();
+        self.cancel_all_runs();
+        super::markdown::cleanup_previews();
+        self.shutdown_reporter.set_language(self.settings.language);
+        // Always flush synchronously on exit so no in-flight async save is lost.
+        let state = PersistedState {
+            conversations: self.chats.clone(),
+            active_id: self.active_id.clone(),
+            settings: self.settings.clone(),
+            theme: self.theme_mode,
+            sidebar_collapsed: self.sidebar_collapsed,
+            intro_seen: self.intro_seen,
+            open_tabs: self.open_tabs.clone(),
+        };
+        if let Err(error) = crate::storage::save_state_now(&state) {
+            // Native dialogs belong to main, after the GPUI event loop and
+            // profile writer have stopped, not to entity destruction.
+            self.shutdown_reporter.report_state(format!("{error:#}"));
+        }
+        if let Some(runtime) = self.runtime.take() {
+            // Do not wait indefinitely for blocked tool I/O during window
+            // teardown. Async work is cancelled; the process exits after main
+            // joins the independent persistence writers.
+            runtime.shutdown_background();
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::repair_chat_selection;
+    use crate::models::Conversation;
+    use std::sync::Arc;
+
+    fn chat(id: &str) -> Arc<Conversation> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "title": id, "createdAt": 0, "updatedAt": 0, "messages": []
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn context_meter_tracks_latest_usage_and_resets_after_compaction() {
+        let mut chat: Conversation = serde_json::from_value(serde_json::json!({
+            "id":"a", "title":"example","createdAt":1,"updatedAt":2,
+            "messages":[
+                {"id":"one","role":"assistant","content":"Done","usage":{"total_tokens":109072}},
+                {"id":"two","role":"user","content":"next"}
+            ]
+        }))
+        .unwrap();
+        let used = super::context_tokens(&chat, None, None);
+        assert_eq!(used, 109073);
+        let text = crate::app_text::Language::English;
+        assert_eq!(text.context_readout(used, Some(272000)), "40.1%/272K");
+        assert_eq!(text.context_readout(used, None), "109073 tokens");
+        assert_eq!(text.context_readout(used, Some(0)), "109073 tokens");
+        chat.compaction = Some(crate::models::CompactionState {
+            through_message_id: "one".into(),
+            summary: "brief".into(),
+            created_at: 2,
+            saved_tokens: 109000,
+            focus: None,
+        });
+        assert!(super::context_tokens(&chat, None, None) < 100);
+    }
+
+    #[test]
+    fn startup_repairs_invalid_active_and_all_duplicate_tabs() {
+        let chats = vec![chat("a"), chat("b")];
+        let tabs = vec![
+            "a".into(),
+            "b".into(),
+            "a".into(),
+            "missing".into(),
+            "b".into(),
+        ];
+        let (active, tabs) = repair_chat_selection(&chats, Some("missing".into()), &tabs);
+        assert_eq!(active.as_deref(), Some("a"));
+        assert_eq!(tabs, vec!["a".to_string(), "b".to_string()]);
+
+        let (active, tabs) = repair_chat_selection(&chats, Some("b".into()), &["a".into()]);
+        assert_eq!(active.as_deref(), Some("b"));
+        assert_eq!(tabs, vec!["a".to_string(), "b".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::{GlobalShortcut, classify_global_shortcut};
+    use gpui::Modifiers;
+
+    #[test]
+    fn tab_cycles_before_generic_command_shortcuts() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_global_shortcut("tab", ctrl),
+            GlobalShortcut::CycleTab(false)
+        );
+        assert_eq!(
+            classify_global_shortcut(
+                "tab",
+                Modifiers {
+                    shift: true,
+                    ..ctrl
+                }
+            ),
+            GlobalShortcut::CycleTab(true)
+        );
+        assert_eq!(
+            classify_global_shortcut("k", ctrl),
+            GlobalShortcut::Command("k".into())
+        );
+        assert_eq!(
+            classify_global_shortcut("tab", Modifiers { alt: true, ..ctrl }),
+            GlobalShortcut::None
+        );
+
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_global_shortcut("[", cmd_shift),
+            GlobalShortcut::CycleTab(true)
+        );
+        assert_eq!(
+            classify_global_shortcut("{", cmd_shift),
+            GlobalShortcut::CycleTab(true)
+        );
+        assert_eq!(
+            classify_global_shortcut("]", cmd_shift),
+            GlobalShortcut::CycleTab(false)
+        );
+        assert_eq!(
+            classify_global_shortcut("}", cmd_shift),
+            GlobalShortcut::CycleTab(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod toast_clock_tests {
+    use super::{ToastAction, ToastState};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn toast_clock_replacement_and_single_use_undo() {
+        let now = Instant::now();
+        let chat = serde_json::from_value(serde_json::json!({
+            "id":"chat", "title":"deleted", "createdAt":0, "updatedAt":0, "messages":[]
+        }))
+        .unwrap();
+        let mut toast = Some(ToastState::new(
+            "deleted".into(),
+            Some(ToastAction::UndoDelete(chat, 2)),
+            now,
+            6_000,
+        ));
+        toast
+            .as_mut()
+            .unwrap()
+            .clock
+            .set_hovered(true, now + Duration::from_secs(1));
+        let later = now + Duration::from_secs(30);
+        let state = toast.as_mut().unwrap();
+        assert!(
+            matches!(state.take_action(later), Some(ToastAction::UndoDelete(chat, 2)) if chat.id == "chat")
+        );
+        assert!(state.take_action(later).is_none());
+
+        toast = Some(ToastState::new(
+            "exported".into(),
+            Some(ToastAction::OpenFolder("export".into())),
+            later,
+            6_000,
+        ));
+        let state = toast.as_mut().unwrap();
+        assert!(!state.clock.paused());
+        assert_eq!(state.clock.remaining(later), Duration::from_secs(6));
+        assert!(state.take_action(later + Duration::from_secs(6)).is_none());
+        drop(toast.take()); // Dismissal also drops the action and any pause state.
+        assert!(toast.is_none());
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::{
+        ComposerSession, Conversation, apply_message_edit, create_pasted_image_attachment,
+    };
+    use crate::ui::text_input::TextBuffer;
+    #[test]
+    fn edit_send_keeps_original_files_and_restores_the_unsent_draft() {
+        use crate::attachments::MAX_CHARS_TOTAL_NORMAL;
+        use serde_json::json;
+
+        let mut chat: Conversation = serde_json::from_value(json!({
+        "id":"chat", "title":"test", "createdAt":0, "updatedAt":0,
+        "messages":[
+            {"role":"user", "id":"one", "content":"before", "attachments":[
+                {"id":"old", "name":"book.txt", "kind":"TXT", "size":1, "chars":1, "text":"x"}
+            ]},
+            {"role":"assistant", "id":"two", "content":"obsolete"}
+        ],
+        "compaction":{"summary":"obsolete", "throughMessageId":"two", "createdAt":0, "savedTokens":0}
+    })).unwrap();
+        let old = &mut chat.messages[0].attachments[0];
+        old.text = "x".repeat(MAX_CHARS_TOTAL_NORMAL - 2).into();
+        old.chars = old.text.len();
+        let mut input = TextBuffer::new(true);
+        input.set_value("private draft");
+        input.set_cursor(3, false);
+        let mut pending = vec![create_pasted_image_attachment(b"private", "png").unwrap()];
+        let private_id = pending[0].id.clone();
+        let mut session = ComposerSession::default();
+        session.begin(&mut input, &mut pending);
+        pending.push(
+            serde_json::from_value(json!({
+                "id":"new", "name":"new.txt", "kind":"TXT", "size":6, "chars":3, "text":"нов"
+            }))
+            .unwrap(),
+        );
+        pending.push(create_pasted_image_attachment(b"public", "png").unwrap());
+        apply_message_edit(&mut chat, 0, "after".into(), std::mem::take(&mut pending));
+        let draft = session.finish(&mut pending).unwrap();
+
+        assert_eq!(chat.messages.len(), 1);
+        assert!(chat.compaction.is_none());
+        let sent = &chat.messages[0];
+        assert_eq!(sent.content, "after");
+        assert_eq!(sent.attachments.len(), 3);
+        assert_eq!(sent.attachments[0].id, "old");
+        assert_eq!(sent.attachments[0].text.len(), MAX_CHARS_TOTAL_NORMAL - 2);
+        assert_eq!(&*sent.attachments[1].text, "но");
+        assert_eq!(sent.attachments[1].truncated, Some(true));
+        assert!(
+            sent.attachments[2]
+                .text
+                .starts_with("data:image/png;base64,")
+        );
+        assert!(!sent.attachments.iter().any(|a| a.id == private_id));
+        assert_eq!(draft.input.value, "private draft");
+        assert_eq!(draft.input.cursor, 3);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, private_id);
+    }
+
+    #[test]
+    fn attachment_batch_reopening_edits_rejects_late_files_and_preserves_the_draft() {
+        use super::{AttachmentBudget, AttachmentEvent};
+
+        let mut session = ComposerSession::default();
+        let mut input = TextBuffer::new(true);
+        input.set_value("keep");
+        let file = || create_pasted_image_attachment(b"late", "png").unwrap();
+        let mut pending = vec![file()];
+        let original = pending[0].id.clone();
+        let (draft_job, _) = session
+            .start_batch(Some(1), AttachmentBudget::new(false, &[]))
+            .unwrap();
+        session.begin(&mut input, &mut pending);
+        let (first_edit, _) = session
+            .start_batch(Some(1), AttachmentBudget::new(false, &[]))
+            .unwrap();
+        assert!(
+            session
+                .accept_attachment_event(draft_job, AttachmentEvent::File(Ok(file())), &mut pending)
+                .is_none()
+        );
+        session.accept_attachment_event(
+            first_edit,
+            AttachmentEvent::File(Ok(file())),
+            &mut pending,
+        );
+        input.set_value("discard");
+        session.begin(&mut input, &mut pending);
+        assert!(pending.is_empty());
+        let (second_edit, _) = session
+            .start_batch(Some(1), AttachmentBudget::new(false, &[]))
+            .unwrap();
+        let mut restored = session.finish(&mut pending).unwrap().input;
+        assert_eq!(restored.value, "keep");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, original);
+        session.begin(&mut restored, &mut pending);
+        let (reopened, _) = session
+            .start_batch(Some(1), AttachmentBudget::new(false, &[]))
+            .unwrap();
+        assert!(
+            session
+                .accept_attachment_event(
+                    second_edit,
+                    AttachmentEvent::Settled { interrupted: true },
+                    &mut pending
+                )
+                .is_none()
+        );
+        let added = file();
+        let added_id = added.id.clone();
+        session.accept_attachment_event(reopened, AttachmentEvent::File(Ok(added)), &mut pending);
+        session.accept_attachment_event(
+            reopened,
+            AttachmentEvent::Settled { interrupted: false },
+            &mut pending,
+        );
+        assert_eq!(
+            pending.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            [added_id.as_str()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod attachment_batch {
+    use super::{AttachmentBatchId, AttachmentEvent, AttachmentUpdate, ComposerSession};
+    use crate::attachments::{
+        AttachmentBudget, MAX_CHARS_PER_FILE_NORMAL, MAX_CHARS_TOTAL_NORMAL,
+        create_pasted_image_attachment, fit_attachments_to_budget,
+    };
+    use crate::models::AttachmentFile;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    fn text_file(id: &str, text: &str) -> AttachmentFile {
+        AttachmentFile {
+            id: id.into(),
+            name: format!("{id}.txt"),
+            kind: "TXT".into(),
+            size: text.len() as u64,
+            chars: text.chars().count(),
+            text: text.into(),
+            truncated: None,
+            book_meta: None,
+            error: None,
+        }
+    }
+
+    fn ids(files: &[AttachmentFile]) -> Vec<&str> {
+        files.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    fn start(
+        session: &mut ComposerSession,
+        total: Option<usize>,
+        staged: &[AttachmentFile],
+    ) -> AttachmentBatchId {
+        let mut budget = AttachmentBudget::new(false, &[]);
+        for file in staged {
+            budget.account_staged(file);
+        }
+        session.start_batch(total, budget).unwrap().0
+    }
+
+    fn settled() -> AttachmentEvent {
+        AttachmentEvent::Settled { interrupted: false }
+    }
+
+    #[test]
+    fn early_enter_cannot_submit_and_later_send_takes_files_in_selection_order() {
+        let mut session = ComposerSession::default();
+        let mut staged = vec![text_file("prior", "keep")];
+        let mut turns: Vec<Vec<AttachmentFile>> = Vec::new();
+        let batch = start(&mut session, Some(2), &staged);
+        session.accept_attachment_event(
+            batch,
+            AttachmentEvent::File(Ok(text_file("first", "едно"))),
+            &mut staged,
+        );
+        turns.extend(session.take_submission_files(false, &mut staged));
+        assert!(turns.is_empty());
+        assert_eq!(ids(&staged), ["prior"]);
+
+        session.accept_attachment_event(
+            batch,
+            AttachmentEvent::File(Ok(text_file("second", "два"))),
+            &mut staged,
+        );
+        assert!(!session.can_submit(false));
+        session.accept_attachment_event(batch, settled(), &mut staged);
+        assert_eq!(ids(&staged), ["prior", "first", "second"]);
+        assert!(turns.is_empty());
+
+        turns.extend(session.take_submission_files(false, &mut staged));
+        assert_eq!(turns.len(), 1);
+        assert_eq!(ids(&turns[0]), ["prior", "first", "second"]);
+        assert!(staged.is_empty());
+    }
+
+    #[test]
+    fn cancel_a_then_late_results_cannot_clear_or_pollute_b() {
+        let mut session = ComposerSession::default();
+        let mut staged = vec![text_file("prior", "keep")];
+        let a = start(&mut session, Some(2), &staged);
+        let cancel_a = session.batch.as_ref().unwrap().cancel.clone();
+        session.accept_attachment_event(
+            a,
+            AttachmentEvent::File(Ok(text_file("cancelled", "discard"))),
+            &mut staged,
+        );
+        assert!(
+            session
+                .start_batch(Some(1), AttachmentBudget::new(false, &[]))
+                .is_none()
+        );
+        assert!(session.cancel_batch());
+        assert!(cancel_a.load(Ordering::Relaxed));
+
+        let b = start(&mut session, Some(1), &staged);
+        for event in [
+            AttachmentEvent::File(Err("stale.txt".into())),
+            AttachmentEvent::File(Ok(text_file("late", "discard"))),
+            AttachmentEvent::Settled { interrupted: true },
+        ] {
+            assert!(
+                session
+                    .accept_attachment_event(a, event, &mut staged)
+                    .is_none()
+            );
+        }
+        assert!(!session.can_submit(false));
+        assert_eq!(ids(&staged), ["prior"]);
+        session.accept_attachment_event(
+            b,
+            AttachmentEvent::File(Ok(text_file("next", "keep"))),
+            &mut staged,
+        );
+        assert!(matches!(
+            session.accept_attachment_event(b, settled(), &mut staged),
+            Some(AttachmentUpdate::Settled { failed, interrupted: false, capacity_exceeded: false }) if failed.is_empty()
+        ));
+        assert_eq!(ids(&staged), ["prior", "next"]);
+    }
+
+    #[test]
+    fn partial_failure_keeps_unicode_prefix_and_image_without_refitting_prior_files() {
+        let mut session = ComposerSession::default();
+        let prior = "к".repeat(MAX_CHARS_TOTAL_NORMAL);
+        let normal = "а".repeat(MAX_CHARS_PER_FILE_NORMAL);
+        let remaining_prior =
+            "б".repeat(MAX_CHARS_TOTAL_NORMAL - 2 * MAX_CHARS_PER_FILE_NORMAL - 2);
+        let mut staged = vec![
+            text_file("prior-book-mode", &prior),
+            text_file("prior-normal", &normal),
+            text_file("prior-short", &remaining_prior),
+        ];
+        let batch = start(&mut session, Some(4), &staged);
+        let mut image = create_pasted_image_attachment(b"fixture", "png").unwrap();
+        image.id = "image".into();
+        let original_image = image.text.clone();
+        for result in [
+            Err("unreadable.txt".into()),
+            Ok(text_file("unicode", "😀ёда")),
+            Ok(image),
+            Ok(text_file("overflow", "no remaining space")),
+        ] {
+            session.accept_attachment_event(batch, AttachmentEvent::File(result), &mut staged);
+        }
+        let outcome = session.accept_attachment_event(batch, settled(), &mut staged);
+        assert!(
+            matches!(outcome, Some(AttachmentUpdate::Settled { failed, interrupted: false, capacity_exceeded: true }) if failed == ["unreadable.txt", "overflow.txt"])
+        );
+        assert_eq!(
+            ids(&staged),
+            [
+                "prior-book-mode",
+                "prior-normal",
+                "prior-short",
+                "unicode",
+                "image"
+            ]
+        );
+        assert_eq!(&*staged[0].text, prior.as_str());
+        assert_eq!(&*staged[3].text, "😀ё");
+        assert_eq!(staged[3].chars, 2);
+        assert_eq!(staged[3].truncated, Some(true));
+        assert!(Arc::ptr_eq(&staged[4].text, &original_image));
+        let mut normal = AttachmentBudget::new(false, &[]);
+        assert!(!normal.account_draft(&staged));
+        assert_eq!(normal.remaining(), 0);
+        assert!(AttachmentBudget::new(true, &[]).account_draft(&staged));
+        assert_eq!(&*staged[0].text, prior.as_str());
+
+        let mut outgoing = session.take_submission_files(false, &mut staged).unwrap();
+        assert!(fit_attachments_to_budget(&mut outgoing, false));
+        assert_eq!(outgoing[0].chars, MAX_CHARS_PER_FILE_NORMAL);
+        assert_eq!(&*outgoing[3].text, "😀ё");
+        assert!(Arc::ptr_eq(&outgoing[4].text, &original_image));
+    }
+
+    #[test]
+    fn blank_files_and_whitespace_prefixes_do_not_consume_the_last_characters() {
+        let mut session = ComposerSession::default();
+        let mut staged = Vec::new();
+        let (id, _) = session
+            .start_batch(
+                Some(4),
+                AttachmentBudget::from_used(false, MAX_CHARS_TOTAL_NORMAL - 2),
+            )
+            .unwrap();
+        for file in [
+            text_file("blank", "  \n"),
+            text_file("empty", ""),
+            text_file("prefix", "  body"),
+            text_file("ok", "аж"),
+        ] {
+            session.accept_attachment_event(id, AttachmentEvent::File(Ok(file)), &mut staged);
+        }
+        let result = session.accept_attachment_event(id, settled(), &mut staged);
+        assert!(
+            matches!(result, Some(AttachmentUpdate::Settled { failed, capacity_exceeded: true, .. }) if failed == ["blank.txt", "empty.txt", "prefix.txt"])
+        );
+        assert_eq!(ids(&staged), ["ok"]);
+        assert_eq!(&*staged[0].text, "аж");
+    }
+
+    #[test]
+    fn dismissal_and_worker_loss_release_the_picker_and_preserve_prior_chips() {
+        let mut session = ComposerSession::default();
+        let mut staged = vec![text_file("prior", "keep")];
+        let picker = start(&mut session, None, &staged);
+        assert!(!session.can_submit(false));
+        session.accept_attachment_event(picker, AttachmentEvent::Selected(0), &mut staged);
+        assert!(matches!(
+            session.accept_attachment_event(picker, settled(), &mut staged),
+            Some(AttachmentUpdate::Settled { failed, interrupted: false, capacity_exceeded: false }) if failed.is_empty()
+        ));
+        let worker = start(&mut session, Some(2), &staged);
+        session.accept_attachment_event(
+            worker,
+            AttachmentEvent::File(Ok(text_file("finished", "keep"))),
+            &mut staged,
+        );
+        assert!(matches!(
+            session.accept_attachment_event(
+                worker,
+                AttachmentEvent::Settled { interrupted: true },
+                &mut staged
+            ),
+            Some(AttachmentUpdate::Settled {
+                interrupted: true,
+                ..
+            })
+        ));
+        assert_eq!(ids(&staged), ["prior", "finished"]);
+        assert!(session.can_submit(false));
+    }
+}

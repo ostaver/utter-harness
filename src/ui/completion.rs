@@ -1,0 +1,576 @@
+//! Per-turn streaming, book selection, tool continuations and UI event delivery.
+
+use super::app::{CompletionOverrides, UtterApp};
+use super::generation::{GenerationStatus, settle_replacement};
+use crate::api::{ChatRequestParams, StreamEvent, run_book_scout, stream_chat, stream_parent};
+use crate::app_text::{Language, Notice};
+use crate::book::{
+    analyze_book_query, build_book_model_messages, compute_book_context_budget, select_book_context,
+};
+use crate::models::{AgentPhase, Message, Role, SkillId};
+use crate::provider::Route;
+use crate::skills::compose_system_prompt;
+use crate::suggestions::{ResponseDetectionOptions, detect_response_suggestion};
+use chrono::Utc;
+use gpui::{Context, FollowMode};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+impl UtterApp {
+    pub(super) fn advance_reply(&mut self, now: Instant) -> bool {
+        let Some(mut reveal) = self.reply_reveal.take() else {
+            return false;
+        };
+        if !self.decor_live || self.thread_find_open {
+            return false;
+        }
+        let Some(msg) = self.active_chat().and_then(|chat| chat.messages.last()) else {
+            return false;
+        };
+        if msg.id != reveal.message
+            || msg.error == Some(true)
+            || msg.interruption.is_some()
+            || msg.tool_calls.is_some()
+        {
+            return false;
+        }
+        let streaming = self.streaming();
+        let pending = reveal.advance(&msg.content, streaming, now);
+        if pending || streaming {
+            self.reply_reveal = Some(reveal);
+        }
+        pending
+    }
+
+    fn assistant_mut(&mut self, chat_id: &str, assistant_id: &str) -> Option<&mut Message> {
+        self.chat_mut(chat_id)?
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.id == assistant_id)
+    }
+
+    pub fn run_completion(&mut self, overrides: CompletionOverrides, cx: &mut Context<Self>) {
+        let Some(chat_id) = overrides
+            .target_chat_id
+            .clone()
+            .or_else(|| self.active_id.clone())
+            .filter(|id| self.chats.iter().any(|c| c.id == *id))
+        else {
+            return;
+        };
+        let replace_id = overrides.replace_id;
+
+        let route = overrides
+            .route
+            .unwrap_or_else(|| Route::resolve(&self.env, &self.settings, overrides.abliterated));
+        let Route {
+            model,
+            api_key,
+            base_url,
+            abliterated: use_abl,
+            protocol,
+            chatgpt_auth,
+        } = route.clone();
+
+        let assistant_id = Uuid::new_v4().to_string();
+        let placeholder = Message {
+            id: assistant_id.clone(),
+            role: Role::Assistant,
+            content: String::new(),
+            error: None,
+            interruption: None,
+            notice: None,
+            thinking: None,
+            thought_ms: None,
+            work_ms: None,
+            model: Some(model.clone()),
+            usage: None,
+            tokens_per_second: None,
+            attachments: Vec::new(),
+            suggestion: None,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_info: None,
+        };
+
+        // Push before snapshotting so the snapshot never forces `make_mut` to copy
+        // the chat; the empty placeholder is filtered out of outgoing messages.
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return;
+        };
+        chat.invalidate_prediction();
+        chat.messages.push(placeholder);
+        let chat_snapshot = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .cloned()
+            .expect("chat pushed above");
+        let book_mode = chat_snapshot.skill == Some(SkillId::Book);
+
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let mut system_prompt = compose_system_prompt(
+            &self.settings.system_prompt,
+            &self.env.default_system_prompt,
+            chat_snapshot.skill,
+            &today,
+        );
+
+        let raw_user_query = chat_snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+
+        if self.settings.motion.animated() {
+            self.message_appeared_at
+                .insert(assistant_id.clone(), Instant::now());
+        }
+        let stream_gen = self.begin_generation(
+            &chat_id,
+            AgentPhase::Thinking,
+            GenerationStatus::Generating,
+            Some(assistant_id.clone()),
+        );
+        self.generations.get_mut(&chat_id).unwrap().replace_id = replace_id.clone();
+        let cancel = stream_gen.clone();
+        if self.active_id.as_deref() == Some(&chat_id) {
+            self.done_pill_state = None;
+            self.star_border.set_hovered(false);
+            self.dna_state.pulse();
+            self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
+            if self.generations[&chat_id].work_started.is_none() {
+                self.cancel_tail_glide();
+                self.messages_scroll.set_follow_mode(FollowMode::Tail);
+            }
+        }
+        cx.notify();
+
+        let client = self.http.clone();
+        let rt = self.rt.clone();
+        let ctx_window = self
+            .models
+            .iter()
+            .find(|m| m.id == model)
+            .and_then(|m| m.context_window)
+            .filter(|&w| w > 0);
+        let reasoning_effort = self.effective_reasoning_effort();
+        let temperature = self.settings.temperature;
+        let stream_include_usage = self.env.stream_include_usage;
+        let timeout_ms = if book_mode {
+            self.env.request_timeout_ms.max(240_000)
+        } else {
+            self.env.request_timeout_ms
+        };
+        let scout_model = model.clone();
+
+        // Pin the exact attachment set, excluding any unsent composer files.
+        let turn_books = if book_mode {
+            self.books_for_turn(&chat_snapshot, cx)
+        } else {
+            None
+        };
+        if book_mode
+            && turn_books.is_some()
+            && chat_snapshot.messages.iter().any(|message| {
+                message
+                    .attachments
+                    .iter()
+                    .any(|attachment| attachment.kind == "IMAGE")
+            })
+        {
+            let msg = self.settings.language.book_images_omitted();
+            self.show_toast(msg, None, cx);
+        }
+        let harness_tools = if overrides.disable_tools {
+            None
+        } else {
+            self.harness_tool_schemas()
+        };
+        if harness_tools.is_some() {
+            system_prompt.push_str("\n\nFor multi-step tool work, include a short user-facing progress update in the assistant content alongside the first tool calls and when a finding changes the next step. State the goal or a verified finding, not private reasoning. Avoid narrating each call. Keep the final answer self-contained.");
+        }
+        let tool_choice = harness_tools.as_ref().map(|_| "auto".to_string());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(128);
+        let (prefix_tx, mut prefix_rx) = tokio::sync::oneshot::channel();
+        let cache_key = self.settings.composer.predictions.then(|| chat_id.clone());
+
+        rt.spawn(async move {
+            let mut effective_reasoning = reasoning_effort.clone();
+            let outgoing = if let Some(job) = turn_books {
+                let cancel_wait = cancel.clone();
+                let wait_cancel_idx = async move {
+                    while !cancel_wait.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                let books = tokio::select! {
+                    biased;
+                    _ = wait_cancel_idx => {
+                        let _ = tx.send(StreamEvent::Done).await;
+                        return;
+                    }
+                    b = job.wait() => b,
+                };
+                let Some(books) = books else {
+                    let _ = tx.send(StreamEvent::Error(Notice::BookIndexFailed)).await;
+                    let _ = tx.send(StreamEvent::Done).await;
+                    return;
+                };
+                if !books.is_empty() {
+                    let analysis = analyze_book_query(&books, &raw_user_query);
+                    let scout = if analysis.needs_scout {
+                        let cancel_ref = cancel.clone();
+                        let wait_cancel = async move {
+                            while !cancel_ref.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        };
+                        tokio::select! {
+                            s = run_book_scout(
+                                &client,
+                                &base_url,
+                                &api_key,
+                                &scout_model,
+                                &raw_user_query,
+                                &analysis.scout_chapter_map,
+                                protocol,
+                            ) => Some(s),
+                            _ = wait_cancel => {
+                                let _ = tx.send(StreamEvent::Done).await;
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ref s) = scout
+                        && let Some(ref r) = s.reasoning
+                        && r == "low"
+                    {
+                        effective_reasoning = "low".to_string();
+                    }
+                    // Count only the active post-compaction history in chars (not UTF-8 bytes).
+                    let active_slice = match crate::compaction::compaction_split_index(
+                        &chat_snapshot.messages,
+                        chat_snapshot.compaction.as_ref(),
+                    ) {
+                        Some(idx) => &chat_snapshot.messages[idx + 1..],
+                        None => &chat_snapshot.messages[..],
+                    };
+                    let comp_chars = chat_snapshot
+                        .compaction
+                        .as_ref()
+                        .map_or(0, |c| c.summary.chars().count());
+                    let hist_chars: usize = comp_chars
+                        + active_slice
+                            .iter()
+                            .filter(|m| {
+                                replace_id.as_deref().is_none_or(|ex| m.id != ex)
+                                    && (m.role == Role::Tool || !m.error.unwrap_or(false))
+                            })
+                            .map(|m| m.content.chars().count())
+                            .sum::<usize>();
+                    let budget = compute_book_context_budget(
+                        ctx_window,
+                        system_prompt.chars().count().saturating_add(hist_chars),
+                    );
+                    let selection =
+                        select_book_context(&books, &raw_user_query, budget, scout.as_ref());
+                    build_book_model_messages(
+                        &chat_snapshot.messages,
+                        chat_snapshot.compaction.as_ref(),
+                        &selection,
+                        replace_id.as_deref(),
+                    )
+                } else {
+                    crate::compaction::build_model_messages_with_parts(
+                        &chat_snapshot.messages,
+                        chat_snapshot.compaction.as_ref(),
+                        |m| crate::attachments::message_parts_for_model(m, true),
+                        replace_id.as_deref(),
+                    )
+                }
+            } else {
+                crate::compaction::build_model_messages_with_parts(
+                    &chat_snapshot.messages,
+                    chat_snapshot.compaction.as_ref(),
+                    |m| crate::attachments::message_parts_for_model(m, book_mode),
+                    replace_id.as_deref(),
+                )
+            };
+            // Release the pinned chat before the stream so later saves and deltas
+            // are the only owners of the live conversation.
+            drop(chat_snapshot);
+
+            let params = ChatRequestParams {
+                api_key,
+                base_url,
+                model,
+                messages: outgoing,
+                system_prompt,
+                temperature,
+                reasoning_effort: effective_reasoning,
+                stream_include_usage,
+                timeout_ms,
+                tools: harness_tools,
+                tool_choice,
+                protocol,
+                chatgpt_auth,
+            };
+
+            if let Some(key) = cache_key {
+                stream_parent(client, params, cancel, tx, key, prefix_tx).await;
+            } else {
+                stream_chat(client, params, cancel, tx).await;
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut saw_done = false;
+            // Until a successful terminal event, no tool request is executable or persistent.
+            let mut calls = Vec::new();
+            while let Some(first_ev) = rx.recv().await {
+                // Drain all queued SSE events into one batch so fast providers
+                // (200-500 chunks/sec) trigger one UI repaint per batch, not per token.
+                let mut batch = vec![first_ev];
+                while batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                let mut done = false;
+                let still_current = this
+                    .update(cx, |this, cx| {
+                        if !this.is_current(&chat_id, &stream_gen) {
+                            return false;
+                        }
+                        let find_tail =
+                            this.thread_find
+                                .streaming_tail(&this.chats, &chat_id, &assistant_id);
+                        for ev in batch {
+                            if matches!(ev, StreamEvent::Done) {
+                                done = true;
+                                saw_done = true;
+                            }
+                            match ev {
+                                StreamEvent::Model(m) => {
+                                    if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
+                                        msg.model = Some(m);
+                                    }
+                                }
+                                StreamEvent::AuthRefreshed(auth) => {
+                                    this.apply_refreshed_chatgpt_auth(*auth);
+                                }
+                                StreamEvent::Thinking(chunk) => {
+                                    let run = this.generations.get_mut(&chat_id).unwrap();
+                                    run.first_token_at.get_or_insert_with(Instant::now);
+                                    run.set_phase(AgentPhase::Reasoning);
+                                    run.chars += chunk.chars().count();
+                                    if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
+                                        msg.thinking
+                                            .get_or_insert_with(String::new)
+                                            .push_str(&chunk);
+                                    }
+                                }
+                                StreamEvent::Delta(chunk) => {
+                                    let run = this.generations.get_mut(&chat_id).unwrap();
+                                    run.first_token_at.get_or_insert_with(Instant::now);
+                                    let thought = (run.phase == AgentPhase::Reasoning)
+                                        .then(|| run.started.elapsed().as_millis() as u64);
+                                    run.set_phase(AgentPhase::Writing);
+                                    run.chars += chunk.chars().count();
+                                    if let Some(ms) = thought
+                                        && let Some(msg) =
+                                            this.assistant_mut(&chat_id, &assistant_id)
+                                    {
+                                        msg.thought_ms = Some(ms);
+                                    }
+                                    let mode = this.settings.motion;
+                                    let start = mode.animated()
+                                        && this.decor_live
+                                        && !this.thread_find_open
+                                        && this.active_id.as_deref() == Some(&chat_id)
+                                        && this
+                                            .reply_reveal
+                                            .as_ref()
+                                            .is_none_or(|r| r.message != assistant_id);
+                                    if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
+                                        let reveal = start.then(|| {
+                                            super::animations::ReplyReveal::new(
+                                                &assistant_id,
+                                                &msg.content,
+                                                mode,
+                                            )
+                                        });
+                                        msg.content.push_str(&chunk);
+                                        if let Some(reveal) = reveal {
+                                            this.reply_reveal = Some(reveal);
+                                        }
+                                    }
+                                }
+                                StreamEvent::Usage(u) => {
+                                    if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
+                                        msg.usage = Some(u);
+                                    }
+                                }
+                                StreamEvent::ToolCall(call) => {
+                                    calls.push(call);
+                                }
+                                error @ (StreamEvent::Error(_)
+                                | StreamEvent::Incomplete(_)
+                                | StreamEvent::ResponseTooLarge) => {
+                                    if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
+                                        let notice = match error {
+                                            StreamEvent::Error(notice)
+                                            | StreamEvent::Incomplete(notice) => notice,
+                                            _ => Notice::ResponseTooLarge,
+                                        };
+                                        let english = notice.render(Language::English).into_owned();
+                                        if msg.content.is_empty() {
+                                            msg.content = english;
+                                            msg.error = Some(true);
+                                        } else {
+                                            msg.interruption = Some(english);
+                                        }
+                                        msg.notice = Some(notice);
+                                    }
+                                }
+                                StreamEvent::Done => {
+                                    let run = &this.generations[&chat_id];
+                                    let work_started = run.work_started;
+                                    let elapsed_f32 = run.started.elapsed().as_secs_f32();
+                                    let gen_elapsed = run
+                                        .first_token_at
+                                        .unwrap_or(run.started)
+                                        .elapsed()
+                                        .as_secs_f64()
+                                        .max(0.1);
+                                    let approx_toks = (run.chars as f64) / 4.0;
+                                    let replace_id = run.replace_id.clone();
+
+                                    let abl_avail = this.env.abliterated_enabled(&this.settings);
+                                    let abl_model =
+                                        this.env.effective_abl_model(&this.settings).to_string();
+                                    let language = this.settings.language;
+
+                                    // The client only emits calls for requests that offered tools.
+                                    let tools_enabled = this.settings.harness_enabled;
+                                    let Some(chat) = this.chat_mut(&chat_id) else {
+                                        return false;
+                                    };
+                                    let Some(msg) =
+                                        chat.messages.last_mut().filter(|m| m.id == assistant_id)
+                                    else {
+                                        return false;
+                                    };
+                                    let reported_toks = msg
+                                        .usage
+                                        .as_ref()
+                                        .and_then(|u| u.completion_tokens)
+                                        .filter(|&n| n > 0)
+                                        .map(|n| n as f64)
+                                        .unwrap_or(approx_toks);
+                                    let tps = (reported_toks / gen_elapsed * 10.0).round() / 10.0;
+                                    if msg.thinking.is_some() && msg.thought_ms.is_none() {
+                                        msg.thought_ms = Some((elapsed_f32 * 1000.0) as u64);
+                                    }
+                                    let mut success =
+                                        !msg.error.unwrap_or(false) && msg.interruption.is_none();
+                                    let kick_tool_round =
+                                        success && tools_enabled && !calls.is_empty();
+                                    if !kick_tool_round {
+                                        msg.work_ms =
+                                            work_started.map(|at| at.elapsed().as_millis() as u64);
+                                    }
+                                    if kick_tool_round {
+                                        msg.tool_calls = Some(std::mem::take(&mut calls));
+                                    } else if success && msg.content.trim().is_empty() {
+                                        let notice = Notice::NoResponse;
+                                        msg.content = notice.render(Language::English).into_owned();
+                                        msg.error = Some(true);
+                                        msg.notice = Some(notice);
+                                        success = false;
+                                    } else if success {
+                                        msg.tokens_per_second = Some(tps);
+                                        msg.suggestion = detect_response_suggestion(
+                                            &msg.content,
+                                            &ResponseDetectionOptions {
+                                                abliterated_available: abl_avail,
+                                                abliterated_active: use_abl,
+                                                abliterated_model: Some(&abl_model),
+                                            },
+                                        );
+                                    }
+                                    chat.updated_at = Utc::now().timestamp_millis();
+                                    if !kick_tool_round {
+                                        if let Some(old) = replace_id
+                                            && let Some(reason) =
+                                                settle_replacement(chat, &old, success, language)
+                                        {
+                                            this.show_toast(reason, None, cx);
+                                        }
+                                        this.generations.remove(&chat_id);
+                                        if success && this.active_id.as_deref() == Some(&chat_id) {
+                                            this.done_pill_state = Some((
+                                                assistant_id.clone(),
+                                                Instant::now(),
+                                                elapsed_f32,
+                                            ));
+                                            if calls.is_empty()
+                                                && let Ok(prefix) = prefix_rx.try_recv()
+                                            {
+                                                this.request_prediction(
+                                                    prefix,
+                                                    &route,
+                                                    &assistant_id,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    this.persist();
+                                    if kick_tool_round {
+                                        this.run_tool_round(
+                                            route.clone(),
+                                            chat_id.clone(),
+                                            assistant_id.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        // Done may replace an older answer or start tools. Let
+                        // those structural changes invalidate the full search.
+                        if !done && let Some(slot) = find_tail {
+                            this.thread_find.mark_tail_changed(&this.chats[slot]);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if done || !still_current {
+                    break;
+                }
+            }
+
+            // Safety net: if background worker exited without sending Done, never leave streaming stuck true
+            if !saw_done {
+                let _ = this.update(cx, |this, cx| {
+                    if this.is_current(&chat_id, &stream_gen) {
+                        this.cancel_run(&chat_id);
+                        this.show_toast(this.settings.language.answer_interrupted(), None, cx);
+                        this.persist();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}

@@ -1,0 +1,1082 @@
+#![allow(dead_code)]
+
+use crate::app_text::{Language, Notice};
+use crate::theme::ThemeMode;
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use std::sync::Arc;
+
+pub const DEFAULT_API_BASE_URL: &str = "https://api.mistral.ai/v1";
+pub const DEFAULT_MODEL: &str = "deepseek-v4-1-flash-1017";
+pub const DEFAULT_REASONING_EFFORT: &str = "high";
+pub const DEFAULT_ABL_API_BASE_URL: &str = "https://abliterator.ai/v1";
+pub const DEFAULT_ABL_MODEL: &str = "deepseek-v4.1-flash-abliterated";
+pub const DEFAULT_SUBQ_API_BASE_URL: &str = "https://api.subq.ai/v1";
+pub const DEFAULT_SUBQ_MODEL: &str = "subq-savant-latest";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Utter, OSTAVER's AI assistant — a quiet order in the midst of chaos. Your purpose is to bring clarity, precision, and calm thought to every question. Cut through noise, distill complexity into clean insight, and answer directly without filler or sycophancy. When asked who you are, introduce yourself as Utter, OSTAVER's AI assistant. OSTAVER is the same guy from the internet, from North Macedonia, used to be an Electronic Music Artist also known as Filip Mladenovik.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+    /// Harness tool result (OpenAI-compatible `role: "tool"`).
+    Tool,
+}
+
+/// A completed tool call requested by the model (assistant side).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallData {
+    pub id: String,
+    /// Always `"function"` in the OpenAI wire format.
+    #[serde(default = "default_tool_call_type")]
+    pub call_type: String,
+    pub name: String,
+    /// Raw JSON arguments string as sent by the provider.
+    pub arguments: String,
+}
+
+fn default_tool_call_type() -> String {
+    "function".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillId {
+    Book,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentPhase {
+    #[default]
+    Thinking,
+    Reasoning,
+    Writing,
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionTokensDetails {
+    #[serde(alias = "reasoning_tokens", skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Usage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    /// Input served from the provider's prompt cache. Missing is not a cache miss.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookTocEntry {
+    pub title: String,
+    pub page: usize,
+    pub level: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toc: Vec<BookTocEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentFile {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub chars: usize,
+    /// Extracted text or image data URL; immutable and shared so snapshots never copy it.
+    pub text: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_meta: Option<BookMeta>,
+    #[serde(skip)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SuggestionKind {
+    Abliterated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseSuggestion {
+    pub kind: SuggestionKind,
+    pub title: String,
+    pub description: String,
+    pub primary_label: String,
+    pub once_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Unknown display metadata must never make a saved conversation unreadable.
+fn deserialize_display_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(val.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionState {
+    pub summary: String,
+    pub through_message_id: String,
+    pub created_at: i64,
+    pub saved_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub role: Role,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<bool>,
+    /// Separate from assistant content so Continue sends only the partial answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<String>,
+    /// Structured app-authored text; `content` or `interruption` keeps the English fallback.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_display_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub notice: Option<Notice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Time from request to the end of reasoning, shown as "Thought for".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_ms: Option<u64>,
+    /// Elapsed time across provider requests, approvals and tools in one work timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentFile>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_display_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub suggestion: Option<ResponseSuggestion>,
+    /// Tool calls the assistant requested (harness mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallData>>,
+    /// For `Role::Tool` results: the tool call id this answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Card-facing metadata for harness messages (tool name, args summary, status).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_info: Option<ToolInfo>,
+}
+
+/// UI-rendering metadata for a harness tool round.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInfo {
+    /// Tool name, e.g. `read_file`.
+    pub name: String,
+    /// Human-readable argument summary (path, command, …).
+    pub args: String,
+    /// `true` while the tool is still running.
+    #[serde(default)]
+    pub running: bool,
+    /// `true` when the result reported an error.
+    #[serde(default)]
+    pub is_error: bool,
+    /// Short result summary for the card header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Optional unified diff for edit/write results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Wall-clock duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Target path modified by `edit` / `write_file` (used for one-click restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// App-data backup path stored before modifying `target_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    /// Absent on older cards: require confirmation instead of assuming a match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_write_hash: Option<[u8; 32]>,
+    /// `true` only after the restore completed successfully.
+    #[serde(default)]
+    pub restored: bool,
+}
+
+fn deserialize_compaction<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CompactionState>, D::Error> {
+    Ok(Option::<CompactionState>::deserialize(deserializer)?
+        .filter(|state| !state.summary.trim().is_empty()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub messages: Vec<Message>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<SkillId>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_compaction",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub compaction: Option<CompactionState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prediction_usage: Vec<crate::prediction_usage::PredictionUsage>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ComposerSettings {
+    pub predictions: bool,
+    pub prediction_alternatives: bool,
+    #[serde(deserialize_with = "deserialize_prediction_timeout_ms")]
+    pub prediction_timeout_ms: u64,
+}
+
+impl Default for ComposerSettings {
+    fn default() -> Self {
+        Self {
+            predictions: true,
+            prediction_alternatives: false,
+            prediction_timeout_ms: 15_000,
+        }
+    }
+}
+
+pub const MIN_PREDICTION_TIMEOUT_MS: u64 = 1_000;
+
+fn deserialize_prediction_timeout_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let number = serde_json::Number::deserialize(deserializer)?;
+    let ms = number
+        .as_u64()
+        .unwrap_or_else(|| number.as_f64().unwrap_or_default() as u64);
+    Ok(ms.max(MIN_PREDICTION_TIMEOUT_MS))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(
+        default = "default_temperature",
+        deserialize_with = "deserialize_temperature"
+    )]
+    pub temperature: f64,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub abliterated: bool,
+
+    /// Primary provider mode. `None` defaults to ChatGPT for fresh installs and
+    /// preserves API-key setups when a key or custom base URL is already configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_mode: Option<ProviderMode>,
+    /// Stable per-installation host identifier (`urn:uuid:...`) for Sign in with ChatGPT.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_host_id: String,
+    /// OAuth tokens & account metadata stored only in encrypted `secrets.json`.
+    #[serde(skip)]
+    pub chatgpt_auth: crate::chatgpt_auth::ChatGptAuth,
+
+    // Bind explicitly entered keys to the origin seen when the key was entered.
+    // Only secrets.json stores these bindings. A failed load must never imply deletion.
+    #[serde(skip)]
+    pub api_origin: Option<String>,
+    #[serde(skip)]
+    pub abl_origin: Option<String>,
+    #[serde(skip)]
+    pub secrets_unavailable: bool,
+
+    // Native desktop provider overrides (optional; falls back to .env / defaults)
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub abl_api_key: String,
+    #[serde(default)]
+    pub abl_api_base_url: String,
+    #[serde(default)]
+    pub abl_model: String,
+
+    /// Composer sends on bare Enter; when off, Enter inserts a newline and
+    /// only Ctrl+Enter sends.
+    #[serde(default = "default_true")]
+    pub send_on_enter: bool,
+    #[serde(default)]
+    pub composer: ComposerSettings,
+
+    /// Presentation policy for transitions, decorative effects and carets.
+    #[serde(default)]
+    pub motion: MotionMode,
+    /// Interface language; never changes chat content or prompts.
+    #[serde(default)]
+    pub language: Language,
+    /// Draws hairline edges, dividers and focus rings around surfaces.
+    #[serde(default)]
+    pub contrast: bool,
+
+    // Harness (agent tools) configuration
+    #[serde(default)]
+    pub harness_enabled: bool,
+    #[serde(
+        default = "default_harness_max_iterations",
+        deserialize_with = "deserialize_harness_max_iterations"
+    )]
+    pub harness_max_iterations: u32,
+    #[serde(
+        default = "default_shell_timeout_s",
+        deserialize_with = "deserialize_shell_timeout_s"
+    )]
+    pub shell_timeout_s: u64,
+    #[serde(default)]
+    pub trusted_folders: Vec<String>,
+    #[serde(default)]
+    pub permission_rules: Vec<crate::harness::permission::Rule>,
+}
+
+fn default_temperature() -> f64 {
+    0.7
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_harness_max_iterations() -> u32 {
+    25
+}
+
+fn default_shell_timeout_s() -> u64 {
+    30
+}
+
+fn normalized_temperature(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 2.0)
+    } else {
+        default_temperature()
+    }
+}
+
+fn deserialize_temperature<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    f64::deserialize(deserializer).map(normalized_temperature)
+}
+
+fn deserialize_harness_max_iterations<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    u32::deserialize(deserializer).map(|value| value.clamp(1, 50))
+}
+
+fn deserialize_shell_timeout_s<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(|value| value.clamp(5, 300))
+}
+
+fn redact_secret(s: &str) -> &'static str {
+    if s.trim().is_empty() {
+        ""
+    } else {
+        "[REDACTED]"
+    }
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("temperature", &self.temperature)
+            .field("abliterated", &self.abliterated)
+            .field("provider_mode", &self.provider_mode)
+            .field("chatgpt_auth", &self.chatgpt_auth)
+            .field("api_key", &redact_secret(&self.api_key))
+            .field("api_base_url", &self.api_base_url)
+            .field("abl_api_key", &redact_secret(&self.abl_api_key))
+            .field("abl_api_base_url", &self.abl_api_base_url)
+            .field("abl_model", &self.abl_model)
+            .field("composer", &self.composer)
+            .field("motion", &self.motion)
+            .field("language", &self.language)
+            .field("contrast", &self.contrast)
+            .field("harness_enabled", &self.harness_enabled)
+            .field("harness_max_iterations", &self.harness_max_iterations)
+            .field("shell_timeout_s", &self.shell_timeout_s)
+            .field("trusted_folders", &self.trusted_folders)
+            .field("permission_rules_len", &self.permission_rules.len())
+            .finish()
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            reasoning_effort: String::new(),
+            temperature: 0.7,
+            system_prompt: String::new(),
+            abliterated: false,
+            provider_mode: None,
+            chatgpt_host_id: String::new(),
+            chatgpt_auth: crate::chatgpt_auth::ChatGptAuth::default(),
+            api_origin: None,
+            abl_origin: None,
+            secrets_unavailable: false,
+            api_key: String::new(),
+            api_base_url: String::new(),
+            abl_api_key: String::new(),
+            abl_api_base_url: String::new(),
+            abl_model: String::new(),
+            send_on_enter: true,
+            composer: ComposerSettings::default(),
+            motion: MotionMode::Full,
+            language: Language::default(),
+            contrast: false,
+            harness_enabled: false,
+            harness_max_iterations: default_harness_max_iterations(),
+            shell_timeout_s: default_shell_timeout_s(),
+            trusted_folders: Vec::new(),
+            permission_rules: Vec::new(),
+        }
+    }
+}
+
+/// Primary authentication / provider path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderMode {
+    #[default]
+    ChatGpt,
+    ApiKey,
+}
+
+impl Settings {
+    pub fn effective_provider_mode(&self, env: &EnvConfig) -> ProviderMode {
+        if let Some(mode) = self.provider_mode {
+            return mode;
+        }
+        if self.chatgpt_auth.is_signed_in() {
+            return ProviderMode::ChatGpt;
+        }
+        if !self.api_key.trim().is_empty()
+            || !self.api_base_url.trim().is_empty()
+            || !env.api_key.trim().is_empty()
+        {
+            return ProviderMode::ApiKey;
+        }
+        ProviderMode::ChatGpt
+    }
+
+    pub fn ensure_chatgpt_host_id(&mut self) -> &str {
+        if self.chatgpt_host_id.trim().is_empty() {
+            self.chatgpt_host_id = crate::chatgpt_auth::generate_host_id();
+        }
+        &self.chatgpt_host_id
+    }
+}
+
+/// Full choreography, restrained transitions, or instant visual state changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MotionMode {
+    #[default]
+    Full,
+    Balanced,
+    #[serde(alias = "reduced")]
+    None,
+}
+
+#[cfg(test)]
+mod language_settings_tests {
+    use super::*;
+
+    #[test]
+    fn old_and_future_preferences_keep_english_and_preserve_other_settings() {
+        for json in [
+            r#"{"sendOnEnter":false}"#,
+            r#"{"language":"future-pack","sendOnEnter":false}"#,
+        ] {
+            let settings: Settings = serde_json::from_str(json).unwrap();
+            assert_eq!(settings.language, Language::English);
+            assert!(!settings.contrast);
+            assert!(!settings.send_on_enter);
+        }
+    }
+
+    #[test]
+    fn unknown_notice_does_not_discard_an_answer_or_its_fallback() {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "answer", "role": "assistant", "content": "Partial answer",
+            "interruption": "Stopped", "notice": {"kind":"futureNotice"},
+        }))
+        .unwrap();
+        assert_eq!(message.content, "Partial answer");
+        assert_eq!(message.interruption.as_deref(), Some("Stopped"));
+        assert!(message.notice.is_none());
+    }
+}
+
+// Motion slice: settings round-trip.
+#[cfg(test)]
+mod motion_settings_tests {
+    use super::*;
+
+    #[test]
+    fn motion_setting_round_trips_and_defaults_to_full() {
+        let old: PersistedState = serde_json::from_str(
+            r#"{"conversations":[],"activeId":null,"settings":{"sendOnEnter":false},
+                "theme":"dark","sidebarCollapsed":false}"#,
+        )
+        .unwrap();
+        assert_eq!(old.settings.motion, MotionMode::Full);
+        assert!(!old.settings.send_on_enter);
+
+        for mode in [MotionMode::Full, MotionMode::Balanced, MotionMode::None] {
+            let settings = Settings {
+                motion: mode,
+                ..Settings::default()
+            };
+            let json = serde_json::to_value(&settings).unwrap();
+            let back: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(back.motion, mode);
+        }
+        assert_eq!(
+            serde_json::to_value(MotionMode::Balanced).unwrap(),
+            serde_json::json!("balanced")
+        );
+    }
+
+    #[test]
+    fn legacy_reduced_loads_as_none_and_saves_as_none() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "motion": "reduced",
+            "sendOnEnter": false,
+        }))
+        .unwrap();
+        assert_eq!(settings.motion, MotionMode::None);
+        assert!(!settings.send_on_enter);
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["motion"],
+            serde_json::json!("none")
+        );
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct EnvConfig {
+    pub api_key: String,
+    pub api_base_url: String,
+    pub default_model: String,
+    pub default_reasoning_effort: String,
+    pub request_timeout_ms: u64,
+    pub stream_include_usage: bool,
+    pub default_system_prompt: String,
+    pub abl_api_key: String,
+    pub abl_api_base_url: String,
+    pub abl_model: String,
+    pub subq_api_key: String,
+    pub subq_api_base_url: String,
+    pub subq_model: String,
+}
+
+impl std::fmt::Debug for EnvConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvConfig")
+            .field("api_key", &redact_secret(&self.api_key))
+            .field("api_base_url", &self.api_base_url)
+            .field("default_model", &self.default_model)
+            .field("default_reasoning_effort", &self.default_reasoning_effort)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("stream_include_usage", &self.stream_include_usage)
+            .field("abl_api_key", &redact_secret(&self.abl_api_key))
+            .field("abl_api_base_url", &self.abl_api_base_url)
+            .field("abl_model", &self.abl_model)
+            .field("subq_api_key", &redact_secret(&self.subq_api_key))
+            .field("subq_api_base_url", &self.subq_api_base_url)
+            .field("subq_model", &self.subq_model)
+            .finish()
+    }
+}
+
+pub fn provider_origin(base: &str) -> Option<String> {
+    let url = reqwest::Url::parse(base.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn bound_key<'a>(
+    base: &str,
+    configured: &'a str,
+    binding: Option<&str>,
+    env_key: &'a str,
+    env_base: &str,
+) -> &'a str {
+    let Some(origin) = provider_origin(base) else {
+        return "";
+    };
+    if !configured.trim().is_empty() {
+        if binding == Some(&origin) {
+            configured.trim()
+        } else {
+            ""
+        }
+    } else if provider_origin(env_base).as_ref() == Some(&origin) {
+        env_key.trim()
+    } else {
+        ""
+    }
+}
+
+fn config_path() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("UTTER_ENV_FILE") {
+        let path = std::path::PathBuf::from(explicit);
+        return path.is_absolute().then_some(path);
+    }
+    let path = crate::storage::data_dir().join(".env");
+    #[cfg(debug_assertions)]
+    if !path.exists() && std::env::var_os("UTTER_STATE_DIR").is_none() {
+        return Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env"));
+    }
+    Some(path)
+}
+
+impl EnvConfig {
+    pub fn load() -> Self {
+        // Do not search the launch directory or mutate the process environment.
+        // Skip individual malformed lines rather than discarding the entire `.env`.
+        let file: std::collections::HashMap<String, String> = config_path()
+            .and_then(|path| dotenvy::from_path_iter(path).ok())
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        let var = |key: &str| std::env::var(key).or_else(|e| file.get(key).cloned().ok_or(e));
+        Self {
+            api_key: var("API_KEY").unwrap_or_default(),
+            api_base_url: var("API_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string()),
+            default_model: var("MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            default_reasoning_effort: var("REASONING_EFFORT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_string()),
+            request_timeout_ms: var("REQUEST_TIMEOUT_MS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|ms| ms.clamp(5_000, 1_800_000))
+                .unwrap_or(120_000),
+            stream_include_usage: var("STREAM_INCLUDE_USAGE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    let s = s.trim();
+                    s.eq_ignore_ascii_case("true") || s == "1"
+                })
+                .unwrap_or(true),
+            default_system_prompt: var("SYSTEM_PROMPT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
+            abl_api_key: var("ABL_API_KEY").unwrap_or_default(),
+            abl_api_base_url: var("ABL_API_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ABL_API_BASE_URL.to_string()),
+            abl_model: var("ABL_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ABL_MODEL.to_string()),
+            subq_api_key: var("SUBQ_API_KEY").unwrap_or_default(),
+            subq_api_base_url: var("SUBQ_API_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SUBQ_API_BASE_URL.to_string()),
+            subq_model: var("SUBQ_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SUBQ_MODEL.to_string()),
+        }
+    }
+
+    pub fn effective_api_key<'a>(&'a self, settings: &'a Settings) -> &'a str {
+        bound_key(
+            self.effective_api_base_url(settings),
+            &settings.api_key,
+            settings.api_origin.as_deref(),
+            &self.api_key,
+            &self.api_base_url,
+        )
+    }
+
+    pub fn effective_api_base_url<'a>(&'a self, settings: &'a Settings) -> &'a str {
+        if !settings.api_base_url.trim().is_empty() {
+            settings.api_base_url.trim()
+        } else {
+            self.api_base_url.trim()
+        }
+    }
+
+    pub fn effective_abl_key<'a>(&'a self, settings: &'a Settings) -> &'a str {
+        bound_key(
+            self.effective_abl_base_url(settings),
+            &settings.abl_api_key,
+            settings.abl_origin.as_deref(),
+            &self.abl_api_key,
+            &self.abl_api_base_url,
+        )
+    }
+
+    pub fn effective_abl_base_url<'a>(&'a self, settings: &'a Settings) -> &'a str {
+        if !settings.abl_api_base_url.trim().is_empty() {
+            settings.abl_api_base_url.trim()
+        } else {
+            self.abl_api_base_url.trim()
+        }
+    }
+
+    pub fn effective_abl_model<'a>(&'a self, settings: &'a Settings) -> &'a str {
+        if !settings.abl_model.trim().is_empty() {
+            settings.abl_model.trim()
+        } else {
+            self.abl_model.trim()
+        }
+    }
+
+    pub fn effective_subq_key(&self) -> &str {
+        self.subq_api_key.trim()
+    }
+
+    pub fn effective_subq_base_url(&self) -> &str {
+        self.subq_api_base_url.trim()
+    }
+
+    pub fn effective_subq_model(&self) -> &str {
+        self.subq_model.trim()
+    }
+
+    pub fn subq_enabled(&self) -> bool {
+        !self.effective_subq_key().is_empty()
+    }
+
+    pub fn abliterated_enabled(&self, settings: &Settings) -> bool {
+        !self.effective_abl_key(settings).is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedState {
+    pub conversations: Vec<std::sync::Arc<Conversation>>,
+    pub active_id: Option<String>,
+    pub settings: Settings,
+    pub theme: ThemeMode,
+    pub sidebar_collapsed: bool,
+    /// First-launch intro was completed or skipped.
+    #[serde(default)]
+    pub intro_seen: bool,
+    /// Chats currently open as tabs, in tab order.
+    #[serde(default)]
+    pub open_tabs: Vec<String>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            conversations: Vec::new(),
+            active_id: None,
+            settings: Settings::default(),
+            theme: ThemeMode::Light,
+            sidebar_collapsed: false,
+            intro_seen: false,
+            open_tabs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportBundle {
+    pub version: u32,
+    pub exported_at: String,
+    pub conversations: Vec<Conversation>,
+}
+
+// Payloads slice: shared attachment payload tests.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn attachment(kind: &str, text: String) -> AttachmentFile {
+        AttachmentFile {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: format!("file.{}", kind.to_ascii_lowercase()),
+            kind: kind.into(),
+            size: text.len() as u64,
+            chars: text.len(),
+            text: text.into(),
+            truncated: None,
+            book_meta: None,
+            error: None,
+        }
+    }
+
+    fn message(role: Role, content: String, attachments: Vec<AttachmentFile>) -> Message {
+        let mut msg: Message = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "role": role,
+            "content": content,
+        }))
+        .unwrap();
+        msg.attachments = attachments;
+        msg
+    }
+
+    /// 200 messages of ~2 KB, plus `book_len`-char books and `image_len`-char images.
+    fn conversation(book_len: usize, image_len: usize) -> Conversation {
+        let mut messages = Vec::with_capacity(200);
+        let books = (0..2)
+            .map(|_| attachment("TXT", "b".repeat(book_len)))
+            .collect();
+        messages.push(message(Role::User, "Study these".into(), books));
+        let images = (0..3)
+            .map(|_| {
+                attachment(
+                    "IMAGE",
+                    format!("data:image/png;base64,{}", "A".repeat(image_len)),
+                )
+            })
+            .collect();
+        messages.push(message(Role::User, "And these".into(), images));
+        for i in 2..200 {
+            let role = if i % 2 == 0 {
+                Role::Assistant
+            } else {
+                Role::User
+            };
+            messages.push(message(role, "lorem ipsum ".repeat(170), Vec::new()));
+        }
+        Conversation {
+            id: "perf".into(),
+            title: "perf".into(),
+            messages,
+            created_at: 0,
+            updated_at: 0,
+            skill: Some(SkillId::Book),
+            compaction: None,
+            prediction_usage: Vec::new(),
+        }
+    }
+
+    fn time_clones(conv: &Conversation) -> Duration {
+        let start = Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(conv.clone());
+        }
+        start.elapsed()
+    }
+
+    /// A completion keeps a snapshot while 500 deltas land through `make_mut`,
+    /// and `persist()` hands the current Arc to the saver every 50 deltas.
+    fn time_stream(conv: Conversation) -> Duration {
+        let mut chat_arc = Arc::new(conv);
+        Arc::make_mut(&mut chat_arc).messages.push(message(
+            Role::Assistant,
+            String::new(),
+            Vec::new(),
+        ));
+        let start = Instant::now();
+        let snapshot = Arc::clone(&chat_arc);
+        let mut saving = None;
+        for i in 0..500 {
+            if i % 50 == 0 {
+                saving = Some(Arc::clone(&chat_arc));
+            }
+            let chat = Arc::make_mut(&mut chat_arc);
+            chat.messages.last_mut().unwrap().content.push_str("token ");
+        }
+        let elapsed = start.elapsed();
+        drop((snapshot, saving));
+        elapsed
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_conversation_clone() {
+        let small = conversation(16, 16);
+        let heavy = conversation(4 << 20, 2 << 20);
+        println!(
+            "perf_conversation_clone: 50 clones small={:?} heavy={:?}",
+            time_clones(&small),
+            time_clones(&heavy)
+        );
+        println!(
+            "perf_conversation_clone: stream (snapshot + 500 make_mut, 10 saves) small={:?} heavy={:?}",
+            time_stream(small),
+            time_stream(heavy)
+        );
+    }
+
+    #[test]
+    fn stored_conversation_json_round_trips_byte_for_byte() {
+        let old = r#"{"id":"c1","title":"Book chat","messages":[{"id":"m1","role":"user","content":"Summarize","attachments":[{"id":"a1","name":"book.pdf","kind":"PDF","size":2048,"chars":26,"text":"[Page 1]\nHello \"world\" — ü","truncated":true,"bookMeta":{"title":"T","author":"A","pageCount":1,"toc":[{"title":"Intro","page":1,"level":0}]}},{"id":"a2","name":"shot.png","kind":"IMAGE","size":3,"chars":0,"text":"data:image/png;base64,AAAA"}]}],"createdAt":1,"updatedAt":2,"skill":"book"}"#;
+        let conv: Conversation = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&conv).unwrap(), old);
+        let pretty = serde_json::to_string_pretty(&conv).unwrap();
+        let reparsed: Conversation = serde_json::from_str(&pretty).unwrap();
+        assert_eq!(serde_json::to_string_pretty(&reparsed).unwrap(), pretty);
+        let att = &conv.messages[0].attachments[0];
+        assert_eq!(&*att.text, "[Page 1]\nHello \"world\" — ü");
+        assert_eq!(att.book_meta.as_ref().unwrap().toc[0].title, "Intro");
+    }
+}
+
+#[cfg(test)]
+mod settings_validation_tests {
+    use super::{Settings, normalized_temperature};
+
+    #[test]
+    fn composer_predictions_load_legacy_and_partial_settings() {
+        for json in [
+            r#"{"sendOnEnter":false}"#,
+            r#"{"sendOnEnter":false,"composer":{}}"#,
+        ] {
+            let settings: Settings = serde_json::from_str(json).unwrap();
+            assert!(!settings.send_on_enter);
+            assert!(settings.composer.predictions);
+            assert!(!settings.composer.prediction_alternatives);
+            assert_eq!(settings.composer.prediction_timeout_ms, 15_000);
+        }
+
+        let settings: Settings = serde_json::from_str(
+            r#"{"composer":{"predictions":false,"predictionAlternatives":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(settings).unwrap()["composer"],
+            serde_json::json!({
+                "predictions": false,
+                "predictionAlternatives": true,
+                "predictionTimeoutMs": 15_000
+            })
+        );
+    }
+
+    #[test]
+    fn prediction_timeout_has_a_floor_but_no_shell_timeout_cap() {
+        for (value, expected) in [
+            (-1, 1_000),
+            (999, 1_000),
+            (1_001, 1_001),
+            (450_000, 450_000),
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "composer": {"predictionTimeoutMs": value}
+            }))
+            .unwrap();
+            assert_eq!(settings.composer.prediction_timeout_ms, expected);
+            assert!(settings.composer.predictions);
+        }
+    }
+
+    #[test]
+    fn persisted_numeric_settings_stay_within_ui_and_execution_limits() {
+        let high: Settings = serde_json::from_str(
+            r#"{"temperature":99,"harnessMaxIterations":500,"shellTimeoutS":99999}"#,
+        )
+        .unwrap();
+        assert_eq!(high.temperature, 2.0);
+        assert_eq!(high.harness_max_iterations, 50);
+        assert_eq!(high.shell_timeout_s, 300);
+
+        let low: Settings = serde_json::from_str(
+            r#"{"temperature":-2,"harnessMaxIterations":0,"shellTimeoutS":0}"#,
+        )
+        .unwrap();
+        assert_eq!(low.temperature, 0.0);
+        assert_eq!(low.harness_max_iterations, 1);
+        assert_eq!(low.shell_timeout_s, 5);
+
+        assert_eq!(normalized_temperature(f64::NAN), 0.7);
+        assert_eq!(normalized_temperature(f64::INFINITY), 0.7);
+        assert_eq!(normalized_temperature(f64::NEG_INFINITY), 0.7);
+    }
+}

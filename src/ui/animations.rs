@@ -1,0 +1,2339 @@
+use crate::assets::FONT_MONO;
+use crate::models::{AgentPhase, MotionMode};
+use crate::theme::{UtterTheme, color_mix, ease_glide, ease_hover, hover_mix, reveal, with_alpha};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use std::cell::Cell;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Named tracks share policy; view code supplies state and target geometry.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum MotionCue {
+    Sidebar,
+    Search,
+    ScrollButton,
+    TailGlide,
+    Tooltip,
+    ComposerFocus,
+    ComposerPill,
+    ComposerPress,
+    SlashPanel,
+    SlashExit,
+    SlashFilter,
+    SlashRow,
+    WordmarkHover,
+    Theme,
+    PopoverIn,
+    PopoverOut,
+    ToastIn,
+    ToastOut,
+    EmptyHero,
+    EmptyCard,
+    Message,
+    Paragraph,
+    ThinkingPanel,
+    ChromeSelection,
+    TabStrip,
+    TabEnter,
+    TabExit,
+    TabActive,
+    SettingsSelection,
+    SettingsPane,
+}
+
+impl MotionMode {
+    pub(super) fn animated(self) -> bool {
+        self != Self::None
+    }
+
+    pub(super) fn expressive(self) -> bool {
+        self == Self::Full
+    }
+
+    pub(super) fn duration(self, cue: MotionCue) -> f32 {
+        use MotionCue::*;
+        let (full, balanced) = match cue {
+            Sidebar => (0.42, 0.22),
+            Search => (0.34, 0.17),
+            ScrollButton => (0.30, 0.15),
+            TailGlide => (0.40, 0.20),
+            Tooltip => (0.24, 0.12),
+            ComposerFocus => (0.28, 0.14),
+            ComposerPill => (0.36, 0.16),
+            ComposerPress => (0.32, 0.14),
+            SlashPanel => (0.39, 0.17),
+            SlashExit => (0.29, 0.14),
+            SlashFilter => (0.25, 0.12),
+            SlashRow => (0.32, 0.0),
+            WordmarkHover => (0.32, 0.15),
+            Theme => (0.38, 0.18),
+            PopoverIn => (0.38, 0.19),
+            PopoverOut => (0.26, 0.13),
+            ToastIn => (0.34, 0.16),
+            ToastOut => (0.25, 0.12),
+            EmptyHero => (0.48, 0.22),
+            EmptyCard => (0.46, 0.22),
+            Message => (0.32, 0.15),
+            Paragraph => (0.52, 0.28),
+            ThinkingPanel => (0.34, 0.18),
+            ChromeSelection => (0.30, 0.14),
+            TabStrip => (0.28, 0.14),
+            TabEnter => (0.26, 0.13),
+            TabExit => (0.22, 0.11),
+            TabActive => (0.24, 0.12),
+            SettingsSelection => (0.32, 0.15),
+            SettingsPane => (0.26, 0.14),
+        };
+        self.travel(full, balanced)
+    }
+
+    pub(super) fn travel(self, full: f32, balanced: f32) -> f32 {
+        match self {
+            Self::Full => full,
+            Self::Balanced => balanced,
+            Self::None => 0.0,
+        }
+    }
+
+    pub(super) fn progress(self, cue: MotionCue, age_s: f32) -> f32 {
+        let duration = self.duration(cue);
+        if duration == 0.0 {
+            1.0
+        } else {
+            (age_s / duration).clamp(0.0, 1.0)
+        }
+    }
+
+    pub(super) fn reveal(self, cue: MotionCue, age_s: f32) -> (f32, f32) {
+        reveal(self.progress(cue, age_s))
+    }
+
+    pub(super) fn stagger(self, index: usize, max_steps: usize) -> f32 {
+        self.travel(0.055, 0.0) * index.min(max_steps) as f32
+    }
+
+    /// Steps a reversible, normalized state track. Zero duration resolves to the
+    /// real target, not necessarily to 1 (for example, closing a drawer).
+    pub(super) fn approach(self, cue: MotionCue, value: &mut f32, target: bool, dt: f32) -> bool {
+        let target = if target { 1.0 } else { 0.0 };
+        let step = self.progress(cue, dt);
+        let delta = target - *value;
+        *value = if delta.abs() <= step {
+            target
+        } else {
+            *value + delta.signum() * step
+        };
+        *value != target
+    }
+}
+
+/// A retargetable position track. A new destination samples the currently painted
+/// value instead of restarting at the previous destination.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MotionTrack {
+    from: f32,
+    to: f32,
+    at: Instant,
+}
+
+impl MotionTrack {
+    pub(super) fn retarget(
+        current: Option<Self>,
+        from: f32,
+        to: f32,
+        now: Instant,
+        mode: MotionMode,
+        cue: MotionCue,
+    ) -> Self {
+        Self {
+            from: current.map_or(from, |track| track.sample(now, mode, cue)),
+            to,
+            at: now,
+        }
+    }
+
+    pub(super) fn sample(self, now: Instant, mode: MotionMode, cue: MotionCue) -> f32 {
+        let p = mode.progress(cue, now.saturating_duration_since(self.at).as_secs_f32());
+        lerp(self.from, self.to, ease_glide(p))
+    }
+
+    pub(super) fn to_value(self) -> f32 {
+        self.to
+    }
+
+    pub(super) fn running(self, now: Instant, mode: MotionMode, cue: MotionCue) -> bool {
+        self.from != self.to
+            && mode.progress(cue, now.saturating_duration_since(self.at).as_secs_f32()) < 1.0
+    }
+}
+
+/// Clock for decorative loops. It advances only while decoration is live, so pausing
+/// (hidden or minimized window) and resuming continue from the same frame.
+#[derive(Debug, Clone, Copy)]
+pub struct DecorClock {
+    base_s: f32,
+    resumed_at: Option<Instant>,
+}
+
+impl DecorClock {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            base_s: 0.0,
+            resumed_at: Some(now),
+        }
+    }
+
+    pub fn now_s(&self, now: Instant) -> f32 {
+        self.base_s
+            + self
+                .resumed_at
+                .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32())
+    }
+
+    pub fn set_running(&mut self, running: bool, now: Instant) {
+        match (running, self.resumed_at) {
+            (true, None) => self.resumed_at = Some(now),
+            (false, Some(_)) => {
+                self.base_s = self.now_s(now);
+                self.resumed_at = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Full follows the display. Balanced limits autonomous decoration to about 30 Hz.
+pub(super) const BALANCED_DECOR_INTERVAL: Duration = Duration::from_micros(33_333);
+
+/// Paces decoration-only frames on the display's frame ticks. Ticks before the due time
+/// run a frame callback that neither invalidates nor draws, so the window repaints at the
+/// motion mode's rate instead of the monitor's refresh rate.
+#[derive(Debug, Default)]
+pub struct DecorPacer {
+    /// `(due, early)`: the next decor repaint and how early a tick may take it.
+    due: Cell<Option<(Instant, Duration)>>,
+    armed: Cell<bool>,
+}
+
+impl DecorPacer {
+    /// Round the repaint to a display tick without drifting the logical cadence.
+    /// An unrelated render before the deadline must not move the pending wakeup.
+    pub fn schedule(
+        self: &Rc<Self>,
+        window: &Window,
+        view: EntityId,
+        now: Instant,
+        interval: Duration,
+    ) {
+        if !self.armed.get() || self.due.get().is_none() {
+            let last_due = self.due.get().map(|(due, _)| due);
+            self.due.set(Some((
+                next_decor_due(last_due, now, interval),
+                interval / 4,
+            )));
+        }
+        if !self.armed.replace(true) {
+            Self::arm(self.clone(), window, view);
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.due.set(None);
+    }
+
+    fn arm(pacer: Rc<Self>, window: &Window, view: EntityId) {
+        window.on_next_frame(move |window, cx| match pacer.due.get() {
+            Some((due, early)) if Instant::now() + early < due => Self::arm(pacer, window, view),
+            due => {
+                pacer.armed.set(false);
+                if due.is_some() {
+                    cx.notify(view);
+                }
+            }
+        });
+    }
+}
+
+fn next_decor_due(previous_due: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    previous_due
+        .map(|due| due + interval)
+        .filter(|next| *next > now)
+        .unwrap_or(now + interval)
+}
+
+const WAVE_PERIOD: f32 = 7.0;
+const WAVE_SPAN: f32 = 2.4;
+/// Clock value inside a wave cycle where every letter is at rest.
+const WAVE_REST: f32 = 4.0;
+const SHEEN_PERIOD: f32 = 18.0;
+const SHEEN_START: f32 = 14.4;
+/// Clock value inside a cycle where the hover sweep has passed every letter.
+const SWEEP_REST: f32 = 3.0;
+/// Balanced plays every third wave and has no idle sheen or hover sweep.
+const BALANCED_WAVE_EVERY: u32 = 3;
+
+/// Clocks driving the OSTAVER wordmark's wave, idle sheen and hover sweep.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WordmarkClock {
+    pub wave_s: f32,
+    pub sheen_s: f32,
+    pub sweep_s: f32,
+    spatial_hover: bool,
+}
+
+impl From<f32> for WordmarkClock {
+    fn from(t: f32) -> Self {
+        Self {
+            wave_s: t,
+            sheen_s: t,
+            sweep_s: t,
+            spatial_hover: true,
+        }
+    }
+}
+
+impl WordmarkClock {
+    fn cycle(t: f32, period: f32) -> u32 {
+        (t / period) as u32
+    }
+
+    /// Wordmark clocks at decor time `t`; None always paints the same resting pose.
+    pub fn at(mode: MotionMode, t: f32) -> Self {
+        match mode {
+            MotionMode::Full => t.into(),
+            MotionMode::Balanced => {
+                let wave_cycle = Self::cycle(t, WAVE_PERIOD);
+                Self {
+                    wave_s: if wave_cycle.is_multiple_of(BALANCED_WAVE_EVERY) {
+                        t
+                    } else {
+                        wave_cycle as f32 * WAVE_PERIOD + WAVE_REST
+                    },
+                    sheen_s: 0.0,
+                    sweep_s: SWEEP_REST,
+                    spatial_hover: false,
+                }
+            }
+            MotionMode::None => Self {
+                wave_s: WAVE_REST,
+                sheen_s: 0.0,
+                sweep_s: SWEEP_REST,
+                spatial_hover: false,
+            },
+        }
+    }
+
+    /// Whether the wordmark is moving at decor time `t` (wave, sheen or hover sweep).
+    pub fn in_motion(mode: MotionMode, t: f32, hovered: bool) -> bool {
+        let wave = (t % WAVE_PERIOD) < WAVE_SPAN;
+        let sheen = (t % SHEEN_PERIOD) >= SHEEN_START;
+        match mode {
+            MotionMode::Full => wave || sheen || hovered,
+            MotionMode::Balanced => {
+                wave && Self::cycle(t, WAVE_PERIOD).is_multiple_of(BALANCED_WAVE_EVERY)
+            }
+            MotionMode::None => false,
+        }
+    }
+}
+
+fn hsla_from_rgb(r: f32, g: f32, b: f32, a: f32) -> Hsla {
+    let mut c: Hsla = Rgba {
+        r: (r / 255.0).clamp(0.0, 1.0),
+        g: (g / 255.0).clamp(0.0, 1.0),
+        b: (b / 255.0).clamp(0.0, 1.0),
+        a: a.clamp(0.0, 1.0),
+    }
+    .into();
+    c.a = a.clamp(0.0, 1.0);
+    c
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn smoothstep(x: f32) -> f32 {
+    let v = x.clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
+}
+
+fn mix_rgb(c0: [f32; 3], c1: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        lerp(c0[0], c1[0], t),
+        lerp(c0[1], c1[1], t),
+        lerp(c0[2], c1[2], t),
+    ]
+}
+
+fn scale_rgb(c: [f32; 3], k: f32) -> [f32; 3] {
+    [c[0] * k, c[1] * k, c[2] * k]
+}
+
+fn wrap_delta(position: f32, head: f32, period: f32) -> f32 {
+    let half = period * 0.5;
+    ((((position - head + half) % period) + period) % period) - half
+}
+
+fn loop_fade(head: f32, period: f32, margin: f32) -> f32 {
+    smoothstep(head / margin) * smoothstep((period - head) / margin)
+}
+
+/// Hover-in duration for small ghost icon buttons.
+pub const HOVER_ICON: f32 = 0.22;
+
+/// Hover-in duration for bordered controls, CTA buttons and pills.
+pub const HOVER_CONTROL: f32 = 0.26;
+
+/// Hover-in duration for larger surfaces: cards, rows, tabs.
+pub const HOVER_CARD: f32 = 0.32;
+
+/// Hover-out runs this much longer than hover-in, so states settle back gently
+/// instead of snapping off when the pointer leaves.
+const HOVER_OUT_STRETCH: f32 = 1.6;
+
+/// Stateful per-element hover transition, replacing GPUI's instant `.hover()` style flips
+/// with eased `ease_hover` crossfades.
+#[derive(Debug, Clone, Copy)]
+pub struct HoverAnim {
+    pub target: bool,
+    /// Raw linear progress; apply `ease_hover` when reading.
+    pub raw: f32,
+    pub dur: f32,
+    /// Frame stamp of the last render that touched this key.
+    pub seen_frame: u32,
+    /// Consecutive ticks without a render touch; releases hover on unmounted elements.
+    pub stale: u32,
+}
+
+/// Registry of per-element hover transitions, ticked once per rendered frame.
+#[derive(Debug, Default)]
+pub struct HoverSet {
+    frame: u32,
+    mode: MotionMode,
+    anims: std::collections::HashMap<String, HoverAnim>,
+}
+
+impl HoverSet {
+    /// Advances every active hover transition. Call once per animation frame.
+    /// Idle elements are not stored in `self.anims`, keeping per-frame work O(active hovers).
+    pub(crate) fn tick(&mut self, dt: f32, mode: MotionMode) {
+        self.mode = mode;
+        self.frame = self.frame.wrapping_add(1);
+        let prev_frame = self.frame.wrapping_sub(1);
+        self.anims.retain(|_, a| {
+            // Release hover if the element stopped being rendered (closed popover,
+            // scrolled-away row, deleted chat).
+            if a.seen_frame != prev_frame && a.seen_frame != self.frame {
+                a.stale = a.stale.saturating_add(1);
+                if a.stale > 3 && a.target {
+                    a.target = false;
+                }
+            }
+            let target = if a.target { 1.0 } else { 0.0 };
+            if !mode.animated() {
+                a.raw = target;
+            } else {
+                let in_step = dt / mode.travel(a.dur, a.dur * 0.57).max(0.01);
+                if a.raw < target {
+                    a.raw = (a.raw + in_step).min(target);
+                } else if a.raw > target {
+                    let stretch = mode.travel(HOVER_OUT_STRETCH, 1.2);
+                    a.raw = (a.raw - in_step / stretch).max(target);
+                }
+            }
+            a.raw > 0.0 || a.target
+        });
+    }
+
+    /// True while the pointer is currently over the element tracked by `key`
+    /// (the live hover target, not the animated value). The dismiss catcher
+    /// uses this to leave a toggle button's own popover for the button's
+    /// handler: the catcher is dispatched first (last-painted first), so
+    /// pre-closing a popover whose toggle was clicked would be immediately
+    /// un-done by the button's own flip.
+    pub fn is_hovered(&self, key: &str) -> bool {
+        self.anims.get(key).is_some_and(|a| a.target)
+    }
+
+    /// True while any tracked hover element is mid-transition.
+    pub fn is_animating(&self) -> bool {
+        self.anims.values().any(|a| {
+            let target = if a.target { 1.0 } else { 0.0 };
+            a.raw != target
+        })
+    }
+
+    /// Eased hover progress `0..=1` for `key`. Read-only on cache miss (never
+    /// allocates or inserts idle UI widgets into the HashMap).
+    pub fn progress(&mut self, key: &str, dur: f32) -> f32 {
+        let Some(a) = self.anims.get_mut(key) else {
+            return 0.0;
+        };
+        a.dur = dur;
+        a.seen_frame = self.frame;
+        a.stale = 0;
+        if self.mode.animated() {
+            ease_hover(a.raw)
+        } else if a.target {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Sets the hover target from a pointer event. Only inserts into `anims`
+    /// when `hovered == true`, so idle widgets consume zero HashMap entries.
+    pub fn set(&mut self, key: &str, hovered: bool) {
+        if let Some(a) = self.anims.get_mut(key) {
+            a.target = hovered;
+            a.seen_frame = self.frame;
+            a.stale = 0;
+        } else if hovered {
+            self.anims.insert(
+                key.to_string(),
+                HoverAnim {
+                    target: true,
+                    raw: 0.0,
+                    dur: HOVER_CONTROL,
+                    seen_frame: self.frame,
+                    stale: 0,
+                },
+            );
+        }
+    }
+}
+
+fn traveling_pulse(
+    position: f32,
+    u: f32,
+    span: f32,
+    margin: f32,
+    count: usize,
+    sharpness: f32,
+) -> f32 {
+    let period = span + 2.0 * margin;
+    let wave = u * period;
+    let mut intensity = 0.0_f32;
+    for i in 0..count {
+        let head = (wave + (i as f32 * period) / count as f32) % period;
+        let delta = wrap_delta(position + margin, head, period);
+        let pulse = (-delta * delta * sharpness).exp() * loop_fade(head, period, margin);
+        if pulse > intensity {
+            intensity = pulse;
+        }
+    }
+    intensity
+}
+
+/// Continuous stateful 3D DNA Double-Helix animation driver (`src/lib/dna-loader.ts`).
+#[derive(Debug, Clone)]
+pub struct DnaState {
+    pub spin: f32,
+    pub elapsed: f32,
+    pub flash_at: f32,
+    pub active: bool,
+    pub heat: f32,
+    rng_state: u32,
+}
+
+impl Default for DnaState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DnaState {
+    const IDLE_PERIOD: f32 = 2.6;
+    const ACTIVE_PERIOD: f32 = 1.35;
+    const RISE: f32 = 0.13;
+    const FADE: f32 = 0.45;
+
+    pub fn new() -> Self {
+        Self {
+            spin: 0.0,
+            elapsed: 0.0,
+            flash_at: 0.7,
+            active: false,
+            heat: 0.0,
+            rng_state: 0x5EED_CAFE,
+        }
+    }
+
+    fn next_unit(&mut self) -> f32 {
+        // Lightweight deterministic xorshift32 for organic flash spacing
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        (x & 0x00FF_FFFF) as f32 / 16_777_216.0
+    }
+
+    fn next_gap(&mut self) -> f32 {
+        let r = self.next_unit();
+        if self.active {
+            0.55 + r * 0.45
+        } else {
+            1.6 + r * 1.1
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if active && !self.active {
+            self.flash_at = self.elapsed;
+        }
+        self.active = active;
+    }
+
+    pub fn pulse(&mut self) {
+        self.flash_at = self.elapsed;
+    }
+
+    /// Drops an in-flight flash without jumping the current rotation.
+    pub(super) fn settle_flash(&mut self) {
+        self.heat = 0.0;
+        self.flash_at = self.elapsed + 0.7;
+    }
+
+    pub(super) fn rest(&mut self) {
+        self.spin = 0.0;
+        self.settle_flash();
+    }
+
+    pub(crate) fn tick(&mut self, dt: f32, mode: MotionMode) {
+        if !mode.animated() {
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.05);
+        self.elapsed += dt;
+        let period = if self.active {
+            mode.travel(Self::ACTIVE_PERIOD, 2.5)
+        } else {
+            mode.travel(Self::IDLE_PERIOD, 3.8)
+        };
+        self.spin = (self.spin + (TAU * dt) / period) % TAU;
+
+        if !mode.expressive() {
+            self.heat = 0.0;
+            return;
+        }
+
+        if self.elapsed - self.flash_at > Self::RISE + Self::FADE * 3.0 {
+            let gap = self.next_gap();
+            self.flash_at = self.elapsed + gap;
+        }
+        let d = self.elapsed - self.flash_at;
+        self.heat = if d < 0.0 {
+            0.0
+        } else if d < Self::RISE {
+            smoothstep(d / Self::RISE)
+        } else {
+            (-(d - Self::RISE) / Self::FADE).exp()
+        };
+    }
+}
+
+/// Stateful StarBorder orbital & click-pulse physics (`src/lib/star-border.ts`).
+#[derive(Debug, Clone, Copy)]
+pub struct StarBorderPulse {
+    pub origin_norm: f32,
+    pub age: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct StarBorderState {
+    pub phase_norm: f32, // 0..1 around perimeter
+    pub velocity_norm: f32,
+    pub motion_norm: f32,
+    pub lap: f32, // < 0 inactive, 0..LAP active hover lap
+    pub flash: f32,
+    pub boost: f32,
+    pub hovered: bool,
+    pub time: f32,
+    pub pulses: Vec<StarBorderPulse>,
+}
+
+impl Default for StarBorderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StarBorderState {
+    const DURATION: f32 = 4.0;
+    const LAP: f32 = 0.9;
+    const MAX_PULSES: usize = 4;
+
+    pub fn new() -> Self {
+        Self {
+            phase_norm: 0.0,
+            velocity_norm: 1.0 / Self::DURATION,
+            motion_norm: 1.0 / Self::DURATION,
+            lap: -1.0,
+            flash: 0.0,
+            boost: 0.0,
+            hovered: false,
+            time: 0.0,
+            pulses: Vec::new(),
+        }
+    }
+
+    fn lap_ease(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (2.0 - 2.0 * t).powi(3) * 0.5
+        }
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool) {
+        if hovered && !self.hovered && self.lap < 0.0 {
+            self.lap = 0.0;
+        }
+        self.hovered = hovered;
+    }
+
+    pub fn trigger_pulse(&mut self) {
+        self.pulses.push(StarBorderPulse {
+            origin_norm: self.phase_norm,
+            age: 0.0,
+        });
+        if self.pulses.len() > Self::MAX_PULSES {
+            self.pulses.remove(0);
+        }
+        self.flash = 1.0;
+    }
+
+    /// Ends hover laps, flashes and click pulses at once, keeping the cruise phase and
+    /// the hover highlight.
+    pub fn settle(&mut self) {
+        let cruise = 1.0 / Self::DURATION;
+        self.velocity_norm = cruise;
+        self.motion_norm = cruise;
+        self.lap = -1.0;
+        self.flash = 0.0;
+        self.boost = if self.hovered { 0.45 } else { 0.0 };
+        self.pulses.clear();
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        let dt = dt.clamp(0.001, 0.05);
+        self.time += dt;
+
+        let cruise = 1.0 / Self::DURATION;
+        self.velocity_norm += (cruise - self.velocity_norm) * (1.0 - (-dt / 0.45).exp());
+        self.flash *= (-dt / 0.22).exp();
+        let boost_target = if self.hovered { 0.45 } else { 0.0 };
+        self.boost += (boost_target - self.boost)
+            * (1.0 - (-dt / if self.hovered { 0.18 } else { 0.45 }).exp());
+
+        let mut extra = 0.0_f32;
+        if self.lap >= 0.0 {
+            let before = Self::lap_ease(self.lap / Self::LAP);
+            self.lap += dt;
+            let after = Self::lap_ease(self.lap / Self::LAP);
+            extra = after - before;
+            if self.lap >= Self::LAP {
+                self.lap = -1.0;
+            }
+        }
+        self.motion_norm = self.velocity_norm + extra / dt;
+        self.phase_norm = (self.phase_norm + self.velocity_norm * dt + extra).rem_euclid(1.0);
+
+        for p in &mut self.pulses {
+            p.age += dt;
+        }
+        self.pulses.retain(|p| p.age < 0.65);
+    }
+}
+
+/// Crisp `-9deg` architectural slant lines backdrop (`.slant-backdrop` in `global.css`),
+/// fading smoothly from 85% opacity at top to 42% at 34% height and 0% at 68% height.
+pub fn render_slant_backdrop(theme: UtterTheme) -> impl IntoElement {
+    render_slant_backdrop_inset(theme, 56.0)
+}
+
+pub fn render_slant_backdrop_inset(theme: UtterTheme, top_inset: f32) -> impl IntoElement {
+    let col_a = theme.slant_line_a;
+    let col_b = theme.slant_line_b;
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 2.0 || h <= 2.0 {
+                return;
+            }
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+
+            // -9 degrees slope: tan(-9 deg) ~= -0.158384
+            let slope: f32 = (-9.0_f32).to_radians().tan();
+            let max_y = h * 0.68;
+            let pitch = 55.5_f32;
+
+            let start_y = -pitch;
+            let end_y = max_y + w * slope.abs() + pitch;
+            let mut base_y = start_y;
+            while base_y < end_y {
+                for &(offset, thickness, col) in
+                    &[(26.0_f32, 2.0_f32, col_a), (54.0_f32, 1.5_f32, col_b)]
+                {
+                    let y0 = base_y + offset;
+                    let y1 = y0 + w * slope;
+                    // Keep lines visible in the top-left corner too (avoid missing triangle).
+                    if y0.max(y1) < -4.0 || y0.min(y1) > max_y {
+                        continue;
+                    }
+                    let mid_y = ((y0 + y1) * 0.5).max(0.0);
+                    let frac = (mid_y / h).clamp(0.0, 1.0);
+                    let mask = if frac <= 0.34 {
+                        lerp(0.85, 0.42, frac / 0.34)
+                    } else if frac <= 0.68 {
+                        lerp(0.42, 0.0, (frac - 0.34) / 0.34)
+                    } else {
+                        0.0
+                    };
+                    if mask <= 0.01 {
+                        continue;
+                    }
+                    let mut pb = PathBuilder::stroke(px(thickness));
+                    pb.move_to(point(px(ox), px(oy + y0)));
+                    pb.line_to(point(px(ox + w), px(oy + y1)));
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, with_alpha(col, col.a * mask));
+                    }
+                }
+                base_y += pitch;
+            }
+        },
+    )
+    .absolute()
+    .top(px(top_inset))
+    .left(px(1.5))
+    .right(px(1.5))
+    .bottom(px(18.0))
+}
+
+/// Skewed `-18deg` parallelogram slant bar (`.slant-bar` in `global.css`).
+pub fn render_slant_bar(color: Rgba, width: f32) -> impl IntoElement {
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let skew = h * (18.0_f32).to_radians().tan();
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(ox + skew), px(oy)));
+            pb.line_to(point(px(ox + w), px(oy)));
+            pb.line_to(point(px(ox + w - skew), px(oy + h)));
+            pb.line_to(point(px(ox), px(oy + h)));
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(width))
+    .h(px(3.0))
+}
+
+/// Crisp dashed horizontal divider rule (`.compaction-divider::before`: 6px dash, 5px gap).
+pub fn render_dashed_rule(color: Rgba) -> impl IntoElement {
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w < 2.0 {
+                return;
+            }
+            let mut x = 0.0_f32;
+            while x < w {
+                let dash = 6.0_f32.min(w - x);
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + x), px(oy)), size(px(dash), px(h))),
+                    color,
+                ));
+                x += 11.0;
+            }
+        },
+    )
+    .w_full()
+    .h(px(1.5))
+}
+
+/// Precision ruled-lines vertical scrollbar overlay matching `global.css`'s custom scrollbar.
+pub fn render_ruled_scrollbar(
+    theme: UtterTheme,
+    scroll_offset_y: f32,
+    max_scroll_y: f32,
+    hover_p: f32,
+    active: bool,
+) -> impl IntoElement {
+    let line_color = with_alpha(theme.line, 0.58);
+    let thumb_color: Hsla = if active {
+        theme.violet.into()
+    } else {
+        hover_mix(theme.line_strong, theme.accent, hover_p).into()
+    };
+
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let h: f32 = bounds.size.height.into();
+            let w: f32 = bounds.size.width.into();
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let max_y = max_scroll_y.abs();
+            if max_y <= 4.0 || h < 48.0 {
+                return;
+            }
+
+            let track_top = oy + 8.0;
+            let track_h = (h - 16.0).max(16.0);
+            let tick_x = ox + (w - 4.0) * 0.5;
+
+            // Track ticks: 1.5px bar every 10.5px
+            let mut ty = 9.0_f32;
+            while ty < track_h {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(tick_x), px(track_top + ty)),
+                        size(px(4.0), px(1.5)),
+                    ),
+                    line_color,
+                ));
+                ty += 10.5;
+            }
+
+            // Thumb geometry
+            let viewport_ratio = (h / (h + max_y)).clamp(0.08, 0.85);
+            let thumb_h = (track_h * viewport_ratio).max(28.0);
+            let scroll_frac = (scroll_offset_y.abs() / max_y).clamp(0.0, 1.0);
+            let thumb_y = track_top + scroll_frac * (track_h - thumb_h);
+
+            // Ruled thumb: 2px bars with 3px gaps (5px pitch)
+            let thumb_x = ox + 2.0;
+            let thumb_w = (w - 4.0).max(4.0);
+            let mut by = 0.0_f32;
+            while by + 2.0 <= thumb_h {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(thumb_x), px(thumb_y + by)),
+                            size(px(thumb_w), px(2.0)),
+                        ),
+                        thumb_color,
+                    )
+                    .corner_radii(px(1.0)),
+                );
+                by += 5.0;
+            }
+        },
+    )
+    .size_full()
+}
+
+/// Exact 60fps 3D DNA Double-Helix status loader (`src/lib/dna-loader.ts`).
+pub fn render_dna_helix(theme: UtterTheme, dna: &DnaState) -> impl IntoElement {
+    let df = theme.dark_factor.clamp(0.0, 1.0);
+    let spin = dna.spin;
+    let heat = dna.heat;
+
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let width: f32 = bounds.size.width.into();
+            let height: f32 = bounds.size.height.into();
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            if width < 2.0 || height < 2.0 {
+                return;
+            }
+
+            const COLS: usize = 9;
+            const SPACING: f32 = 7.0;
+            const AMP: f32 = 16.0;
+            const PHASE_STEP: f32 = -0.61;
+
+            let to_rgb = |c: Rgba| [c.r * 255.0, c.g * 255.0, c.b * 255.0];
+            let strand_a = to_rgb(theme.fg);
+            let strand_b = to_rgb(hover_mix(theme.accent, theme.accent_ink, df));
+            let mid = to_rgb(hover_mix(theme.accent, theme.accent_ink, df * 0.55));
+            let hot = to_rgb(hover_mix(theme.violet, theme.accent, df));
+            let rung = to_rgb(hover_mix(theme.line_strong, theme.line, df));
+            let rung_hot = hot;
+
+            let u = (width / 74.0).min(height / 48.0);
+            let cx = ox + width * 0.5;
+            let cy = oy + height * 0.5;
+            let x0 = cx - ((COLS - 1) as f32 * SPACING * u) * 0.5;
+
+            #[derive(Clone, Copy)]
+            struct Ball {
+                x: f32,
+                y: f32,
+                z: f32,
+                s: usize,
+            }
+
+            let mut balls = [Ball {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                s: 0,
+            }; COLS * 2];
+
+            for i in 0..COLS {
+                let th = spin + PHASE_STEP * (i as f32);
+                for s in 0..2 {
+                    let a = th + (s as f32) * PI;
+                    balls[i * 2 + s] = Ball {
+                        x: x0 + (i as f32) * SPACING * u,
+                        y: cy + a.sin() * AMP * u,
+                        z: a.cos(),
+                        s,
+                    };
+                }
+            }
+
+            // Subtle ambient radial wash during flash (`dna-loader.ts` lines 171-178)
+            if heat > 0.02 {
+                let base_alpha = lerp(0.14, 0.22, df) * heat;
+                for &(radius_scale, alpha_scale) in
+                    &[(1.0_f32, 0.22_f32), (0.62, 0.36), (0.34, 0.48)]
+                {
+                    let wr = 18.0 * u * radius_scale;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px(cx - wr), px(cy - wr * 0.65)),
+                                size(px(wr * 2.0), px(wr * 1.3)),
+                            ),
+                            hsla_from_rgb(hot[0], hot[1], hot[2], base_alpha * alpha_scale),
+                        )
+                        .corner_radii(px(wr)),
+                    );
+                }
+            }
+
+            // Rungs connecting the two strands (with soft halo when heated)
+            let rung_color = mix_rgb(rung, rung_hot, heat);
+            let rung_alpha = lerp(lerp(0.7, 0.95, heat), lerp(0.85, 1.0, heat), df);
+            let rung_w = (0.65 * u).max(0.85);
+            for i in 0..COLS {
+                let p = balls[i * 2];
+                let q = balls[i * 2 + 1];
+                if heat > 0.05 {
+                    let mut halo_pb = PathBuilder::stroke(px(rung_w + 2.2 * u * heat));
+                    halo_pb.move_to(point(px(p.x), px(p.y)));
+                    halo_pb.line_to(point(px(q.x), px(q.y)));
+                    if let Ok(path) = halo_pb.build() {
+                        window.paint_path(
+                            path,
+                            hsla_from_rgb(hot[0], hot[1], hot[2], lerp(0.16, 0.28, df) * heat),
+                        );
+                    }
+                }
+                let mut pb = PathBuilder::stroke(px(rung_w));
+                pb.move_to(point(px(p.x), px(p.y)));
+                pb.line_to(point(px(q.x), px(q.y)));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(
+                        path,
+                        hsla_from_rgb(rung_color[0], rung_color[1], rung_color[2], rung_alpha),
+                    );
+                }
+            }
+
+            // Sort balls back-to-front by z
+            let mut order = balls;
+            order.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal));
+
+            for b in order {
+                let d = (b.z + 1.0) * 0.5;
+                let r = (((5.0 + 3.3 * b.z) * 0.5) * u).max(0.75);
+                let base = if b.s == 0 { strand_a } else { strand_b };
+                let heated = if heat <= 0.001 {
+                    base
+                } else if heat < 0.4 {
+                    mix_rgb(base, mid, heat / 0.4)
+                } else {
+                    mix_rgb(mid, hot, (heat - 0.4) / 0.6)
+                };
+                let dark_shade = scale_rgb(heated, lerp(0.5, 1.0, d));
+                let color = mix_rgb(heated, dark_shade, df);
+                let alpha = lerp(lerp(0.36, 1.0, d), 1.0, df);
+
+                // Outer glow halo when heated
+                if heat > 0.04 {
+                    let hr = r + 1.8 * u * heat;
+                    let halo_a = lerp(0.22, 0.34, df) * heat * lerp(0.4, 1.0, d);
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px(b.x - hr), px(b.y - hr)),
+                                size(px(hr * 2.0), px(hr * 2.0)),
+                            ),
+                            hsla_from_rgb(hot[0], hot[1], hot[2], halo_a),
+                        )
+                        .corner_radii(px(hr)),
+                    );
+                }
+
+                // Core sphere
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(b.x - r), px(b.y - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        hsla_from_rgb(color[0], color[1], color[2], alpha),
+                    )
+                    .corner_radii(px(r)),
+                );
+
+                // Inner specular core on heated foreground balls (`dna-loader.ts` lines 219-227)
+                if heat > 0.06 && r > 1.1 {
+                    let core_r = r * 0.52;
+                    let core = mix_rgb(
+                        color,
+                        [246.0, 249.0, 252.0],
+                        lerp(0.34 * heat, 0.22 * heat * d, df),
+                    );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px(b.x - core_r), px(b.y - core_r)),
+                                size(px(core_r * 2.0), px(core_r * 2.0)),
+                            ),
+                            hsla_from_rgb(core[0], core[1], core[2], alpha * 0.9),
+                        )
+                        .corner_radii(px(core_r)),
+                    );
+                }
+            }
+        },
+    )
+    .w(px(40.0))
+    .h(px(22.0))
+    .flex_shrink_0()
+}
+
+/// Self-contained GPUI view for the sidebar DNA helix so its idle ambient
+/// animation repaints only this 40×22 px widget instead of rebuilding the
+/// entire `UtterApp` root tree on every display refresh.
+pub struct DnaHelixView {
+    state: DnaState,
+    theme: UtterTheme,
+    motion: MotionMode,
+    active: bool,
+    visible: bool,
+    decor_live: bool,
+    pulse_seq: u64,
+    last_tick: Instant,
+    pacer: Rc<DecorPacer>,
+}
+
+impl DnaHelixView {
+    pub fn new(theme: UtterTheme, motion: MotionMode) -> Self {
+        let mut state = DnaState::new();
+        if !motion.animated() {
+            state.rest();
+        }
+        Self {
+            state,
+            theme,
+            motion,
+            active: false,
+            visible: true,
+            decor_live: motion.animated(),
+            pulse_seq: 0,
+            last_tick: Instant::now(),
+            pacer: Rc::new(DecorPacer::default()),
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        theme: UtterTheme,
+        motion: MotionMode,
+        active: bool,
+        visible: bool,
+        decor_live: bool,
+        pulse_seq: u64,
+    ) {
+        self.theme = theme;
+        if self.motion != motion {
+            self.motion = motion;
+            if !motion.animated() {
+                self.state.rest();
+            } else if !motion.expressive() {
+                self.state.settle_flash();
+            }
+        }
+        if pulse_seq != self.pulse_seq {
+            self.pulse_seq = pulse_seq;
+            if motion.animated() {
+                self.state.pulse();
+            }
+        }
+        self.active = active;
+        self.visible = visible;
+        self.decor_live = decor_live;
+        self.state.set_active(active);
+        if !decor_live || !visible {
+            self.pacer.cancel();
+        }
+    }
+}
+
+impl Render for DnaHelixView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_tick = now;
+        let animate =
+            self.decor_live && self.visible && self.motion.animated() && window.is_visible();
+        if animate {
+            self.state.set_active(self.active);
+            self.state.tick(dt, self.motion);
+            let interval = if self.motion.expressive() && window.is_window_active() {
+                Duration::from_millis(16)
+            } else {
+                BALANCED_DECOR_INTERVAL
+            };
+            self.pacer.schedule(window, cx.entity_id(), now, interval);
+        } else {
+            self.pacer.cancel();
+        }
+        render_dna_helix(self.theme, &self.state)
+    }
+}
+
+/// Exact 7x7 Dot-Matrix intensity function matching `src/lib/matrix-loader.ts` (`computeIntensity`).
+pub fn matrix_intensity(phase: AgentPhase, row: usize, col: usize, t: f32) -> f32 {
+    const CORNER_DISTANCE: f32 = 4.242_640_5; // hypot(3, 3)
+    const OUTSIDE_MARGIN: f32 = 1.2;
+
+    let loop_seconds = match phase {
+        AgentPhase::Thinking => 2.4_f32,
+        AgentPhase::Reasoning => 1.7_f32,
+        AgentPhase::Writing => 1.1_f32,
+        AgentPhase::Done => 1.0_f32,
+    };
+    let u = if phase == AgentPhase::Done {
+        0.0
+    } else {
+        (t / loop_seconds).rem_euclid(1.0)
+    };
+
+    let r = row as f32;
+    let c = col as f32;
+
+    match phase {
+        AgentPhase::Thinking => {
+            // Seamless periodic concentric ring wave that crosses the corners and loops continuously
+            let dist = (c - 3.0).hypot(r - 3.0);
+            let ring = traveling_pulse(dist, u, CORNER_DISTANCE, OUTSIDE_MARGIN, 2, 1.5);
+            let core = if dist < 0.8 {
+                0.4 + 0.35 * (0.5 + 0.5 * (u * TAU).cos())
+            } else {
+                0.0
+            };
+            ring.max(core).min(1.0)
+        }
+        AgentPhase::Reasoning => {
+            // Y-branch neural flow pulsing from top branches down the stem
+            const NODES: [(usize, usize, f32); 7] = [
+                (1, 1, 0.0),
+                (1, 5, 0.0),
+                (2, 2, 1.0),
+                (2, 4, 1.0),
+                (3, 3, 2.0),
+                (4, 3, 3.0),
+                (5, 3, 4.0),
+            ];
+            let Some((_, _, step)) = NODES.iter().find(|&&(nr, nc, _)| nr == row && nc == col)
+            else {
+                return 0.0;
+            };
+            0.25 + 0.75 * traveling_pulse(*step, u, 4.0, OUTSIDE_MARGIN, 2, 0.9)
+        }
+        AgentPhase::Writing => {
+            // Three horizontal text lines typing left to right
+            let line = match row {
+                1 => Some((5usize, 0.0_f32)),
+                3 => Some((6usize, 0.33_f32)),
+                5 => Some((4usize, 0.66_f32)),
+                _ => None,
+            };
+            let Some((len, offset)) = line else {
+                return 0.0;
+            };
+            if col < 1 || col > len {
+                return 0.0;
+            }
+            let span = (len - 1) as f32;
+            let margin = 1.5_f32;
+            let cycle = (u + offset).rem_euclid(1.0);
+            let head = cycle * (span + 2.0 * margin) - margin;
+            let fade = loop_fade(head + margin, span + 2.0 * margin, margin);
+            let p = (col - 1) as f32;
+            let tip = (-(p - head).powi(2) * 1.2).exp();
+            let behind = head - p;
+            let tail = if behind > 0.0 {
+                0.65 * (-behind * 0.35).exp()
+            } else {
+                0.0
+            };
+            0.14_f32.max(tip.max(tail) * fade)
+        }
+        AgentPhase::Done => {
+            // Crisp checkmark drawing in smoothly
+            const CHECK: [(usize, usize, f32); 6] = [
+                (3, 1, 0.0),
+                (4, 2, 1.0),
+                (5, 3, 2.0),
+                (4, 4, 3.0),
+                (3, 5, 4.0),
+                (2, 6, 5.0),
+            ];
+            let Some((_, _, step)) = CHECK.iter().find(|&&(nr, nc, _)| nr == row && nc == col)
+            else {
+                return 0.0;
+            };
+            0.1 + 0.9 * smoothstep((t * 14.0 - *step) / 1.2)
+        }
+    }
+}
+
+/// The source stays in the conversation. Only commit complete paragraphs to
+/// the Markdown renderer, keeping the last partial one until the stream ends.
+pub(super) struct ReplyReveal {
+    pub message: String,
+    pub visible: usize,
+    scanned: usize,
+    blank_line: bool,
+    blocks: usize,
+    starts: std::collections::VecDeque<(usize, Instant)>,
+    now: Instant,
+    mode: MotionMode,
+}
+
+impl ReplyReveal {
+    pub fn new(message: &str, prefix: &str, mode: MotionMode) -> Self {
+        Self {
+            message: message.to_owned(),
+            visible: prefix.len(),
+            scanned: prefix.len(),
+            blank_line: prefix.ends_with('\n'),
+            blocks: if prefix.is_empty() {
+                0
+            } else {
+                super::markdown::markdown_blocks(message, prefix).len()
+            },
+            starts: Default::default(),
+            now: Instant::now(),
+            mode,
+        }
+    }
+
+    pub fn advance(&mut self, content: &str, streaming: bool, now: Instant) -> bool {
+        self.now = now;
+        let mut end = self.visible;
+        if streaming {
+            // Do not rescan long replies or miss CRLF/space-only separators split across packets.
+            for (i, &byte) in content.as_bytes()[self.scanned..].iter().enumerate() {
+                if byte == b'\n' {
+                    if self.blank_line {
+                        end = self.scanned + i + 1;
+                    }
+                    self.blank_line = true;
+                } else if !matches!(byte, b' ' | b'\t' | b'\r') {
+                    self.blank_line = false;
+                }
+            }
+            // If an unbroken single paragraph, bullet list, or code block streams
+            // past 360 bytes with no blank line yet, release through the latest
+            // newline (or safe UTF-8 boundary) so the UI doesn't hide the entire
+            // reply behind "Thinking..." until Done.
+            if end == self.visible && content.len().saturating_sub(self.visible) >= 360 {
+                let tail = &content[self.visible..];
+                if let Some(nl) = tail.rfind('\n') {
+                    end = self.visible + nl + 1;
+                } else if let Some(sp) = tail.rfind(' ') {
+                    end = self.visible + sp + 1;
+                }
+            }
+        } else {
+            end = content.len();
+        }
+        self.scanned = content.len();
+        if end > self.visible {
+            self.visible = end;
+            // Keep a single Markdown document: lists, fences and references may
+            // span several blank lines. Only new top-level blocks get an entrance.
+            let count = super::markdown::markdown_blocks(&self.message, &content[..end]).len();
+            let step = Duration::from_secs_f32(self.mode.travel(0.145, 0.075));
+            let latest = now + step * 5;
+            for index in self.blocks..count {
+                let start = self
+                    .starts
+                    .back()
+                    .map_or(now, |&(_, prev)| (prev + step).max(now));
+                self.starts.push_back((index, start.min(latest)));
+                if start >= latest {
+                    break;
+                }
+            }
+            self.blocks = count;
+        }
+        let duration = self.mode.duration(MotionCue::Paragraph);
+        while self
+            .starts
+            .front()
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at).as_secs_f32() >= duration)
+        {
+            self.starts.pop_front();
+        }
+        !self.starts.is_empty()
+    }
+
+    pub fn progress(&self, block: usize) -> f32 {
+        self.starts
+            .iter()
+            .rev()
+            .find(|&&(index, _)| index <= block)
+            .map_or(1.0, |&(_, at)| {
+                self.mode.progress(
+                    MotionCue::Paragraph,
+                    self.now.saturating_duration_since(at).as_secs_f32(),
+                )
+            })
+    }
+}
+
+pub(super) struct ThinkingPanel {
+    pub message: String,
+    pub track: MotionTrack,
+    pub height: Rc<Cell<Pixels>>,
+}
+
+/// Truncated to tenths so a running clock never rounds ahead of itself.
+pub(super) fn thought_time(seconds: f32) -> String {
+    let ds = (seconds.max(0.0) * 10.0) as u64;
+    if ds < 600 {
+        format!("{}.{}s", ds / 10, ds % 10)
+    } else {
+        format!("{}m {}.{}s", ds / 600, ds % 600 / 10, ds % 10)
+    }
+}
+
+/// Keep the sweep visible even during short reasoning phases.
+pub(super) fn shimmer_label(label: &str, age: f32, base: Rgba, peak: Rgba) -> StyledText {
+    let center = lerp(-0.28, 1.28, (age / 1.35).rem_euclid(1.0));
+    let count = label.chars().count().max(1) as f32;
+    StyledText::new(label.to_owned()).with_highlights(label.char_indices().enumerate().map(
+        |(i, (offset, ch))| {
+            let distance = ((i as f32 + 0.5) / count - center).abs();
+            let glow = smoothstep((1.0 - distance / 0.35).max(0.0));
+            (
+                offset..offset + ch.len_utf8(),
+                HighlightStyle {
+                    color: Some(hover_mix(base, peak, glow).into()),
+                    ..Default::default()
+                },
+            )
+        },
+    ))
+}
+
+pub(super) fn matrix_grid(
+    theme: UtterTheme,
+    phase: AgentPhase,
+    phase_elapsed_s: f32,
+    dot: Hsla,
+    scale: f32,
+) -> impl IntoElement {
+    let idle_dot = theme.matrix_dot_idle.into();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let cell = px(3.0 * scale);
+            let step = px(4.5 * scale);
+            let pad = px(2.0 * scale);
+            for row in 0..7 {
+                for col in 0..7 {
+                    let intensity = matrix_intensity(phase, row, col, phase_elapsed_s);
+                    let color: Hsla = if intensity > 0.08 {
+                        Hsla {
+                            a: intensity,
+                            ..dot
+                        }
+                    } else {
+                        idle_dot
+                    };
+                    let x = bounds.origin.x + pad + step * col as f32;
+                    let y = bounds.origin.y + pad + step * row as f32;
+                    window.paint_quad(
+                        fill(Bounds::new(point(x, y), size(cell, cell)), color)
+                            .corner_radii(px(scale)),
+                    );
+                }
+            }
+        },
+    )
+    .size(px(34.0 * scale))
+    .flex_shrink_0()
+}
+
+/// Exact 7x7 Dot-Matrix Streaming Status Pill (`src/lib/matrix-loader.ts` + `.matrix-pill`).
+/// Renders a true left-to-right per-character shimmer sweep on active labels; with
+/// `shimmer` off the label stays plain (the elapsed counter still updates).
+pub fn render_matrix_pill(
+    theme: UtterTheme,
+    phase: AgentPhase,
+    label: &str,
+    phase_elapsed_s: f32,
+    total_elapsed_s: f32,
+    opacity: f32,
+    shimmer: bool,
+) -> impl IntoElement {
+    let df = theme.dark_factor.clamp(0.0, 1.0);
+
+    let (dot_light, b_light, dot_dark, b_dark) = match phase {
+        AgentPhase::Thinking => (
+            [99.0, 91.0, 255.0],
+            rgba(0x635bffa6),
+            [160.0, 156.0, 255.0],
+            rgba(0x635bffb8),
+        ),
+        AgentPhase::Reasoning => (
+            [83.0, 58.0, 253.0],
+            rgba(0x533afdad),
+            [130.0, 118.0, 255.0],
+            rgba(0xb2aeff94),
+        ),
+        AgentPhase::Writing => (
+            [99.0, 91.0, 255.0],
+            rgba(0x635bffb8),
+            [178.0, 174.0, 255.0],
+            rgba(0x635bffc7),
+        ),
+        AgentPhase::Done => (
+            [10.0, 37.0, 64.0],
+            rgba(0x0a25405c),
+            [246.0, 249.0, 252.0],
+            rgba(0xf6f9fc52),
+        ),
+    };
+    let dot_rgb = mix_rgb(dot_light, dot_dark, df);
+    let border_color: Hsla = color_mix(b_dark, b_light, df).into();
+
+    let dot = hsla_from_rgb(dot_rgb[0], dot_rgb[1], dot_rgb[2], 1.0);
+    let grid = matrix_grid(theme, phase, phase_elapsed_s, dot, 1.0);
+
+    let label_el = div()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.fg)
+        .child(if phase == AgentPhase::Done || !shimmer {
+            StyledText::new(label.to_owned())
+        } else {
+            shimmer_label(
+                label,
+                phase_elapsed_s,
+                with_alpha(theme.fg, lerp(0.78, 0.72, df)).into(),
+                theme.fg,
+            )
+        });
+
+    div()
+        .self_start()
+        .opacity(opacity.clamp(0.0, 1.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .pl(px(8.0))
+        .pr(px(13.5))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .when(theme.contrast, |el| {
+            el.border(px(1.5)).border_color(border_color)
+        })
+        .bg(theme.surface)
+        .shadow(theme.shadow_sm())
+        .child(grid)
+        .child(label_el)
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted)
+                .child(format!("{total_elapsed_s:.1}s")),
+        )
+}
+
+/// Evaluates a point along a rounded-rectangle perimeter at distance `dist`.
+pub fn rounded_rect_point(w: f32, h: f32, r: f32, dist: f32) -> (f32, f32) {
+    let r = r.max(0.0).min(w * 0.5).min(h * 0.5);
+    let arc = FRAC_PI_2 * r;
+    let across = (w - 2.0 * r).max(0.0);
+    let down = (h - 2.0 * r).max(0.0);
+    let total = (2.0 * across + 2.0 * down + 4.0 * arc).max(1.0);
+    let mut s = ((dist % total) + total) % total;
+
+    if s <= across {
+        return (r + s, 0.0);
+    }
+    s -= across;
+    if s <= arc && r > 0.0 {
+        let a = -FRAC_PI_2 + s / r;
+        return (w - r + a.cos() * r, r + a.sin() * r);
+    }
+    s -= arc;
+    if s <= down {
+        return (w, r + s);
+    }
+    s -= down;
+    if s <= arc && r > 0.0 {
+        let a = s / r;
+        return (w - r + a.cos() * r, h - r + a.sin() * r);
+    }
+    s -= arc;
+    if s <= across {
+        return (w - r - s, h);
+    }
+    s -= across;
+    if s <= arc && r > 0.0 {
+        let a = FRAC_PI_2 + s / r;
+        return (r + a.cos() * r, h - r + a.sin() * r);
+    }
+    s -= arc;
+    if s <= down {
+        return (0.0, h - r - s);
+    }
+    s -= down;
+    if r > 0.0 {
+        let a = PI + s / r;
+        return (r + a.cos() * r, r + a.sin() * r);
+    }
+    (r, 0.0)
+}
+
+/// Orbiting light trail, twinkle head, hover lap and click pulses.
+pub fn render_star_border(theme: UtterTheme, star: &StarBorderState) -> impl IntoElement {
+    paint_star_border(theme, star, true)
+}
+
+/// Carry the click pulse through Send becoming Stop, without orbiting the Stop button.
+pub(super) fn render_star_border_pulse(
+    theme: UtterTheme,
+    star: &StarBorderState,
+) -> impl IntoElement {
+    paint_star_border(theme, star, false)
+}
+
+fn paint_star_border(theme: UtterTheme, star: &StarBorderState, orbit: bool) -> impl IntoElement {
+    let df = theme.dark_factor.clamp(0.0, 1.0);
+    let (phase, motion, boost, flash, time) = (
+        star.phase_norm,
+        star.motion_norm,
+        star.boost,
+        star.flash,
+        star.time,
+    );
+    let pulses: [Option<StarBorderPulse>; StarBorderState::MAX_PULSES] =
+        std::array::from_fn(|i| star.pulses.get(i).copied());
+
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w < 4.0 || h < 4.0 {
+                return;
+            }
+
+            let radius = 7.0_f32;
+            let arc = FRAC_PI_2 * radius;
+            let total =
+                (2.0 * (w - 2.0 * radius).max(0.0) + 2.0 * (h - 2.0 * radius).max(0.0) + 4.0 * arc)
+                    .max(1.0);
+
+            let glow = (0.32 + 0.30 * boost).min(0.85);
+
+            let head_rgb = [
+                theme.cloud.r * 255.0,
+                theme.cloud.g * 255.0,
+                theme.cloud.b * 255.0,
+            ];
+            let tail_c = hover_mix(theme.accent_ink, theme.accent, 0.35 + 0.15 * df);
+            let tail_rgb = [tail_c.r * 255.0, tail_c.g * 255.0, tail_c.b * 255.0];
+
+            let draw_trail =
+                |window: &mut Window, start_head: f32, len: f32, sign: f32, strength: f32| {
+                    if len < 0.5 || strength <= 0.01 {
+                        return;
+                    }
+                    let steps = ((len / 4.2).ceil() as usize).clamp(4, 24);
+                    let (mut px0, mut py0) = rounded_rect_point(w, h, radius, start_head);
+                    for i in 1..=steps {
+                        let d = start_head - sign * len * (i as f32 / steps as f32);
+                        let (px1, py1) = rounded_rect_point(w, h, radius, d);
+                        let u = 1.0 - (i as f32 - 0.5) / (steps as f32);
+                        let fade = (u * u * strength).clamp(0.0, 1.0);
+                        let tone = mix_rgb(tail_rgb, head_rgb, u);
+
+                        // Soft outer glow stroke
+                        let mut halo_pb = PathBuilder::stroke(px(1.8 + 3.2 * glow));
+                        halo_pb.move_to(point(px(ox + px0), px(oy + py0)));
+                        halo_pb.line_to(point(px(ox + px1), px(oy + py1)));
+                        if let Ok(path) = halo_pb.build() {
+                            window.paint_path(
+                                path,
+                                hsla_from_rgb(tone[0], tone[1], tone[2], fade * 0.22 * glow),
+                            );
+                        }
+
+                        // Crisp inner filament
+                        let mut pb = PathBuilder::stroke(px(1.65));
+                        pb.move_to(point(px(ox + px0), px(oy + py0)));
+                        pb.line_to(point(px(ox + px1), px(oy + py1)));
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, hsla_from_rgb(tone[0], tone[1], tone[2], fade));
+                        }
+                        px0 = px1;
+                        py0 = py1;
+                    }
+                };
+
+            let draw_head = |window: &mut Window, hx: f32, hy: f32, strength: f32, twinkle: f32| {
+                if strength <= 0.01 {
+                    return;
+                }
+                // Soft outer bloom
+                let bloom_r = (5.5 + 4.5 * glow) * twinkle;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(ox + hx - bloom_r), px(oy + hy - bloom_r)),
+                            size(px(bloom_r * 2.0), px(bloom_r * 2.0)),
+                        ),
+                        hsla_from_rgb(246.0, 249.0, 252.0, 0.16 * glow * strength),
+                    )
+                    .corner_radii(px(bloom_r)),
+                );
+
+                // Crisp core
+                let core_r = 2.2 * twinkle;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(ox + hx - core_r), px(oy + hy - core_r)),
+                            size(px(core_r * 2.0), px(core_r * 2.0)),
+                        ),
+                        hsla_from_rgb(246.0, 249.0, 252.0, (0.95 * strength).min(1.0)),
+                    )
+                    .corner_radii(px(core_r)),
+                );
+
+                // 4-point star cross-spikes (`star-border.ts` lines 461-472)
+                let spike = (3.6 + 2.4 * glow) * twinkle;
+                let mut h_pb = PathBuilder::stroke(px(0.95));
+                h_pb.move_to(point(px(ox + hx - spike), px(oy + hy)));
+                h_pb.line_to(point(px(ox + hx + spike), px(oy + hy)));
+                if let Ok(path) = h_pb.build() {
+                    window.paint_path(
+                        path,
+                        hsla_from_rgb(246.0, 249.0, 252.0, (0.78 * strength).min(1.0)),
+                    );
+                }
+                let mut v_pb = PathBuilder::stroke(px(0.95));
+                v_pb.move_to(point(px(ox + hx), px(oy + hy - spike)));
+                v_pb.line_to(point(px(ox + hx), px(oy + hy + spike)));
+                if let Ok(path) = v_pb.build() {
+                    window.paint_path(
+                        path,
+                        hsla_from_rgb(246.0, 249.0, 252.0, (0.78 * strength).min(1.0)),
+                    );
+                }
+            };
+
+            // Full-perimeter flash ring on send click / hover boost (gated on Contrast per IDENTITY.md)
+            let ring_alpha = flash * 0.28 + if orbit { boost * 0.12 } else { 0.0 };
+            if theme.contrast && ring_alpha > 0.01 {
+                window.paint_quad(
+                    outline(
+                        Bounds::new(point(px(ox), px(oy)), size(px(w), px(h))),
+                        hsla_from_rgb(head_rgb[0], head_rgb[1], head_rgb[2], ring_alpha),
+                        BorderStyle::Solid,
+                    )
+                    .corner_radii(px(radius)),
+                );
+            }
+
+            if orbit {
+                let head = phase * total;
+                let speed = (motion * StarBorderState::DURATION).clamp(0.8, 2.2);
+                let tail = (total * 0.34 * speed).min(total * 0.62);
+                let intensity = (1.0 + 0.32 * boost + 0.48 * flash).min(1.45);
+                draw_trail(window, head, tail, 1.0, intensity.min(1.0));
+                let (hx, hy) = rounded_rect_point(w, h, radius, head);
+                let twinkle = 0.82 + 0.18 * (time * 6.1).sin() * (time * 2.7).sin();
+                draw_head(window, hx, hy, intensity.min(1.15), twinkle);
+            }
+
+            // Bidirectional click-pulse waves
+            for p in pulses.iter().flatten() {
+                let progress = (p.age / 0.65).clamp(0.0, 1.0);
+                let fade = (1.0 - progress).powi(2);
+                let travel = (total * 0.5) * (1.0 - (1.0 - (p.age / 0.5).min(1.0)).powi(2));
+                let tail = travel.min(total * 0.20);
+                let origin = p.origin_norm * total;
+                for way in [-1.0_f32, 1.0] {
+                    let front = origin + way * travel;
+                    draw_trail(window, front, tail, way, fade);
+                    let (cx, cy) = rounded_rect_point(w, h, radius, front);
+                    draw_head(window, cx, cy, fade * 0.85, 0.85);
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Callback type for hover state changes on animated canvas/SVG widgets.
+pub type HoverCallback = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
+
+/// Interactive OSTAVER vector wordmark (`OstaverWordmark.astro`) with staggered 7-second
+/// wave animation (`85ms` per letter), periodic metallic sheen, spring-eased hover lift/scale,
+/// hover Blurple/Cloud sheen & drop shadow, and click-to-open `https://ostaver.com`.
+pub fn render_ostaver_wordmark(
+    id: impl Into<ElementId>,
+    theme: UtterTheme,
+    compact: bool,
+    clock: impl Into<WordmarkClock>,
+    hover_p: f32,
+    on_hover: Option<HoverCallback>,
+) -> impl IntoElement {
+    let clock = clock.into();
+    let base_h = if compact { 20.0_f32 } else { 26.0_f32 };
+    let base_w = if compact { 94.0_f32 } else { 78.0_f32 };
+
+    if compact {
+        return div()
+            .id(id)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .when_some(on_hover, |el, f| {
+                el.on_hover(move |hovered: &bool, window, cx| f(hovered, window, cx))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+                crate::theme::open_external_url("https://ostaver.com", cx);
+            })
+            .child(
+                svg()
+                    .path("ostaver-wordmark-compact.svg")
+                    .w(px(base_w))
+                    .h(px(base_h))
+                    .text_color(hover_mix(theme.fg, theme.accent, hover_p.clamp(0.0, 1.0))),
+            )
+            .into_any_element();
+    }
+
+    let hp = hover_p.clamp(0.0, 1.15);
+    let hovered = hp > 0.05;
+    let spatial = if clock.spatial_hover { hp } else { 0.0 };
+    let scale = 1.0 + 0.06 * spatial;
+    let width = px(base_w);
+    let height = px(base_h);
+    // Hover lift rides on the sprite transform (sub-pixel) rather than layout, which
+    // could only move the 2px lift in whole-pixel steps
+    let lift_y = -2.0 * spatial;
+
+    // Full wordmark: overlay the 7 individual letter SVGs with staggered 7s wave offset + spring hover lift & sheen
+    let mut stack = div()
+        .id(id)
+        .cursor_pointer()
+        .relative()
+        .w(px(base_w))
+        .h(px(base_h))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+            crate::theme::open_external_url("https://ostaver.com", cx);
+        });
+    if let Some(cb) = on_hover {
+        stack = stack.on_hover(move |h, w, cx| {
+            cb(h, w, cx);
+        });
+    }
+
+    // Fast path: when all 7 letters are at rest (no wave, no sheen, no hover),
+    // mount one combined SVG instead of 7 separate layers.
+    let sheen_active = ((clock.sheen_s % 18.0) - 14.4) > 0.0;
+    let wave_active =
+        (0..7).any(|i| ((clock.wave_s - (i as f32) * 0.085).rem_euclid(7.0)) / 7.0 < 0.26);
+    if !hovered && spatial <= 0.05 && !sheen_active && !wave_active {
+        return stack
+            .child(
+                div().absolute().left_0().top_0().w(width).h(height).child(
+                    svg()
+                        .path("ostaver-wordmark.svg")
+                        .w(width)
+                        .h(height)
+                        .text_color(theme.fg),
+                ),
+            )
+            .into_any_element();
+    }
+
+    const OSTAVER_LETTER_PATHS: [&str; 7] = [
+        "ostaver-letter-0.svg",
+        "ostaver-letter-1.svg",
+        "ostaver-letter-2.svg",
+        "ostaver-letter-3.svg",
+        "ostaver-letter-4.svg",
+        "ostaver-letter-5.svg",
+        "ostaver-letter-6.svg",
+    ];
+
+    for (i, &letter_path) in OSTAVER_LETTER_PATHS.iter().enumerate() {
+        // 7s wave cycle, staggered by 85ms per letter (matches `ostaver-wave` keyframes)
+        let phase = ((clock.wave_s - (i as f32) * 0.085).rem_euclid(7.0)) / 7.0;
+        let dy = if phase < 0.097 {
+            let u = phase / 0.097;
+            -2.2 * smoothstep(u)
+        } else if phase < 0.193 {
+            let u = (phase - 0.097) / (0.193 - 0.097);
+            lerp(-2.2, 0.4, smoothstep(u))
+        } else if phase < 0.26 {
+            let u = (phase - 0.193) / (0.26 - 0.193);
+            lerp(0.4, 0.0, smoothstep(u))
+        } else {
+            0.0
+        };
+
+        let letter_pos = i as f32 / 6.0;
+        let idle_rgba: Rgba = {
+            // Subtle periodic metallic sheen sweeping across letters every 18s
+            let sheen_pos = ((clock.sheen_s % 18.0) - 14.4).max(0.0) / 3.6;
+            let sheen = if sheen_pos > 0.0 {
+                (1.0 - ((sheen_pos - letter_pos) * 3.2).abs()).max(0.0)
+            } else {
+                0.0
+            };
+            if sheen > 0.1 {
+                hover_mix(theme.fg, theme.accent_ink, sheen * 0.35)
+            } else {
+                theme.fg
+            }
+        };
+
+        let color: Hsla = if hovered {
+            // Active hover sheen: Blurple base with bright Cloud sweep over 7s
+            let sweep = ((clock.sweep_s % 7.0) / 2.38).min(1.5);
+            let sheen = if sweep < 1.2 {
+                (1.0 - ((sweep - letter_pos) * 3.0).abs()).max(0.0)
+            } else {
+                0.0
+            };
+            let hover_rgba = hover_mix(theme.accent, theme.cloud, sheen * 0.55);
+            hover_mix(idle_rgba, hover_rgba, hp.clamp(0.0, 1.0)).into()
+        } else {
+            idle_rgba.into()
+        };
+
+        // Wave bob + hover lift as a sprite translation: layout `top` snaps to whole
+        // pixels, which turned the 2.2px wave into a visible 0/1/2px stutter
+        let letter_y = dy + lift_y;
+        let letter_transform = |extra_y: f32| {
+            gpui::Transformation::translate(gpui::point(px(0.0), px(letter_y + extra_y)))
+                .with_scaling(gpui::size(scale, scale))
+        };
+
+        // Crisp 2px Blurple drop-shadow accent on hover (`filter: drop-shadow(0 2px 0 rgb(99 91 255 / 0.42))`)
+        if spatial > 0.05 {
+            stack = stack.child(
+                div().absolute().left_0().top_0().w(width).h(height).child(
+                    svg()
+                        .path(letter_path)
+                        .w(width)
+                        .h(height)
+                        .text_color(with_alpha(theme.violet, 0.42 * hp.min(1.0)))
+                        .with_transformation(letter_transform(1.8 * hp.min(1.0))),
+                ),
+            );
+        }
+
+        stack = stack.child(
+            div().absolute().left_0().top_0().w(width).h(height).child(
+                svg()
+                    .path(letter_path)
+                    .w(width)
+                    .h(height)
+                    .text_color(color)
+                    .with_transformation(letter_transform(0.0)),
+            ),
+        );
+    }
+
+    stack.into_any_element()
+}
+
+/// Tilted (-9deg, the brand slant) accretion-disk ring around `(cx, cy)` with two
+/// opposed comet arcs and twinkling star heads. `open` grows the arc span from 0 to
+/// ~143deg, `spin` is the head angle in radians. Used by the first-launch intro.
+pub fn render_accretion(
+    theme: UtterTheme,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    open: f32,
+    spin: f32,
+    alpha: f32,
+) -> impl IntoElement {
+    let head_c = color_mix(theme.cloud, theme.violet, theme.dark_factor);
+    let tail_c = theme.accent;
+    let ring_c = theme.line_strong;
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            if alpha <= 0.01 || open <= 0.01 || r <= 1.0 {
+                return;
+            }
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let rx = r * 1.95;
+            let ry = r * 0.5;
+            let tilt = (-9.0_f32).to_radians();
+            let (ct, st) = (tilt.cos(), tilt.sin());
+            let at = |a: f32| -> (f32, f32) {
+                let ex = a.cos() * rx;
+                let ey = a.sin() * ry;
+                (ox + cx + ex * ct - ey * st, oy + cy + ex * st + ey * ct)
+            };
+            let pt = |(x, y): (f32, f32)| point(px(x), px(y));
+
+            let mut ring = PathBuilder::stroke(px(1.0));
+            ring.move_to(pt(at(0.0)));
+            for i in 1..=96 {
+                ring.line_to(pt(at(TAU * i as f32 / 96.0)));
+            }
+            ring.close();
+            if let Ok(path) = ring.build() {
+                window.paint_path(path, with_alpha(ring_c, 0.35 * alpha * open));
+            }
+
+            const STEPS: usize = 24;
+            let span = 2.5 * open;
+            for k in 0..2 {
+                let head = spin + k as f32 * PI;
+                let mut prev = at(head);
+                for i in 1..=STEPS {
+                    let a = head - span * (i as f32 / STEPS as f32);
+                    let next = at(a);
+                    let u = 1.0 - (i as f32 - 0.5) / STEPS as f32;
+                    // Far side of the disk (upper half, behind the hole) sits dimmer
+                    let depth = 0.62 + 0.38 * a.sin();
+                    let fade = (u * u * alpha * depth).clamp(0.0, 1.0);
+
+                    let mut halo = PathBuilder::stroke(px(4.5));
+                    halo.move_to(pt(prev));
+                    halo.line_to(pt(next));
+                    if let Ok(path) = halo.build() {
+                        window.paint_path(path, with_alpha(tail_c, fade * 0.18));
+                    }
+                    let mut core = PathBuilder::stroke(px(1.5));
+                    core.move_to(pt(prev));
+                    core.line_to(pt(next));
+                    if let Ok(path) = core.build() {
+                        window.paint_path(path, with_alpha(color_mix(head_c, tail_c, u), fade));
+                    }
+                    prev = next;
+                }
+
+                let (hx, hy) = at(head);
+                let twinkle = 0.82 + 0.18 * (spin * 7.3 + k as f32 * 1.7).sin();
+                let bloom = 7.0 * twinkle;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(hx - bloom), px(hy - bloom)),
+                            size(px(bloom * 2.0), px(bloom * 2.0)),
+                        ),
+                        with_alpha(head_c, 0.16 * alpha),
+                    )
+                    .corner_radii(px(bloom)),
+                );
+                let core_r = 2.1 * twinkle;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(hx - core_r), px(hy - core_r)),
+                            size(px(core_r * 2.0), px(core_r * 2.0)),
+                        ),
+                        with_alpha(head_c, 0.95 * alpha),
+                    )
+                    .corner_radii(px(core_r)),
+                );
+                let spike = 5.5 * twinkle;
+                for (dx, dy) in [(spike, 0.0), (0.0, spike)] {
+                    let mut pb = PathBuilder::stroke(px(0.95));
+                    pb.move_to(point(px(hx - dx), px(hy - dy)));
+                    pb.line_to(point(px(hx + dx), px(hy + dy)));
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, with_alpha(head_c, 0.8 * alpha));
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Soft Blurple radial bloom centered at `(cx, cy)`, built from stacked translucent discs.
+pub fn render_intro_glow(
+    theme: UtterTheme,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    intensity: f32,
+) -> impl IntoElement {
+    let color = theme.accent;
+    let base = lerp(0.030, 0.045, theme.dark_factor);
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            if intensity <= 0.01 || radius <= 1.0 {
+                return;
+            }
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            const DISCS: usize = 14;
+            for i in 0..DISCS {
+                let r = radius * (1.0 - i as f32 / DISCS as f32);
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(ox + cx - r), px(oy + cy - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        with_alpha(color, base * intensity),
+                    )
+                    .corner_radii(px(r)),
+                );
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Dashed request/response line with two counter-travelling Blurple pulses.
+pub fn render_signal_line(theme: UtterTheme, t: f32) -> impl IntoElement {
+    let base = theme.line_strong;
+    let out_c = theme.accent;
+    let back_c = theme.accent_ink;
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w < 8.0 {
+                return;
+            }
+            let y = oy + h * 0.5 - 1.5;
+            let u_out = (t / 1.9).rem_euclid(1.0);
+            let u_back = (t / 1.9 + 0.5).rem_euclid(1.0);
+            let mut x = 0.0_f32;
+            while x < w {
+                let dash = 6.0_f32.min(w - x);
+                let pos = (x + dash * 0.5) / w;
+                let a = traveling_pulse(pos, u_out, 1.0, 0.18, 1, 70.0);
+                let b = traveling_pulse(1.0 - pos, u_back, 1.0, 0.18, 1, 70.0);
+                let color = if a >= b {
+                    color_mix(out_c, base, a)
+                } else {
+                    color_mix(back_c, base, b)
+                };
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(px(ox + x), px(y)), size(px(dash), px(3.0))),
+                        color,
+                    )
+                    .corner_radii(px(1.5)),
+                );
+                x += 11.0;
+            }
+        },
+    )
+    .h(px(20.0))
+    .flex_1()
+}
+
+#[cfg(test)]
+mod motion_tests {
+    // Explicit imports: `gpui::*` exports a `test` macro that would shadow `#[test]`.
+    use super::{
+        BALANCED_DECOR_INTERVAL, DecorClock, HoverSet, MotionCue, MotionMode, MotionTrack,
+        WAVE_PERIOD, WAVE_REST, WordmarkClock, next_decor_due,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn thought_time_respects_minute_boundaries() {
+        assert_eq!(super::thought_time(4.27), "4.2s");
+        assert_eq!(super::thought_time(59.99), "59.9s");
+        assert_eq!(super::thought_time(64.25), "1m 4.2s");
+    }
+
+    #[test]
+    fn reply_reveal_commits_paragraphs_not_individual_deltas() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut reveal = super::ReplyReveal::new("paragraphs", "", MotionMode::Full);
+        assert!(!reveal.advance("你好\r\n ", true, now));
+        assert_eq!(reveal.visible, 0);
+        let text = "你好\r\n \r\nSecond\n\nThird";
+        assert!(reveal.advance(text, true, at(30)));
+        assert_eq!(&text[..reveal.visible], "你好\r\n \r\nSecond\n\n");
+        assert!(reveal.advance(text, true, at(100)));
+        assert!(reveal.progress(0) > 0.0);
+        assert_eq!(reveal.progress(1), 0.0);
+        assert!(reveal.advance(text, false, at(200)));
+        assert_eq!(reveal.visible, text.len());
+        assert!(reveal.progress(1) > 0.0);
+        assert_eq!(reveal.progress(2), 0.0);
+        assert!(!reveal.advance(text, false, at(1000)));
+        assert_eq!(reveal.progress(2), 1.0);
+    }
+
+    #[test]
+    fn burst_stagger_is_bounded_and_does_not_replay_history() {
+        let now = Instant::now();
+        let mut reveal = super::ReplyReveal::new("burst", "Earlier\n\n", MotionMode::Balanced);
+        let text = format!("Earlier\n\n{}", "Paragraph.\n\n".repeat(100));
+        assert!(reveal.advance(&text, false, now));
+        assert_eq!(reveal.progress(0), 1.0);
+        assert_eq!(reveal.progress(1), 0.0);
+        assert!(!reveal.advance(&text, false, now + Duration::from_millis(700)));
+        assert_eq!(reveal.progress(100), 1.0);
+    }
+
+    #[test]
+    fn decor_clock_pause_resumes_without_jump() {
+        let t0 = Instant::now();
+        let mut clock = DecorClock::new(t0);
+        let pause_at = t0 + Duration::from_secs(3);
+        clock.set_running(false, pause_at);
+        let paused = clock.now_s(pause_at);
+        assert!((paused - 3.0).abs() < 1e-3);
+        // Ten minutes minimized: the clock holds still, then continues from where it stopped.
+        let resume_at = pause_at + Duration::from_secs(600);
+        assert_eq!(clock.now_s(resume_at), paused);
+        clock.set_running(true, resume_at);
+        let later = clock.now_s(resume_at + Duration::from_millis(500));
+        assert!((later - (paused + 0.5)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn balanced_motion_keeps_the_logical_cadence_on_early_display_ticks() {
+        let start = Instant::now();
+        let interval = BALANCED_DECOR_INTERVAL;
+        let first = next_decor_due(None, start, interval);
+        let early = first - Duration::from_millis(5);
+        assert_eq!(
+            next_decor_due(Some(first), early, interval),
+            start + interval * 2
+        );
+        let resume = start + Duration::from_secs(30);
+        assert_eq!(
+            next_decor_due(Some(first), resume, interval),
+            resume + interval
+        );
+    }
+
+    #[test]
+    fn balanced_wordmark_skips_cycles_and_none_rests() {
+        // Cycle 0 waves in both modes; cycle 1 waves only in Full and rests in Balanced.
+        assert!(WordmarkClock::in_motion(MotionMode::Balanced, 1.0, false));
+        assert!(WordmarkClock::in_motion(MotionMode::Full, 8.0, false));
+        assert!(!WordmarkClock::in_motion(MotionMode::Balanced, 8.0, false));
+        assert_eq!(
+            WordmarkClock::at(MotionMode::Balanced, 8.0).wave_s,
+            7.0 + WAVE_REST
+        );
+        // A held wave clock is at rest: every letter's bob offset is past the wave window.
+        let phase = (WAVE_REST - 6.0 * 0.085).rem_euclid(WAVE_PERIOD) / WAVE_PERIOD;
+        assert!(phase >= 0.26);
+        assert!(!WordmarkClock::in_motion(MotionMode::None, 1.0, true));
+        assert_eq!(
+            WordmarkClock::at(MotionMode::None, 1.0),
+            WordmarkClock::at(MotionMode::None, 99.0)
+        );
+    }
+
+    #[test]
+    fn none_settles_open_closed_and_delayed_tracks_on_first_paint() {
+        let mode = MotionMode::None;
+        let mut open = 0.37;
+        let mut closed = 0.63;
+        assert!(!mode.approach(MotionCue::Sidebar, &mut open, true, 0.0));
+        assert!(!mode.approach(MotionCue::PopoverOut, &mut closed, false, 0.0));
+        assert_eq!((open, closed), (1.0, 0.0));
+        assert_eq!(mode.reveal(MotionCue::EmptyCard, -0.5), (1.0, 0.0));
+        assert_eq!(mode.stagger(100, 3), 0.0);
+
+        let mut hover = HoverSet::default();
+        hover.set("code:copy", true);
+        hover.tick(0.016, MotionMode::Full);
+        let before = hover.progress("code:copy", 0.22);
+        assert!(before > 0.0 && before < 1.0);
+        hover.tick(0.0, mode);
+        assert!(!hover.is_animating());
+        assert_eq!(hover.progress("code:copy", 0.22), 1.0);
+        hover.set("code:copy", false);
+        assert_eq!(hover.progress("code:copy", 0.22), 0.0);
+        hover.tick(0.0, mode);
+        hover.tick(0.016, MotionMode::Full);
+        assert!(!hover.is_animating(), "leaving None must not replay hover");
+    }
+
+    #[test]
+    fn position_track_retargets_from_the_current_paint() {
+        let t = Instant::now();
+        let cue = MotionCue::SettingsSelection;
+        let mode = MotionMode::Full;
+        let outward = MotionTrack::retarget(None, 0.0, 2.0, t, mode, cue);
+        let reversal_at = t + Duration::from_millis(85);
+        let reverse = MotionTrack::retarget(Some(outward), 2.0, 0.0, reversal_at, mode, cue);
+        let midpoint = outward.sample(reversal_at, mode, cue);
+        assert!(midpoint > 0.0 && midpoint < 2.0);
+        assert_eq!(reverse.sample(reversal_at, mode, cue), midpoint);
+        assert_eq!(reverse.sample(reversal_at, MotionMode::None, cue), 0.0);
+        assert!(!reverse.running(reversal_at, MotionMode::None, cue));
+    }
+}

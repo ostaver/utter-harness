@@ -1,0 +1,155 @@
+//! Resolve credentials, endpoint, and wire protocol once per turn, including
+//! tool continuations.
+use crate::chatgpt_auth::{CHATGPT_API_BASE_URL, ChatGptAuth, DEFAULT_CHATGPT_MODEL};
+use crate::model_filter::is_subq_savant_model;
+use crate::models::{EnvConfig, ProviderMode, Settings};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApiProtocol {
+    #[default]
+    ChatCompletions,
+    OpenAiResponses,
+}
+
+#[derive(Clone)]
+pub struct Route {
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub abliterated: bool,
+    pub protocol: ApiProtocol,
+    pub chatgpt_auth: Option<ChatGptAuth>,
+}
+
+impl Route {
+    pub fn resolve(env: &EnvConfig, settings: &Settings, override_abl: Option<bool>) -> Self {
+        let abliterated =
+            override_abl.unwrap_or(settings.abliterated) && env.abliterated_enabled(settings);
+        if abliterated {
+            return Self {
+                model: env.effective_abl_model(settings).into(),
+                base_url: env.effective_abl_base_url(settings).into(),
+                api_key: env.effective_abl_key(settings).into(),
+                abliterated,
+                protocol: ApiProtocol::ChatCompletions,
+                chatgpt_auth: None,
+            };
+        }
+        let mode = settings.effective_provider_mode(env);
+        if mode == ProviderMode::ChatGpt {
+            let model = if settings.model.trim().is_empty() {
+                DEFAULT_CHATGPT_MODEL
+            } else {
+                settings.model.trim()
+            };
+            if env.subq_enabled()
+                && (model == env.effective_subq_model() || is_subq_savant_model(model))
+            {
+                return Self {
+                    model: model.into(),
+                    base_url: env.effective_subq_base_url().into(),
+                    api_key: env.effective_subq_key().into(),
+                    abliterated: false,
+                    protocol: ApiProtocol::ChatCompletions,
+                    chatgpt_auth: None,
+                };
+            }
+            return Self {
+                model: model.into(),
+                base_url: CHATGPT_API_BASE_URL.into(),
+                api_key: settings.chatgpt_auth.access_token.trim().into(),
+                abliterated: false,
+                protocol: ApiProtocol::OpenAiResponses,
+                chatgpt_auth: settings
+                    .chatgpt_auth
+                    .is_signed_in()
+                    .then(|| settings.chatgpt_auth.clone()),
+            };
+        }
+
+        let model = if settings.model.trim().is_empty() {
+            env.default_model.trim()
+        } else {
+            settings.model.trim()
+        };
+        let (base_url, api_key) = if env.subq_enabled()
+            && (model == env.effective_subq_model() || is_subq_savant_model(model))
+        {
+            (env.effective_subq_base_url(), env.effective_subq_key())
+        } else {
+            (
+                env.effective_api_base_url(settings),
+                env.effective_api_key(settings),
+            )
+        };
+        Self {
+            model: model.into(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            abliterated,
+            protocol: ApiProtocol::ChatCompletions,
+            chatgpt_auth: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::provider_origin;
+
+    #[test]
+    fn provider_credentials_follow_origin_and_turn() {
+        let mut env = EnvConfig::load();
+        env.api_base_url = "https://primary.example/v1".into();
+        env.api_key = "primary".into();
+        env.abl_api_key = "other".into();
+        env.abl_api_base_url = "https://other.example/v1".into();
+        let mut settings = Settings {
+            model: "chat".into(),
+            ..Default::default()
+        };
+        assert_eq!(env.effective_api_key(&settings), "primary");
+        settings.api_base_url = "https://unrelated.example/v1".into();
+        assert_eq!(env.effective_api_key(&settings), "");
+        settings.api_key = "custom".into();
+        settings.api_origin = provider_origin(&settings.api_base_url);
+        assert_eq!(env.effective_api_key(&settings), "custom");
+        settings.api_base_url = "https://unrelated.example:8443".into();
+        assert_eq!(env.effective_api_key(&settings), "");
+        let route = Route::resolve(&env, &settings, Some(true));
+        env.abl_api_base_url = "https://changed.example/v1".into();
+        assert!(route.abliterated);
+        assert_eq!(route.protocol, ApiProtocol::ChatCompletions);
+        assert_eq!(route.api_key, "other");
+        assert_eq!(route.base_url, "https://other.example/v1");
+        assert!(provider_origin("https://a:b@example.org").is_none());
+    }
+
+    #[test]
+    fn fresh_settings_default_to_chatgpt_responses_route() {
+        let mut env = EnvConfig::load();
+        env.api_key.clear();
+        env.abl_api_key.clear();
+        env.subq_api_key.clear();
+        let settings = Settings::default();
+        let route = Route::resolve(&env, &settings, None);
+        assert_eq!(route.protocol, ApiProtocol::OpenAiResponses);
+        assert_eq!(route.base_url, CHATGPT_API_BASE_URL);
+        assert_eq!(route.model, DEFAULT_CHATGPT_MODEL);
+        assert!(route.api_key.is_empty());
+    }
+
+    #[test]
+    fn signed_in_chatgpt_route_uses_oauth_token_even_if_env_key_exists() {
+        let mut env = EnvConfig::load();
+        env.api_key = "env-key".into();
+        let mut settings = Settings::default();
+        settings.chatgpt_auth.access_token = "oauth-at".into();
+        settings.chatgpt_auth.scope = crate::chatgpt_auth::REQUESTED_SCOPES.into();
+        let route = Route::resolve(&env, &settings, None);
+        assert_eq!(route.protocol, ApiProtocol::OpenAiResponses);
+        assert_eq!(route.api_key, "oauth-at");
+        assert!(route.chatgpt_auth.is_some());
+    }
+}

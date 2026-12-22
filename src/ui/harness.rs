@@ -1,0 +1,2452 @@
+//! Harness UI: the agent tool loop, the permission approval modal, and the
+//! harness section of the settings popover.
+
+use crate::app_text::{Language, Notice, term};
+use crate::assets::FONT_MONO;
+use crate::harness::fs_write::{
+    RestoreChange, RestoreOutcome, RestoreReview, SafetyIssue, restore_backup_file,
+};
+use crate::harness::{Decision, Effect, PermissionEngine, Scope, shared_default_registry};
+use crate::models::{Message, Role, ToolInfo};
+use crate::theme::{hover_mix, mix_shadows, with_alpha};
+use crate::ui::animations::HOVER_CONTROL;
+use crate::ui::app::{ApprovalOutcome, PendingApproval, UtterApp};
+use crate::ui::generation::GenerationStatus;
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// Seconds the approval modal waits before auto-denying.
+const APPROVAL_TIMEOUT_S: f32 = 45.0;
+
+impl UtterApp {
+    // ===== Settings sync =====
+
+    /// Rebuilds the engine from `Settings` while preserving session grants.
+    pub fn sync_engine_from_settings(&mut self) {
+        let session: Vec<_> = self.permission_engine.session_rules().to_vec();
+        let mut engine = PermissionEngine::new(
+            self.settings
+                .trusted_folders
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            self.settings.permission_rules.clone(),
+        );
+        for rule in session {
+            engine.add_session_rule(rule);
+        }
+        self.permission_engine = engine;
+    }
+
+    /// Writes engine state back into `Settings` and schedules a save.
+    pub fn sync_harness_settings_from_engine(&mut self) {
+        // Persist the raw configured roots rather than the canonicalized
+        // effective ones: `roots()` drops entries that currently fail to
+        // canonicalize (e.g. an unmounted network drive), and syncing those
+        // back would silently erase them from Settings.
+        self.settings.trusted_folders = self.permission_engine.raw_roots().to_vec();
+        self.settings.permission_rules = self.permission_engine.persistent_rules().to_vec();
+        self.schedule_persist();
+    }
+
+    pub fn harness_remove_rule(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.permission_engine.remove_persistent_rule(index);
+        self.sync_harness_settings_from_engine();
+        cx.notify();
+    }
+
+    pub fn harness_remove_session_rule(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.permission_engine.remove_session_rule(index);
+        cx.notify();
+    }
+
+    pub fn harness_clear_session_rules(&mut self, cx: &mut Context<Self>) {
+        self.permission_engine.clear_session_rules();
+        cx.notify();
+    }
+
+    pub fn toggle_harness(&mut self, cx: &mut Context<Self>) {
+        self.settings.harness_enabled = !self.settings.harness_enabled;
+        self.schedule_persist();
+        cx.notify();
+    }
+
+    pub fn harness_add_folder(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Some(handle) = rfd::AsyncFileDialog::new().pick_folder().await {
+                let path = handle.path().to_path_buf();
+                let _ = this.update(cx, |this, cx| {
+                    this.permission_engine.add_root(path);
+                    this.sync_harness_settings_from_engine();
+                    let msg = this.settings.language.toast_folder_added();
+                    this.show_toast(msg, None, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn harness_remove_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.permission_engine
+            .remove_root(std::path::Path::new(&path));
+        self.sync_harness_settings_from_engine();
+        let msg = self.settings.language.toast_folder_removed();
+        self.show_toast(msg, None, cx);
+    }
+
+    pub fn harness_adjust_iterations(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = (self.settings.harness_max_iterations as i32 + delta).clamp(1, 50) as u32;
+        self.settings.harness_max_iterations = next;
+        self.schedule_persist();
+        cx.notify();
+    }
+
+    pub fn harness_adjust_timeout(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let next = (self.settings.shell_timeout_s as i64 + delta).clamp(5, 300) as u64;
+        self.settings.shell_timeout_s = next;
+        self.schedule_persist();
+        cx.notify();
+    }
+}
+
+#[derive(PartialEq)]
+struct RestoreCard {
+    chat_id: String,
+    msg_id: String,
+    target: String,
+    backup: String,
+    post_write_hash: Option<[u8; 32]>,
+}
+
+pub(super) struct PendingRestore {
+    card: RestoreCard,
+    // None while the worker holds the tool lock. Only a review can be cancelled.
+    review: Option<RestoreReview>,
+}
+
+impl UtterApp {
+    fn restore_card(&self, msg_id: &str) -> Option<RestoreCard> {
+        let chat = self.active_chat()?;
+        let msg = chat
+            .messages
+            .iter()
+            .find(|m| m.id == msg_id && m.role == Role::Tool)?;
+        let info = msg.tool_info.as_ref()?;
+        if info.restored
+            || info.running
+            || info.is_error
+            || !matches!(info.name.as_str(), "edit" | "write_file")
+        {
+            return None;
+        }
+        Some(RestoreCard {
+            chat_id: chat.id.clone(),
+            msg_id: msg_id.to_owned(),
+            target: info.target_path.clone()?,
+            backup: info.backup_path.clone()?,
+            post_write_hash: info.post_write_hash,
+        })
+    }
+
+    pub fn restore_tool_backup(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        if self.pending_restore.is_some() {
+            return;
+        }
+        if let Some(card) = self.restore_card(msg_id) {
+            self.pending_restore = Some(PendingRestore { card, review: None });
+            self.run_restore(cx);
+        }
+    }
+
+    pub(super) fn cancel_restore(&mut self, cx: &mut Context<Self>) {
+        if self
+            .pending_restore
+            .as_ref()
+            .is_some_and(|p| p.review.is_some())
+        {
+            self.pending_restore = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_pending_restore(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.pending_restore
+            && p.review.is_some()
+        {
+            if self.restore_card(&p.card.msg_id).as_ref() == Some(&p.card) {
+                self.run_restore(cx);
+            } else {
+                self.cancel_restore(cx);
+                self.show_toast(self.settings.language.restore_unavailable(), None, cx);
+            }
+        }
+    }
+
+    fn run_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_restore.as_mut() else {
+            return;
+        };
+        let consent = pending.review.take().map(|r| r.confirmation);
+        let target = std::path::PathBuf::from(&pending.card.target);
+        let backup = std::path::PathBuf::from(&pending.card.backup);
+        let expected = pending.card.post_write_hash;
+        // Never queue a destructive action behind a possibly long-running tool.
+        let Ok(guard) = self.tool_lock.clone().try_lock_owned() else {
+            self.pending_restore = None;
+            self.show_toast(self.settings.language.restore_busy(), None, cx);
+            return;
+        };
+        let roots = self.permission_engine.roots().to_vec();
+        let rules = self.permission_engine.all_rules().cloned().collect();
+        let worker = self.rt.spawn_blocking(move || {
+            let _guard = guard;
+            let engine = PermissionEngine::new(roots, rules);
+            restore_backup_file(&engine, &target, &backup, expected, consent)
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(mut pending) = this.pending_restore.take() else {
+                    return;
+                };
+                let card = &pending.card;
+                let text = this.settings.language;
+                match result {
+                    Ok(Ok(RestoreOutcome::Review(review))) => {
+                        pending.review = Some(review);
+                        this.pending_restore = Some(pending);
+                        cx.notify();
+                    }
+                    Ok(Ok(RestoreOutcome::Restored(issue))) => {
+                        if let Some(chat) = this.chat_mut(&card.chat_id)
+                            && let Some(info) = chat
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.id == card.msg_id)
+                                .and_then(|m| m.tool_info.as_mut())
+                            && info.target_path.as_ref() == Some(&card.target)
+                            && info.backup_path.as_ref() == Some(&card.backup)
+                            && info.post_write_hash == card.post_write_hash
+                        {
+                            info.restored = true;
+                            chat.updated_at = chrono::Utc::now().timestamp_millis();
+                            this.persist();
+                        }
+                        let name = std::path::Path::new(&card.target)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&card.target);
+                        let mut msg = text.toast_backup_restored(name);
+                        if let Some(reason) = issue {
+                            msg.push(' ');
+                            msg.push_str(match reason {
+                                SafetyIssue::Oversized => text.note_safety_backup_skipped(),
+                                SafetyIssue::Failed => text.note_safety_backup_failed(),
+                            });
+                        }
+                        this.show_toast(msg, None, cx);
+                    }
+                    Ok(Err(error)) => {
+                        let reason = error.to_string();
+                        this.show_toast(text.toast_restore_failed(&reason), None, cx);
+                    }
+                    Err(_) => this.show_toast(text.restore_unavailable(), None, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_restore_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let text = self.settings.language;
+        let theme = self.theme();
+        let pending = self
+            .pending_restore
+            .as_ref()
+            .expect("restore modal requires a pending action");
+        let backdrop = div()
+            .id("restore-backdrop")
+            .absolute()
+            .top(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme.overlay);
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .max_w(relative(0.94))
+            .max_h(relative(0.94))
+            .rounded(px(7.0))
+            .when(theme.contrast, |el| {
+                el.border(px(1.5)).border_color(theme.line_strong)
+            })
+            .bg(theme.surface)
+            .shadow(theme.shadow_lg())
+            .text_size(px(13.0))
+            .text_color(theme.fg);
+        let Some(review) = &pending.review else {
+            return backdrop
+                .child(panel.child(text.restore_working()))
+                .into_any_element();
+        };
+        let warning = match review.change {
+            RestoreChange::Changed => text.restore_changed(),
+            RestoreChange::Unknown => text.restore_unknown(),
+            RestoreChange::Missing => text.restore_missing(),
+            RestoreChange::Unchanged => text.harness_revert(),
+        };
+        let safety = review.confirmation.safety;
+        let mut button = |key: &'static str, label: &'static str, confirm: bool| {
+            let hp = self.hover_p(key, HOVER_CONTROL, cx);
+            div()
+                .id(key)
+                .cursor_pointer()
+                .px_3()
+                .py_2()
+                .rounded(px(6.0))
+                .when(theme.contrast, |el| {
+                    el.border(px(1.5)).border_color(if confirm {
+                        theme.danger
+                    } else {
+                        theme.line_strong
+                    })
+                })
+                .bg(hover_mix(
+                    theme.bg,
+                    if confirm { theme.danger } else { theme.accent },
+                    hp * 0.10,
+                ))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if confirm { theme.danger } else { theme.fg })
+                .on_hover(cx.listener(move |this, h: &bool, _, cx| this.set_hover(key, *h, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !confirm {
+                        this.cancel_restore(cx);
+                    } else if let Some(p) = &this.pending_restore
+                        && p.review.is_some()
+                    {
+                        if this.restore_card(&p.card.msg_id).as_ref() == Some(&p.card) {
+                            this.run_restore(cx);
+                        } else {
+                            this.cancel_restore(cx);
+                            this.show_toast(this.settings.language.restore_unavailable(), None, cx);
+                        }
+                    }
+                }))
+                .child(label)
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .child(button("restore-cancel", text.cancel(), false))
+            .child(button(
+                "restore-confirm",
+                if safety.is_some() {
+                    text.restore_without_backup()
+                } else {
+                    text.harness_revert()
+                },
+                true,
+            ));
+        let panel = panel
+            .w(px(640.0))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(warning),
+            )
+            .when_some(safety, |el, reason| {
+                el.child(div().text_color(theme.danger).child(match reason {
+                    SafetyIssue::Oversized => text.restore_oversized(),
+                    SafetyIssue::Failed => text.restore_copy_failed(),
+                }))
+            })
+            .child(
+                div()
+                    .id("restore-path")
+                    .overflow_x_scroll()
+                    .whitespace_nowrap()
+                    .font_family(FONT_MONO)
+                    .text_size(px(12.0))
+                    .child(pending.card.target.clone()),
+            )
+            .child(
+                div()
+                    .text_color(theme.muted)
+                    .child(if review.diff.is_empty() {
+                        text.restore_same()
+                    } else if review.partial {
+                        text.restore_excerpt()
+                    } else {
+                        text.restore_direction()
+                    }),
+            )
+            .when(!review.diff.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("restore-preview")
+                        .min_h_0()
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .when(theme.contrast, |el| {
+                            el.border(px(1.5)).border_color(theme.line)
+                        })
+                        .bg(theme.code_bg)
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
+                        .child(crate::ui::messages::render_styled_diff_lines(
+                            &review.diff,
+                            &theme,
+                            text,
+                            400,
+                        )),
+                )
+            })
+            .child(actions);
+        backdrop.child(panel).into_any_element()
+    }
+
+    /// Wire-format tool schemas when the harness is enabled.
+    pub fn harness_tool_schemas(&self) -> Option<Vec<Value>> {
+        if !self.settings.harness_enabled {
+            return None;
+        }
+        Some(shared_default_registry().wire_schemas())
+    }
+
+    // ===== Round counting =====
+
+    /// Number of assistant tool-call rounds since the last user message.
+    pub fn harness_round_count(&self, chat_id: &str) -> u32 {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else {
+            return 0;
+        };
+        chat.messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role != Role::User)
+            .filter(|m| {
+                m.role == Role::Assistant && m.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
+            })
+            .count() as u32
+    }
+
+    // ===== Approval resolution =====
+
+    pub fn resolve_approval(&mut self, outcome: ApprovalOutcome, cx: &mut Context<Self>) {
+        self.last_focused_approval_id = None;
+        if let Some(pa) = self.pending_approval.take() {
+            let _ = pa.responder.send(outcome);
+        }
+        cx.notify();
+    }
+
+    fn approval_countdown_left(&self) -> f32 {
+        self.pending_approval
+            .as_ref()
+            .map(|pa| (APPROVAL_TIMEOUT_S - pa.requested_at.elapsed().as_secs_f32()).max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    // ===== The agent tool loop =====
+
+    /// Executes one round of tool calls collected on the assistant message,
+    /// then re-runs the completion (which streams the model's next turn).
+    pub fn run_tool_round(
+        &mut self,
+        route: crate::provider::Route,
+        chat_id: String,
+        assistant_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else {
+            return;
+        };
+        let Some(msg) = chat.messages.iter().find(|m| m.id == assistant_id) else {
+            return;
+        };
+        let Some(calls) = msg.tool_calls.clone() else {
+            return;
+        };
+        if calls.is_empty() {
+            return;
+        }
+        let Some(run) = self.generations.get_mut(&chat_id) else {
+            return;
+        };
+        run.in_tools = true;
+        run.status = GenerationStatus::ToolRound;
+        run.set_phase(crate::models::AgentPhase::Thinking);
+        let cancel = run.cancel.clone();
+        let replace_id = run.replace_id.clone();
+        // Streams may overlap, but a single approval surface and shared workspaces
+        // require serial tool rounds. Always recheck ownership after waiting.
+        let lock = self.tool_lock.clone();
+        let rt = self.rt.clone();
+        let shell_timeout = Duration::from_secs(self.settings.shell_timeout_s.clamp(5, 300));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let _guard = lock.lock().await;
+            let registry = shared_default_registry().clone();
+            for call in calls {
+                let alive = this.update(cx, |this, cx| {
+                    if !this.is_current(&chat_id, &cancel) {
+                        return false;
+                    }
+                    if !this.settings.harness_enabled {
+                        this.cancel_run(&chat_id);
+                        this.persist();
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                }).unwrap_or(false);
+                if !alive { return; }
+                let tool_exists = registry.get(&call.name).is_some();
+                let parse_res = serde_json::from_str::<Value>(&call.arguments);
+                let (parsed, json_invalid) = match parse_res {
+                    Ok(v) if v.is_object() => (v, false),
+                    Ok(v) => (json!({ "__non_object_arguments": v }), true),
+                    Err(_) => (json!({ "__unparsed_arguments": call.arguments }), true),
+                };
+
+                // Decide + canonicalize under one update, then summarize canonical args.
+                let prep = this.update(cx, |this, cx| {
+                    let mut args = parsed.clone();
+                    let in_root = if !tool_exists || json_invalid {
+                        false
+                    } else {
+                        this.permission_engine.canonicalize_args(&call.name, &mut args)
+                    };
+                    let has_primary = tool_exists
+                        && !json_invalid
+                        && in_root
+                        && this.permission_engine.has_required_primary_arg(&call.name, &args);
+                    let decision = if !tool_exists || json_invalid || !in_root {
+                        Decision::Deny
+                    } else {
+                        this.permission_engine.decide(&call.name, &args)
+                    };
+                    let can_allow_session = decision == Decision::Ask
+                        && this.permission_engine.can_grant(&call.name, &args, Scope::Session);
+                    let can_allow_always = decision == Decision::Ask
+                        && this.permission_engine.can_grant(&call.name, &args, Scope::Always);
+                    let deny_reason = if !tool_exists {
+                        Some(format!("unknown tool: {}", call.name))
+                    } else if json_invalid {
+                        Some("invalid JSON arguments for tool call; pass a valid JSON object matching the tool schema".to_string())
+                    } else if !in_root {
+                        Some("path or cwd is outside the configured trusted workspace folders (or no trusted folder is configured)".to_string())
+                    } else if !has_primary {
+                        Some("missing required argument for tool call".to_string())
+                    } else if decision == Decision::Deny {
+                        Some("denied by workspace permission rule".to_string())
+                    } else {
+                        None
+                    };
+                    let card_summary = summarize_args(&call.name, &args);
+                    let engine_roots = this.permission_engine.roots().to_vec();
+                    let lang = this.settings.language;
+
+                    // Append the running card.
+                    let tool_msg_id = Uuid::new_v4().to_string();
+                    if let Some(chat) = this.chat_mut(&chat_id) {
+                        chat.messages.push(Message {
+                            id: tool_msg_id.clone(),
+                            role: Role::Tool,
+                            content: String::new(),
+                            error: None,
+                            interruption: None,
+                            notice: None,
+                            thinking: None,
+                            thought_ms: None,
+                            work_ms: None,
+                            model: None,
+                            usage: None,
+                            tokens_per_second: None,
+                            attachments: Vec::new(),
+                            suggestion: None,
+                            tool_calls: None,
+                            tool_call_id: Some(call.id.clone()),
+                            tool_info: Some(ToolInfo {
+                                name: call.name.clone(),
+                                args: card_summary,
+                                running: true,
+                                is_error: false,
+                                summary: None,
+                                diff: None,
+                                duration_ms: None,
+                                target_path: None,
+                                backup_path: None,
+                                post_write_hash: None,
+                                restored: false,
+                            }),
+                        });
+                        chat.updated_at = chrono::Utc::now().timestamp_millis();
+                    }
+                    cx.notify();
+                    Some((
+                        decision,
+                        deny_reason,
+                        args,
+                        tool_msg_id,
+                        engine_roots,
+                        can_allow_session,
+                        can_allow_always,
+                        lang,
+                    ))
+                });
+                let Some((
+                    decision,
+                    deny_reason,
+                    args,
+                    tool_msg_id,
+                    engine_roots,
+                    can_allow_session,
+                    can_allow_always,
+                    lang,
+                )) = prep.ok().flatten()
+                else {
+                    return;
+                };
+
+                let mut timed_out_approval = false;
+                let outcome = match decision {
+                    Decision::Deny => Some(ApprovalOutcome::Deny),
+                    Decision::Allow => Some(ApprovalOutcome::AllowOnce),
+                    Decision::Ask => {
+                        // Compute diff/preview off the GPUI thread so large LCS diffs
+                        // never stall UI frames.
+                        let requested_timeout_s = args
+                            .get("timeout_s")
+                            .and_then(Value::as_u64)
+                            .map(|t| t.clamp(1, 300));
+                        let preview_tool = call.name.clone();
+                        let preview_args = args.clone();
+                        let default_to = shell_timeout.as_secs();
+                        let (args_summary, has_styled_diff) = rt
+                            .spawn_blocking(move || {
+                                let text = format_approval_preview(
+                                    lang,
+                                    &preview_tool,
+                                    &preview_args,
+                                    requested_timeout_s,
+                                    default_to,
+                                );
+                                let styled = matches!(preview_tool.as_str(), "edit" | "write_file")
+                                    && text.contains("\n@@ ")
+                                    && text.contains("\n+++ ");
+                                (SharedString::from(text), styled)
+                            })
+                            .await
+                            .unwrap_or_else(|_| (SharedString::default(), false));
+                        if cancel.load(Ordering::Relaxed) {
+                            Some(ApprovalOutcome::Deny)
+                        } else {
+                            // Surface the approval modal and wait (bounded).
+                            let (tx, rx) = flume::bounded(1);
+                            let call_id_for_timeout = call.id.clone();
+                            let shown = this
+                                .update(cx, |this, cx| {
+                                    if !this.is_current(&chat_id, &cancel) {
+                                        return false;
+                                    }
+                                    this.pending_approval = Some(PendingApproval {
+                                        chat_id: chat_id.clone(),
+                                        call: call.clone(),
+                                        args_summary,
+                                        has_styled_diff,
+                                        show_all_diff: false,
+                                        can_allow_session,
+                                        can_allow_always,
+                                        responder: tx,
+                                        requested_at: Instant::now(),
+                                    });
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !shown {
+                                Some(ApprovalOutcome::Deny)
+                            } else {
+                                use futures_util::future::select;
+                                let recv = rx.recv_async();
+                                let timer =
+                                    smol::Timer::after(Duration::from_secs_f32(APPROVAL_TIMEOUT_S));
+                                match select(recv, timer).await {
+                                    futures_util::future::Either::Left((res, _)) => {
+                                        res.ok().or(Some(ApprovalOutcome::Deny))
+                                    }
+                                    futures_util::future::Either::Right((_, _)) => {
+                                        timed_out_approval = true;
+                                        let _ = this.update(cx, |this, cx| {
+                                            if this.pending_approval.as_ref().is_some_and(|pa| {
+                                                pa.chat_id == chat_id
+                                                    && pa.call.id == call_id_for_timeout
+                                            }) {
+                                                this.pending_approval = None;
+                                            }
+                                            let msg = this.settings.language.approval_timeout();
+                                            this.show_toast(msg, None, cx);
+                                        });
+                                        Some(ApprovalOutcome::Deny)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let started = Instant::now();
+                let result = match outcome {
+                    Some(ApprovalOutcome::Deny) | None => {
+                        let msg = if let Some(reason) = deny_reason {
+                            format!("denied: {reason}")
+                        } else if timed_out_approval {
+                            "denied: approval prompt timed out after 45s. Ask the user before retrying.".to_string()
+                        } else {
+                            "denied: the user declined this tool call. Ask how to proceed instead of retrying.".to_string()
+                        };
+                        crate::harness::ToolResult::err(msg)
+                    }
+                    Some(outcome) => {
+                        // Never remember a grant until the target, turn and rule
+                        // decision have been revalidated after the modal closes.
+                        let revalidated_args = this
+                            .update(cx, |this, _| {
+                                let mut fresh = args.clone();
+                                let roots = this.permission_engine.roots().to_vec();
+                                let unchanged = this.settings.harness_enabled
+                                    && this.is_current(&chat_id, &cancel)
+                                    && !cancel.load(Ordering::Relaxed)
+                                    && this.permission_engine.canonicalize_args(&call.name, &mut fresh)
+                                    && fresh == args
+                                    && this.permission_engine.decide(&call.name, &fresh) == decision;
+                                let scope = match outcome {
+                                    ApprovalOutcome::AllowSession => Some(Scope::Session),
+                                    ApprovalOutcome::AllowAlways => Some(Scope::Always),
+                                    _ => None,
+                                };
+                                if unchanged && decision == Decision::Ask
+                                    && let Some(scope) = scope
+                                    && this.permission_engine.grant(&call.name, &args, scope).is_some()
+                                    && scope == Scope::Always
+                                {
+                                    this.sync_harness_settings_from_engine();
+                                }
+                                (unchanged, fresh, roots)
+                            })
+                            .unwrap_or((false, args.clone(), engine_roots.clone()));
+                        if !revalidated_args.0 {
+                            crate::harness::ToolResult::err(
+                                "denied: target, permissions or active turn changed before execution",
+                            )
+                        } else {
+                            // The execution deadline must never cut a
+                            // model-requested timeout short (the BashTool caps
+                            // its own deadline at ctx.deadline), so grant the
+                            // larger of the configured default and the request.
+                            let requested_s = revalidated_args
+                                .1
+                                .get("timeout_s")
+                                .and_then(|v| v.as_u64())
+                                .map(|t| t.clamp(1, 300));
+                            let deadline_secs =
+                                requested_s.unwrap_or(0).max(shell_timeout.as_secs());
+                            // Execute off the UI thread.
+                            let ctx = crate::harness::ToolContext {
+                                roots: revalidated_args.2,
+                                cancel: cancel.clone(),
+                                deadline: Instant::now() + Duration::from_secs(deadline_secs),
+                                shell_timeout,
+                            };
+                            let tool_name = call.name.clone();
+                            let args_run = revalidated_args.1;
+                            let registry = registry.clone();
+                            let handle = rt.spawn_blocking(move || match registry.get(&tool_name) {
+                                Some(tool) => tool.execute(&args_run, &ctx),
+                                None => Ok(crate::harness::ToolResult::err(format!(
+                                    "unknown tool: {tool_name}"
+                                ))),
+                            });
+                            match handle.await {
+                                Ok(Ok(res)) => res,
+                                Ok(Err(e)) => {
+                                    crate::harness::ToolResult::err(format!("tool failed: {e}"))
+                                }
+                                Err(_) => crate::harness::ToolResult::err("tool task panicked"),
+                            }
+                        }
+                    }
+                };
+                let duration_ms = started.elapsed().as_millis() as u64;
+
+                // Write the result into the card + persist.
+                let next_alive = this
+                    .update(cx, |this, cx| {
+                        if !this.is_current(&chat_id, &cancel) {
+                            return false;
+                        }
+                        if let Some(chat) = this.chat_mut(&chat_id) {
+                            if let Some(m) =
+                                chat.messages.iter_mut().find(|m| m.id == tool_msg_id)
+                            {
+                                m.content = result.content.clone();
+                                m.error = Some(result.is_error);
+                                if let Some(info) = m.tool_info.as_mut() {
+                                    info.running = false;
+                                    info.is_error = result.is_error;
+                                    info.summary = result.summary.clone();
+                                    info.diff = result.diff.clone();
+                                    info.duration_ms = Some(duration_ms);
+                                    info.target_path = result.target_path.clone();
+                                    info.backup_path = result.backup_path.clone();
+                                    info.post_write_hash = result.post_write_hash;
+                                    info.restored = false;
+                                }
+                            }
+                            chat.updated_at = chrono::Utc::now().timestamp_millis();
+                        }
+                        this.persist();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !next_alive {
+                    return;
+                }
+            }
+
+            let _ = this.update(cx, |this, cx| {
+                if !this.is_current(&chat_id, &cancel) {
+                    return;
+                }
+                let used = this.harness_round_count(&chat_id);
+                if used >= this.settings.harness_max_iterations {
+                    let msg = this.settings.language.toast_harness_budget();
+                    this.show_toast(msg, None, cx);
+                    this.run_completion(
+                        crate::ui::app::CompletionOverrides {
+                            disable_tools: true,
+                            replace_id,
+                            target_chat_id: Some(chat_id.clone()),
+                            route: Some(route.clone()),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                this.run_completion(
+                    crate::ui::app::CompletionOverrides {
+                        replace_id,
+                        target_chat_id: Some(chat_id.clone()),
+                        route: Some(route.clone()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    // ===== Approval modal =====
+
+    pub fn render_approval_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text = self.settings.language;
+        let theme = self.theme();
+        let Some((
+            call_id,
+            pa_chat_id,
+            tool,
+            args,
+            has_styled_diff,
+            show_all_diff,
+            can_allow_session,
+            can_allow_always,
+        )) = self.pending_approval.as_ref().map(|pa| {
+            (
+                pa.call.id.clone(),
+                pa.chat_id.clone(),
+                pa.call.name.clone(),
+                pa.args_summary.clone(),
+                pa.has_styled_diff,
+                pa.show_all_diff,
+                pa.can_allow_session,
+                pa.can_allow_always,
+            )
+        })
+        else {
+            return div().into_any_element();
+        };
+
+        if self.last_focused_approval_id.as_deref() != Some(call_id.as_str()) {
+            self.last_focused_approval_id = Some(call_id);
+            window.focus(&self.root_focus, cx);
+        }
+
+        let animated = self.settings.motion.animated();
+        let left = self.approval_countdown_left();
+        let left_label = left.ceil() as u32;
+        let timer_pct = (left / APPROVAL_TIMEOUT_S).clamp(0.0, 1.0);
+        let is_bash = tool == "bash";
+        let allow_shortcuts = self.active_id.as_deref() == Some(pa_chat_id.as_str());
+        let from_other_chat = (!allow_shortcuts)
+            .then(|| {
+                self.chats
+                    .iter()
+                    .find(|c| c.id == pa_chat_id)
+                    .map(|c| c.title.clone())
+            })
+            .flatten();
+
+        let hp_once = self.hover_p("appr:once", HOVER_CONTROL, cx);
+        let hp_sess = self.hover_p("appr:session", HOVER_CONTROL, cx);
+        let hp_always = self.hover_p("appr:always", HOVER_CONTROL, cx);
+        let hp_deny = self.hover_p("appr:deny", HOVER_CONTROL, cx);
+        let hp_close = self.hover_p("appr:close", HOVER_CONTROL, cx);
+        let hp_copy = self.hover_p("appr:copy", HOVER_CONTROL, cx);
+        let hp_jump = self.hover_p("appr:jump", HOVER_CONTROL, cx);
+        let hp_toggle_diff = self.hover_p("appr:toggle-diff", HOVER_CONTROL, cx);
+
+        let tool_icon = match tool.as_str() {
+            "bash" => "icons/bolt.svg",
+            "edit" => "icons/edit.svg",
+            "grep" | "glob" => "icons/search.svg",
+            _ => "icons/file-text.svg",
+        };
+
+        let kbd_hint = |key: &str, primary: bool| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(20.0))
+                .px(px(5.5))
+                .rounded(px(4.5))
+                .when(theme.contrast, |el| {
+                    el.border(px(1.5)).border_color(if primary {
+                        with_alpha(theme.cloud, 0.34)
+                    } else {
+                        theme.line_strong.into()
+                    })
+                })
+                .bg(if primary {
+                    with_alpha(theme.cloud, 0.14)
+                } else {
+                    theme.surface_2.into()
+                })
+                .font_family(FONT_MONO)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if primary { theme.cloud } else { theme.muted })
+                .child(key.to_string())
+        };
+
+        let mut actions = div().flex().flex_col().gap_1p5().flex_shrink_0();
+
+        // Allow once (primary CTA)
+        actions = actions.child(
+            div()
+                .id("approval-allow-once")
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded(px(7.0))
+                .when(theme.contrast, |el| {
+                    el.border(px(1.5)).border_color(theme.violet)
+                })
+                .bg(hover_mix(theme.accent, theme.accent_hover, hp_once))
+                .shadow(mix_shadows(
+                    &theme.shadow_cta(),
+                    &theme.shadow_cta_hover(),
+                    hp_once,
+                ))
+                .active(|s| s.shadow(theme.shadow_cta_active()))
+                .text_color(theme.cloud)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .px_3()
+                .py(px(7.0))
+                .cursor_pointer()
+                .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                    this.set_hover("appr:once", *h, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.resolve_approval(ApprovalOutcome::AllowOnce, cx);
+                    }),
+                )
+                .child(div().w(px(20.0)))
+                .child(text.approval_allow_once().to_string())
+                .child(if allow_shortcuts {
+                    kbd_hint("\u{21B5}", true).into_any_element()
+                } else {
+                    div().w(px(20.0)).into_any_element()
+                }),
+        );
+
+        let ghost_btn = |label: String, key: &str, hp: f32| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded(px(7.0))
+                .when(theme.contrast, |el| {
+                    el.border(px(1.5))
+                        .border_color(hover_mix(theme.line, theme.line_strong, hp))
+                })
+                .bg(hover_mix(theme.bg, theme.surface_2, hp))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .px_3()
+                .py(px(6.0))
+                .text_color(theme.fg)
+                .child(div().w(px(20.0)))
+                .child(label)
+                .child(if allow_shortcuts {
+                    kbd_hint(key, false).into_any_element()
+                } else {
+                    div().w(px(20.0)).into_any_element()
+                })
+        };
+
+        if can_allow_session {
+            actions = actions.child(
+                ghost_btn(text.approval_allow_session().to_string(), "S", hp_sess)
+                    .id("approval-allow-session")
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.set_hover("appr:session", *h, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resolve_approval(ApprovalOutcome::AllowSession, cx);
+                        }),
+                    ),
+            );
+        }
+        if can_allow_always {
+            actions = actions.child(
+                ghost_btn(text.approval_allow_always().to_string(), "A", hp_always)
+                    .id("approval-allow-always")
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.set_hover("appr:always", *h, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resolve_approval(ApprovalOutcome::AllowAlways, cx);
+                        }),
+                    ),
+            );
+        }
+        if !can_allow_session && !can_allow_always {
+            actions = actions.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .px_1()
+                    .child(text.approval_once_only_hint().to_string()),
+            );
+        }
+        actions = actions.child(
+            div()
+                .id("approval-deny")
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded(px(7.0))
+                .when(theme.contrast, |el| {
+                    el.border(px(1.5)).border_color(hover_mix(
+                        theme.line_strong,
+                        theme.danger,
+                        0.45 + 0.55 * hp_deny,
+                    ))
+                })
+                .bg(hover_mix(theme.bg, theme.danger, hp_deny * 0.08))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .px_3()
+                .py(px(6.0))
+                .text_color(theme.danger)
+                .cursor_pointer()
+                .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                    this.set_hover("appr:deny", *h, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.resolve_approval(ApprovalOutcome::Deny, cx);
+                    }),
+                )
+                .child(div().w(px(20.0)))
+                .child(text.approval_deny().to_string())
+                .child(if allow_shortcuts {
+                    kbd_hint("Esc", false).into_any_element()
+                } else {
+                    div().w(px(20.0)).into_any_element()
+                }),
+        );
+
+        let bar_color = if left <= 10.0 {
+            theme.danger
+        } else {
+            theme.accent
+        };
+        let jump_chat_id = pa_chat_id.clone();
+        let copy_args = args.clone();
+        let diff_line_limit = if show_all_diff { usize::MAX } else { 400 };
+        let diff_is_long = has_styled_diff && args.lines().nth(400).is_some();
+
+        div()
+            .id("approval-modal-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme.overlay)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                // Deliberate clicks on Deny / Close / Esc required; stray outside clicks don't silently deny.
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("approval-modal")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w(px(540.0))
+                    .max_w(relative(0.92))
+                    .max_h(relative(0.88))
+                    .rounded(px(7.0))
+                    .when(theme.contrast, |el| {
+                        el.border(px(1.5)).border_color(theme.line_strong)
+                    })
+                    .bg(theme.surface)
+                    .shadow(theme.shadow_lg())
+                    .overflow_hidden()
+                    .p_5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(36.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.0))
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(theme.line)
+                                            })
+                                            .bg(theme.surface_2)
+                                            .child(
+                                                svg()
+                                                    .path(tool_icon)
+                                                    .size(px(16.0))
+                                                    .text_color(theme.accent_ink),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(15.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.fg)
+                                                    .child(text.approval_title().to_string()),
+                                            )
+                                            .when_some(from_other_chat, |el, title| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.muted)
+                                                                .child(
+                                                                    text.approval_from_chat(&title),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("approval-jump-chat")
+                                                                .flex_shrink_0()
+                                                                .cursor_pointer()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded(px(4.5))
+                                                                .bg(hover_mix(
+                                                                    theme.surface_2,
+                                                                    theme.accent_soft,
+                                                                    hp_jump,
+                                                                ))
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.accent_ink)
+                                                                .on_hover(cx.listener(
+                                                                    |this, h: &bool, _, cx| {
+                                                                        this.set_hover(
+                                                                            "appr:jump",
+                                                                            *h,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.select_chat(
+                                                                                jump_chat_id
+                                                                                    .clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    text.approval_jump_to_chat(),
+                                                                ),
+                                                        ),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(if left <= 10.0 {
+                                                    with_alpha(theme.danger, 0.5)
+                                                } else {
+                                                    theme.line.into()
+                                                })
+                                            })
+                                            .bg(theme.code_bg)
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if left <= 10.0 {
+                                                theme.danger
+                                            } else {
+                                                theme.muted
+                                            })
+                                            .child(format!("{left_label}s")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("approval-close")
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(28.0))
+                                            .rounded(px(5.0))
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(hover_mix(
+                                                    theme.line,
+                                                    theme.line_strong,
+                                                    hp_close,
+                                                ))
+                                            })
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                hp_close,
+                                            ))
+                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("appr:close", *h, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.resolve_approval(
+                                                        ApprovalOutcome::Deny,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/close.svg")
+                                                    .size(px(14.0))
+                                                    .text_color(hover_mix(
+                                                        theme.muted,
+                                                        theme.fg,
+                                                        hp_close,
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // In None the textual deadline remains live, without a moving bar.
+                    .when(animated, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .w_full()
+                                .h(px(3.0))
+                                .rounded(px(2.0))
+                                .bg(theme.surface_2)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(timer_pct))
+                                        .rounded(px(2.0))
+                                        .bg(bar_color),
+                                ),
+                        )
+                    })
+                    .when(is_bash, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(7.0))
+                                .when(theme.contrast, |el| {
+                                    el.border(px(1.5))
+                                        .border_color(with_alpha(theme.danger, 0.35))
+                                })
+                                .bg(with_alpha(theme.danger, 0.08))
+                                .text_size(px(11.5))
+                                .text_color(theme.danger)
+                                .child(text.approval_bash_warning().to_string()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .gap_1p5()
+                            .rounded(px(7.0))
+                            .when(theme.contrast, |el| {
+                                el.border(px(1.5)).border_color(theme.line)
+                            })
+                            .bg(theme.code_bg)
+                            .p_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_size(px(11.5))
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted)
+                                                    .child(text.approval_tool_label().to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.accent_ink)
+                                                    .child(tool),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("approval-copy")
+                                            .cursor_pointer()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.5))
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(hover_mix(
+                                                    theme.line,
+                                                    theme.line_strong,
+                                                    hp_copy,
+                                                ))
+                                            })
+                                            .bg(hover_mix(theme.surface, theme.surface_2, hp_copy))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(hover_mix(theme.muted, theme.fg, hp_copy))
+                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("appr:copy", *h, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_args.to_string(),
+                                                        ),
+                                                    );
+                                                    this.show_toast(
+                                                        this.settings.language.copied(),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(text.copy()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.muted)
+                                                    .child(text.approval_args_label().to_string()),
+                                            )
+                                            .when(diff_is_long, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("approval-toggle-diff")
+                                                        .cursor_pointer()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(4.5))
+                                                        .bg(hover_mix(
+                                                            gpui::rgba(0x00000000),
+                                                            theme.accent_soft,
+                                                            hp_toggle_diff,
+                                                        ))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.accent_ink)
+                                                        .on_hover(cx.listener(
+                                                            |this, h: &bool, _, cx| {
+                                                                this.set_hover(
+                                                                    "appr:toggle-diff",
+                                                                    *h,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(pa) =
+                                                                    this.pending_approval.as_mut()
+                                                                {
+                                                                    pa.show_all_diff =
+                                                                        !pa.show_all_diff;
+                                                                    cx.notify();
+                                                                }
+                                                            }),
+                                                        )
+                                                        .child(if show_all_diff {
+                                                            text.show_less()
+                                                        } else {
+                                                            text.show_all()
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .child(if has_styled_diff {
+                                        div()
+                                            .id("approval-args-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .max_h(px(260.0))
+                                            .overflow_y_scroll()
+                                            .overflow_x_scroll()
+                                            .child(crate::ui::messages::render_styled_diff_lines(
+                                                &args,
+                                                &theme,
+                                                text,
+                                                diff_line_limit,
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id("approval-args-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.fg)
+                                            .max_h(px(260.0))
+                                            .overflow_y_scroll()
+                                            .overflow_x_scroll()
+                                            .child(args)
+                                            .into_any_element()
+                                    }),
+                            ),
+                    )
+                    .child(actions),
+            )
+            .into_any_element()
+    }
+
+    // ===== Settings section =====
+
+    pub fn render_harness_settings(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text = self.settings.language;
+        let theme = self.theme();
+        let on = self.settings.harness_enabled;
+        let hp_toggle = self.hover_p("set:harness-toggle", HOVER_CONTROL, cx);
+        let hp_add_folder = self.hover_p("set:harness-add", HOVER_CONTROL, cx);
+        let hp_clear_sess = self.hover_p("set:harness-clear-sess", HOVER_CONTROL, cx);
+        let hp_iter_m = self.hover_p("set:harness-iter-m", HOVER_CONTROL, cx);
+        let hp_iter_p = self.hover_p("set:harness-iter-p", HOVER_CONTROL, cx);
+        let hp_to_m = self.hover_p("set:harness-to-m", HOVER_CONTROL, cx);
+        let hp_to_p = self.hover_p("set:harness-to-p", HOVER_CONTROL, cx);
+
+        // Show the raw configured roots — exactly what is persisted and what
+        // `remove_root` matches against — so roots that currently fail to
+        // canonicalize stay visible and removable here.
+        let roots: Vec<String> = self.permission_engine.raw_roots().to_vec();
+        let iterations = self.settings.harness_max_iterations;
+        let shell_timeout = self.settings.shell_timeout_s;
+
+        let mut section = div().flex().flex_col().gap_3().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted)
+                        .child(text.settings_harness().to_string()),
+                )
+                .child(
+                    div()
+                        .id("harness-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .rounded(px(7.0))
+                        .when(theme.contrast, |el| {
+                            el.border(px(1.5)).border_color(if on {
+                                theme.accent
+                            } else {
+                                hover_mix(theme.line, theme.accent, hp_toggle * 0.4)
+                            })
+                        })
+                        .bg(if on {
+                            theme.accent_soft
+                        } else {
+                            hover_mix(theme.bg, theme.surface_2, hp_toggle)
+                        })
+                        .px_3()
+                        .py(px(7.0))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            this.set_hover("set:harness-toggle", *hovered, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_harness(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if on { theme.accent_ink } else { theme.fg })
+                                .child(text.settings_harness_enable().to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .h(px(18.0))
+                                .w(px(34.0))
+                                .rounded_full()
+                                .bg(if on { theme.accent } else { theme.line_strong })
+                                .items_center()
+                                .px(px(2.0))
+                                .when(on, |el| el.justify_end())
+                                .child(div().size(px(14.0)).rounded_full().bg(theme.surface)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted)
+                        .child(text.settings_harness_hint().to_string()),
+                ),
+        );
+
+        if on {
+            // Trusted folders
+            let mut folders = div().flex().flex_col().gap_1();
+            if roots.is_empty() {
+                folders = folders.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted)
+                        .child(text.settings_trusted_folders_empty().to_string()),
+                );
+            } else {
+                for (root_idx, root) in roots.iter().enumerate() {
+                    let path = root.clone();
+                    let active = self.permission_engine.is_root_active(root);
+                    let rm_key = format!("set:harness-rm-folder:{root_idx}");
+                    let hp_rm = self.hover_p(&rm_key, HOVER_CONTROL, cx);
+                    folders = folders.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .rounded(px(7.0))
+                            .when(theme.contrast, |el| {
+                                el.border(px(1.5)).border_color(theme.line)
+                            })
+                            .px_2()
+                            .py(px(5.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(crate::assets::FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(if active { theme.fg } else { theme.muted })
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(root.clone()),
+                                    )
+                                    .when(!active, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_none()
+                                                .px_1()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(with_alpha(theme.danger, 0.12))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.danger)
+                                                .child(text.settings_folder_offline()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("harness-remove-folder", root_idx))
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded(px(5.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hover_mix(
+                                        theme.muted,
+                                        theme.danger,
+                                        0.35 + 0.65 * hp_rm,
+                                    ))
+                                    .bg(hover_mix(
+                                        gpui::rgba(0x00000000),
+                                        theme.danger,
+                                        hp_rm * 0.1,
+                                    ))
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                        this.set_hover(&rm_key, *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.harness_remove_folder(path.clone(), cx);
+                                        }),
+                                    )
+                                    .child(text.settings_remove().to_string()),
+                            ),
+                    );
+                }
+            }
+            let add_label = text.settings_add_folder().to_string();
+            folders = folders.child(
+                div()
+                    .id("harness-add-folder")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .when(theme.contrast, |el| {
+                        el.border(px(1.5)).border_color(theme.accent)
+                    })
+                    .bg(hover_mix(
+                        gpui::rgba(0x00000000),
+                        theme.accent_soft,
+                        hp_add_folder,
+                    ))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.accent_ink)
+                    .py(px(6.0))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.set_hover("set:harness-add", *h, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.harness_add_folder(cx);
+                        }),
+                    )
+                    .child(add_label),
+            );
+
+            section = section
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .child(text.settings_trusted_folders().to_string()),
+                        )
+                        .child(folders),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg)
+                                        .child(text.settings_max_iterations().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(stepper_btn(
+                                            theme,
+                                            "harness-iter-minus",
+                                            "−",
+                                            iterations <= 1,
+                                            hp_iter_m,
+                                            cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("set:harness-iter-m", *h, cx);
+                                            }),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.harness_adjust_iterations(-1, cx);
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.5))
+                                                .w(px(26.0))
+                                                .flex()
+                                                .justify_center()
+                                                .child(iterations.to_string()),
+                                        )
+                                        .child(stepper_btn(
+                                            theme,
+                                            "harness-iter-plus",
+                                            "+",
+                                            iterations >= 50,
+                                            hp_iter_p,
+                                            cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("set:harness-iter-p", *h, cx);
+                                            }),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.harness_adjust_iterations(1, cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg)
+                                        .child(text.settings_shell_timeout().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(stepper_btn(
+                                            theme,
+                                            "harness-timeout-minus",
+                                            "−",
+                                            shell_timeout <= 5,
+                                            hp_to_m,
+                                            cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("set:harness-to-m", *h, cx);
+                                            }),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.harness_adjust_timeout(-5, cx);
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.5))
+                                                .w(px(38.0))
+                                                .flex()
+                                                .justify_center()
+                                                .child(format!("{shell_timeout}s")),
+                                        )
+                                        .child(stepper_btn(
+                                            theme,
+                                            "harness-timeout-plus",
+                                            "+",
+                                            shell_timeout >= 300,
+                                            hp_to_p,
+                                            cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("set:harness-to-p", *h, cx);
+                                            }),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.harness_adjust_timeout(5, cx);
+                                            }),
+                                        )),
+                                ),
+                        ),
+                );
+
+            // Saved persistent & session permission rules (inspect & revoke).
+            let persistent_rules: Vec<(Effect, String, String)> = self
+                .permission_engine
+                .persistent_rules()
+                .iter()
+                .map(|r| (r.effect, r.tool.clone(), r.pattern.clone()))
+                .collect();
+            let session_rules: Vec<(Effect, String, String)> = self
+                .permission_engine
+                .session_rules()
+                .iter()
+                .map(|r| (r.effect, r.tool.clone(), r.pattern.clone()))
+                .collect();
+            let session_count = session_rules.len();
+            if !persistent_rules.is_empty() || session_count > 0 {
+                let has_persistent = !persistent_rules.is_empty();
+                let mut rules_list = div().flex().flex_col().gap_1();
+                for (r_idx, (r_eff, r_tool, r_pat)) in persistent_rules.into_iter().enumerate() {
+                    let rule_key = format!("set:harness-rm-rule:{r_idx}");
+                    let hp_rule = self.hover_p(&rule_key, HOVER_CONTROL, cx);
+                    let eff_color = match r_eff {
+                        Effect::Deny => theme.danger,
+                        Effect::Allow => theme.accent_ink,
+                        Effect::Ask => theme.muted,
+                    };
+                    let eff_bg = match r_eff {
+                        Effect::Deny => with_alpha(theme.danger, 0.12),
+                        Effect::Allow => theme.accent_soft.into(),
+                        Effect::Ask => theme.surface_2.into(),
+                    };
+                    rules_list = rules_list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .rounded(px(6.0))
+                            .when(theme.contrast, |el| {
+                                el.border(px(1.5)).border_color(theme.line)
+                            })
+                            .px_2()
+                            .py(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px_1()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(eff_bg)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(eff_color)
+                                            .child(text.rule_effect_label(r_eff)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.fg)
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(format!("{r_tool}: {r_pat}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("harness-remove-rule", r_idx))
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded(px(5.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hover_mix(
+                                        theme.muted,
+                                        theme.danger,
+                                        0.35 + 0.65 * hp_rule,
+                                    ))
+                                    .bg(hover_mix(
+                                        gpui::rgba(0x00000000),
+                                        theme.danger,
+                                        hp_rule * 0.1,
+                                    ))
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                        this.set_hover(&rule_key, *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.harness_remove_rule(r_idx, cx);
+                                        }),
+                                    )
+                                    .child(text.settings_remove().to_string()),
+                            ),
+                    );
+                }
+                let mut session_list = div().flex().flex_col().gap_1();
+                for (s_idx, (s_eff, s_tool, s_pat)) in session_rules.into_iter().enumerate() {
+                    let rule_key = format!("set:harness-rm-srule:{s_idx}");
+                    let hp_rule = self.hover_p(&rule_key, HOVER_CONTROL, cx);
+                    session_list = session_list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .rounded(px(6.0))
+                            .when(theme.contrast, |el| {
+                                el.border(px(1.5)).border_color(theme.line)
+                            })
+                            .px_2()
+                            .py(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px_1()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.surface_2)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted)
+                                            .child(text.rule_effect_label(s_eff)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.fg)
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(format!("{s_tool}: {s_pat}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("harness-remove-session-rule", s_idx))
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded(px(5.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hover_mix(
+                                        theme.muted,
+                                        theme.danger,
+                                        0.35 + 0.65 * hp_rule,
+                                    ))
+                                    .bg(hover_mix(
+                                        gpui::rgba(0x00000000),
+                                        theme.danger,
+                                        hp_rule * 0.1,
+                                    ))
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                        this.set_hover(&rule_key, *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.harness_remove_session_rule(s_idx, cx);
+                                        }),
+                                    )
+                                    .child(text.settings_remove().to_string()),
+                            ),
+                    );
+                }
+                let rules_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted)
+                                    .child(text.settings_saved_rules().to_string()),
+                            )
+                            .when(session_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("harness-clear-session-rules")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(5.0))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.accent_ink)
+                                        .bg(hover_mix(
+                                            gpui::rgba(0x00000000),
+                                            theme.accent_soft,
+                                            hp_clear_sess,
+                                        ))
+                                        .cursor_pointer()
+                                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                            this.set_hover("set:harness-clear-sess", *h, cx);
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.harness_clear_session_rules(cx);
+                                            }),
+                                        )
+                                        .child(text.settings_clear_session(session_count)),
+                                )
+                            }),
+                    )
+                    .when(has_persistent, |el| el.child(rules_list))
+                    .when(session_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .child(text.settings_session_rules()),
+                        )
+                        .child(session_list)
+                    });
+                section = section.child(rules_box);
+            }
+        }
+
+        section.into_any_element()
+    }
+}
+
+/// Small +/- stepper button for settings rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stepper_btn<H, V>(
+    theme: crate::theme::UtterTheme,
+    id: &'static str,
+    label: &'static str,
+    disabled: bool,
+    hp: f32,
+    on_hover: V,
+    handler: H,
+) -> impl IntoElement
+where
+    H: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    V: Fn(&bool, &mut Window, &mut App) + 'static,
+{
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.0))
+        .rounded(px(5.0))
+        .when(theme.contrast, |el| {
+            el.border(px(1.5)).border_color(if disabled {
+                theme.line
+            } else {
+                hover_mix(theme.line_strong, theme.accent, hp * 0.7)
+            })
+        })
+        .bg(if disabled {
+            theme.bg
+        } else {
+            hover_mix(theme.bg, theme.surface_2, hp)
+        })
+        .text_size(px(11.5))
+        .text_color(if disabled { theme.muted } else { theme.fg })
+        .opacity(if disabled { 0.45 } else { 1.0 })
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .on_hover(on_hover)
+                .on_mouse_down(MouseButton::Left, handler)
+        })
+        .child(label.to_string())
+}
+
+/// Appends synthetic `"cancelled by user"` `Role::Tool` replies for any
+/// unexecuted calls so OpenAI-compatible APIs never fail with orphaned `tool_calls`.
+fn tool_reply_ids(messages: &[Message], assistant_pos: usize) -> HashSet<String> {
+    messages
+        .iter()
+        .skip(assistant_pos.saturating_add(1))
+        .filter(|message| message.role == Role::Tool)
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub(super) fn append_cancelled_tool_results(
+    app: &mut UtterApp,
+    chat_id: &str,
+    remaining: &[crate::models::ToolCallData],
+    assistant_pos: usize,
+) {
+    let Some(chat) = app.chat_mut(chat_id) else {
+        return;
+    };
+    let mut answered = tool_reply_ids(&chat.messages, assistant_pos);
+    for call in remaining {
+        let id = call.id.trim();
+        if id.is_empty() || !answered.insert(id.to_string()) {
+            continue;
+        }
+        chat.messages.push(Message {
+            id: Uuid::new_v4().to_string(),
+            role: Role::Tool,
+            content: Language::English.harness_cancelled().to_string(),
+            error: Some(true),
+            interruption: None,
+            notice: Some(Notice::ToolCancelled),
+            thinking: None,
+            thought_ms: None,
+            work_ms: None,
+            model: None,
+            usage: None,
+            tokens_per_second: None,
+            attachments: Vec::new(),
+            suggestion: None,
+            tool_calls: None,
+            // Keep the original ID byte-for-byte for UI card pairing; the
+            // trimmed form is used only for dedupe and wire normalization.
+            tool_call_id: Some(call.id.clone()),
+            tool_info: Some(ToolInfo {
+                name: call.name.clone(),
+                args: call.arguments.chars().take(120).collect(),
+                running: false,
+                is_error: true,
+                summary: Some(Language::English.harness_cancelled().to_string()),
+                diff: None,
+                duration_ms: Some(0),
+                target_path: None,
+                backup_path: None,
+                post_write_hash: None,
+                restored: false,
+            }),
+        });
+    }
+    chat.updated_at = chrono::Utc::now().timestamp_millis();
+}
+
+/// Full, untruncated preview for the approval modal (never silently hides command tails
+/// or file-write payloads from the approving user). `requested_timeout_s` is the
+/// model-requested `timeout_s` (already clamped to 1..=300); the preview shows the
+/// timeout the tool will actually run with, not the raw request.
+fn format_approval_preview(
+    text: Language,
+    tool: &str,
+    args: &Value,
+    requested_timeout_s: Option<u64>,
+    default_timeout_s: u64,
+) -> String {
+    let get = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+    match tool {
+        "bash" => {
+            let cmd = get("command").unwrap_or_default();
+            let mut out = cmd;
+            if let Some(cwd) = get("cwd").filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("\n[cwd: {cwd}]"));
+            }
+            let effective_timeout = requested_timeout_s.unwrap_or(default_timeout_s);
+            let timeout = term!(text, "approval.timeout_label", "timeout");
+            out.push_str(&format!(" [{timeout}: {effective_timeout}s]"));
+            out
+        }
+        "edit" => {
+            let path = get("path").unwrap_or_default();
+            let old = get("old_string").unwrap_or_default();
+            let new = get("new_string").unwrap_or_default();
+            let scope = text.edit_scope(
+                args.get("replace_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            if let Some(diff) = crate::harness::fs_write::preview_unified_diff(&path, &old, &new) {
+                return format!("{scope}\n{diff}");
+            }
+            format!("{scope}\n{path}\n--- old_string ---\n{old}\n+++ new_string +++\n{new}")
+        }
+        "write_file" => {
+            let path = get("path").unwrap_or_default();
+            let content = get("content").unwrap_or_default();
+            let meta = text.lines_and_bytes(content.lines().count(), content.len());
+            let target = std::path::Path::new(&path);
+            if let Ok(existing_meta) = std::fs::symlink_metadata(target)
+                && existing_meta.is_file()
+                && existing_meta.len() <= 256 * 1024
+                && let Ok(old) = std::fs::read_to_string(target)
+                && let Some(diff) =
+                    crate::harness::fs_write::preview_unified_diff(&path, &old, &content)
+            {
+                return format!("Overwrite {path} {meta}\n{diff}");
+            }
+            format!("{path} {meta}\n---\n{content}")
+        }
+        _ => summarize_args(tool, args),
+    }
+}
+
+/// Human-readable single-line summary of tool arguments for cards.
+pub fn summarize_args(tool: &str, args: &Value) -> String {
+    let get = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let root = || Language::English.root_label().to_string();
+    match tool {
+        "read_file" => get("path").unwrap_or_default(),
+        "list_dir" => get("path").unwrap_or_else(root),
+        "glob" => format!(
+            "{} in {}",
+            get("pattern").unwrap_or_default(),
+            get("path").unwrap_or_else(root)
+        ),
+        "grep" => format!(
+            "/{}/ {}",
+            get("pattern").unwrap_or_default(),
+            get("path").unwrap_or_else(root)
+        ),
+        "write_file" => get("path").unwrap_or_default(),
+        "edit" => get("path").unwrap_or_default(),
+        "bash" => {
+            let cmd = get("command").unwrap_or_default();
+            let count = cmd.chars().count();
+            if count > 120 {
+                let short: String = cmd.chars().take(120).collect();
+                format!(
+                    "{short}… {}",
+                    Language::English.more_chars_paren(count - 120)
+                )
+            } else {
+                cmd
+            }
+        }
+        _ => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(obj) = args.as_object() {
+                for (k, v) in obj.iter().take(4) {
+                    // Cap every rendered value like the `bash` arm: a
+                    // malformed/hallucinated call can carry a ~4 MiB argument
+                    // string, and the summary is persisted into `tool_info`
+                    // (included in every chat export).
+                    let rendered = match v {
+                        Value::String(sv) => sv.clone(),
+                        other => other.to_string(),
+                    };
+                    let count = rendered.chars().count();
+                    let rendered = if count > 120 {
+                        let short: String = rendered.chars().take(120).collect();
+                        format!(
+                            "{short}… {}",
+                            Language::English.more_chars_paren(count - 120)
+                        )
+                    } else {
+                        rendered
+                    };
+                    parts.push(format!("{k}={rendered}"));
+                }
+            }
+            parts.join(" ")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_approval_preview, tool_reply_ids};
+    use crate::app_text::Language;
+    use crate::models::Message;
+    use serde_json::json;
+
+    #[test]
+    fn cancelled_reply_dedupe_scans_the_whole_originating_turn() {
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            {"id":"a","role":"assistant","content":""},
+            {"id":"t1","role":"tool","content":"done","toolCallId":"c1"},
+            {"id":"later","role":"assistant","content":"text"},
+            {"id":"t2","role":"tool","content":"done","toolCallId":"c2"}
+        ]))
+        .unwrap();
+        let ids = tool_reply_ids(&messages, 0);
+        assert!(ids.contains("c1") && ids.contains("c2"));
+        let later = tool_reply_ids(&messages, 2);
+        assert!(!later.contains("c1") && later.contains("c2"));
+    }
+
+    #[test]
+    fn approval_shows_entire_payload_and_replace_scope() {
+        let payload = format!("{}END", "long line\n".repeat(2500));
+        let write_args = json!({"path":"work file.txt","content":payload});
+        let edit_args = json!({
+            "path": "work file.txt",
+            "old_string": "old",
+            "new_string": payload,
+            "replace_all": true,
+        });
+        for language in [Language::English, Language::DevTerms] {
+            let write = format_approval_preview(language, "write_file", &write_args, None, 30);
+            assert!(write.starts_with("work file.txt ") && write.ends_with(&payload));
+            let edit = format_approval_preview(language, "edit", &edit_args, None, 30);
+            assert!(edit.starts_with(language.edit_scope(true)));
+            assert!(edit.contains("work file.txt") && edit.contains("END"));
+        }
+    }
+}

@@ -1,0 +1,2173 @@
+use crate::app_text::Language;
+use crate::models::{Conversation, ExportBundle, PersistedState, Role, Settings};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::sync::{Condvar, LazyLock, Mutex};
+
+// The lock also pins credential access for the lifetime of the loaded profile.
+static SAVE_LOCK: Mutex<SecretAccess> = Mutex::new(SecretAccess::Ready);
+static WINDOW_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_WRITTEN_GEN: AtomicU64 = AtomicU64::new(0);
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+// A weak reference identifies the exact version on disk. Arc::make_mut
+// disassociates it on edit, even when a timestamp and text length stay equal.
+static SAVED_CHATS: LazyLock<Mutex<HashMap<String, Weak<Conversation>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MANAGED_FILES: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_save_failure() -> bool {
+    SAVE_FAILED.swap(false, Ordering::Relaxed)
+}
+
+/// Marks a non-state writer failure for the app's existing error toast.
+pub fn flag_save_failure() {
+    SAVE_FAILED.store(true, Ordering::Relaxed);
+}
+
+#[derive(Debug)]
+pub enum ProfileLockError {
+    AlreadyLocked,
+    AccessDenied {
+        step: &'static str,
+        source: std::io::Error,
+    },
+    Io {
+        step: &'static str,
+        source: std::io::Error,
+    },
+}
+
+impl ProfileLockError {
+    pub(crate) fn from_io(step: &'static str, source: std::io::Error) -> Self {
+        if source.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::AccessDenied { step, source }
+        } else {
+            Self::Io { step, source }
+        }
+    }
+}
+
+impl std::fmt::Display for ProfileLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyLocked => f.write_str("profile.lock is already held by another instance"),
+            Self::AccessDenied { step, source } | Self::Io { step, source } => {
+                write!(f, "{step}: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProfileLockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AlreadyLocked => None,
+            Self::AccessDenied { source, .. } | Self::Io { source, .. } => Some(source),
+        }
+    }
+}
+
+pub fn lock_profile(dir: &Path) -> std::result::Result<fs::File, ProfileLockError> {
+    fs::create_dir_all(dir).map_err(|e| ProfileLockError::from_io("create profile folder", e))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("profile.lock"))
+        .map_err(|e| ProfileLockError::from_io("open profile.lock", e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(ProfileLockError::AlreadyLocked),
+        Err(fs::TryLockError::Error(e)) => Err(ProfileLockError::from_io("lock profile.lock", e)),
+    }
+}
+
+/// Dedicated ordered writer with a coalescing pending slot + monotonic generation:
+/// rapid `persist()` calls collapse into the newest snapshot, and an older snapshot
+/// can NEVER overwrite a newer one (even across `save_state_now` at shutdown).
+struct PendingSaveState {
+    next: Option<(u64, PersistedState)>,
+    shutdown: bool,
+}
+
+type PendingSaveSlot = (Mutex<PendingSaveState>, Condvar);
+
+static PENDING_SAVE: LazyLock<PendingSaveSlot> = LazyLock::new(|| {
+    (
+        Mutex::new(PendingSaveState {
+            next: None,
+            shutdown: false,
+        }),
+        Condvar::new(),
+    )
+});
+
+static LATEST_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static WRITER_THREAD: LazyLock<Mutex<Option<std::thread::JoinHandle<()>>>> = LazyLock::new(|| {
+    let handle = std::thread::Builder::new()
+        .name("utter-state-writer".to_string())
+        .spawn(|| {
+            let (lock, cvar) = &*PENDING_SAVE;
+            loop {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.next.is_none() && !guard.shutdown {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                let Some((rev, state)) = guard.next.take() else {
+                    if guard.shutdown {
+                        break;
+                    }
+                    continue;
+                };
+                drop(guard);
+                if let Err(e) = save_state_with_gen(&state, rev) {
+                    SAVE_FAILED.store(true, Ordering::Relaxed);
+                    eprintln!("[utter] state save failed: {e:#}");
+                }
+            }
+        })
+        .expect("spawn state writer thread");
+    Mutex::new(Some(handle))
+});
+
+/// Queues a full-state write on the ordered writer thread (coalescing).
+pub fn save_state_ordered(state: PersistedState) {
+    LazyLock::force(&WRITER_THREAD);
+    let rev = SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let (lock, cvar) = &*PENDING_SAVE;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.shutdown {
+        guard.next = Some((rev, state));
+        cvar.notify_one();
+    }
+}
+
+/// Discards any queued snapshot and advances the monotonic generation before
+/// writing `state` synchronously — guarantees an in-flight writer thread can
+/// never clobber the final shutdown snapshot, even if the sync write fails.
+pub fn save_state_now(state: &PersistedState) -> Result<()> {
+    LazyLock::force(&WRITER_THREAD);
+    let rev = SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    LATEST_SYNC_GEN.fetch_max(rev, Ordering::SeqCst);
+    let (lock, _) = &*PENDING_SAVE;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.next = None;
+    drop(guard);
+    save_state_with_gen(state, rev)
+}
+
+/// Joins the background state writer before the OS profile lock is released.
+pub fn shutdown_writer() {
+    let (lock, cvar) = &*PENDING_SAVE;
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        guard.next = None;
+    }
+    cvar.notify_all();
+    if let Some(handle) = WRITER_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = handle.join();
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSecrets {
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    abl_api_key: String,
+    #[serde(default)]
+    api_origin: Option<String>,
+    #[serde(default)]
+    abl_origin: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::chatgpt_auth::ChatGptAuth::is_empty"
+    )]
+    chatgpt_auth: crate::chatgpt_auth::ChatGptAuth,
+}
+
+/// Tracks the last persisted `StoredSecrets` for a given path so routine
+/// `persist()` calls (tab switch, rename, message send) skip redundant Windows
+/// DPAPI encryption and `fsync` when credentials did not change.
+static LAST_WRITTEN_SECRETS: LazyLock<Mutex<Option<(PathBuf, StoredSecrets)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[derive(Clone)]
+enum SecretAccess {
+    Ready,
+    Migrating,
+    // Only credentials and origins from the original state, never session edits.
+    Unavailable(Option<Box<StoredSecrets>>),
+}
+
+impl From<&Settings> for StoredSecrets {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            api_key: settings.api_key.clone(),
+            abl_api_key: settings.abl_api_key.clone(),
+            api_origin: settings.api_origin.clone(),
+            abl_origin: settings.abl_origin.clone(),
+            chatgpt_auth: settings.chatgpt_auth.clone(),
+        }
+    }
+}
+
+impl StoredSecrets {
+    fn is_empty(&self) -> bool {
+        self.api_key.is_empty() && self.abl_api_key.is_empty() && self.chatgpt_auth.is_empty()
+    }
+}
+
+fn legacy_origins(settings: &Settings) -> (String, String) {
+    let origin = |base: &str, default: &str| {
+        // An invalid stored URL must remain unbound. An empty origin cannot
+        // match any provider, whereas None means "infer on first migration".
+        crate::models::provider_origin(if base.trim().is_empty() {
+            default
+        } else {
+            base
+        })
+        .unwrap_or_default()
+    };
+    (
+        origin(&settings.api_base_url, crate::models::DEFAULT_API_BASE_URL),
+        origin(
+            &settings.abl_api_base_url,
+            crate::models::DEFAULT_ABL_API_BASE_URL,
+        ),
+    )
+}
+
+// Manual Debug: secrets must stay redacted even if a future call site logs the
+// struct (the derived impl would print raw API keys).
+impl std::fmt::Debug for StoredSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |s: &str| {
+            if s.is_empty() {
+                "unset"
+            } else {
+                "set(redacted)"
+            }
+        };
+        f.debug_struct("StoredSecrets")
+            .field("api_key", &redact(&self.api_key))
+            .field("abl_api_key", &redact(&self.abl_api_key))
+            .field("chatgpt_auth", &self.chatgpt_auth)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBoundsState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("UTTER_STATE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let base = dirs::data_local_dir()
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Utter-Harness")
+}
+
+pub fn state_path() -> PathBuf {
+    data_dir().join("state.json")
+}
+
+pub fn conversations_dir() -> PathBuf {
+    data_dir().join("conversations")
+}
+
+pub fn secrets_path() -> PathBuf {
+    data_dir().join("secrets.json")
+}
+
+fn pending_secrets_path() -> PathBuf {
+    data_dir().join("secrets.pending.json")
+}
+
+pub fn window_bounds_path() -> PathBuf {
+    data_dir().join("window.json")
+}
+
+pub(crate) fn sanitize_chat_id(id: &str) -> String {
+    // Keep normal UUIDs stable. The reserved prefix cannot collide with a
+    // literal id, even on case-insensitive filesystems.
+    if !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && !crate::harness::executor::is_windows_reserved_name(id)
+    {
+        return id.to_owned();
+    }
+    use sha2::{Digest, Sha256};
+    format!("~{:x}", Sha256::digest(id.as_bytes()))
+}
+
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    atomic_write_with(path, |file| Ok(file.write_all(content)?))
+}
+
+fn atomic_write_with(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
+    }
+    let tmp = path.with_file_name(format!(".utter-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        // Replacement must not make private credentials or exported chats world-readable.
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("create temp {}", tmp.display()))?;
+    let write_res = write(&mut file).and_then(|()| Ok(file.sync_all()?));
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write temp {}", tmp.display()));
+    }
+
+    // Brief retry on Windows AV/indexer transient locks.
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    // A copy could truncate a valid destination on a failed replacement.
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.expect("rename attempted")).with_context(|| format!("replace {}", path.display()))
+}
+
+fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let ts = Utc::now().timestamp_millis();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let bak = path.with_file_name(format!("{stem}.corrupt-{ts}-{seq}.bak"));
+    fs::copy(path, &bak).ok()?;
+    Some(bak)
+}
+
+/// Moves a duplicate conversation out of the active `*.json` namespace. If
+/// the rename is blocked (for example by an AV lock), make a copy in backups
+/// and leave the original unmanaged; the save path will never prune it.
+fn quarantine_conversation_file(path: &Path) -> Option<PathBuf> {
+    preserve_file_with_tag(path, "duplicate")
+}
+
+fn preserve_file_with_tag(path: &Path, tag: &str) -> Option<PathBuf> {
+    let ts = Utc::now().timestamp_millis();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("conversation.json");
+    let bak = path.with_file_name(format!("{stem}.{tag}-{ts}-{seq}.bak"));
+    if fs::rename(path, &bak).is_ok() {
+        return Some(bak);
+    }
+    let dir = data_dir().join("backups");
+    fs::create_dir_all(&dir).ok()?;
+    let copy = dir.join(format!("{tag}-{ts}-{seq}.json"));
+    fs::copy(path, &copy).ok()?;
+    Some(copy)
+}
+
+#[cfg(windows)]
+fn dpapi(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len().try_into()?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: DPAPI only reads the input for this call. A successful call
+    // returns an owned buffer which must be released with LocalFree.
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        anyhow::ensure!(!output.pbData.is_null(), "empty DPAPI result");
+        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Ok(bytes)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+struct ProtectedSecrets {
+    dpapi: Vec<u8>,
+}
+
+fn encode_secrets(sec: &StoredSecrets) -> Result<Vec<u8>> {
+    let raw = serde_json::to_vec(sec)?;
+    #[cfg(windows)]
+    let raw = serde_json::to_vec(&ProtectedSecrets {
+        dpapi: dpapi(&raw, true)?,
+    })?;
+    Ok(raw)
+}
+
+fn load_secrets(path: &Path) -> Result<Option<StoredSecrets>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling link is not an absent file we can safely replace.
+            match path.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                _ => return Err(e.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    let value = if value.get("dpapi").is_some() {
+        #[cfg(windows)]
+        {
+            let protected: ProtectedSecrets = serde_json::from_value(value)?;
+            serde_json::from_slice(&dpapi(&protected.dpapi, false)?)?
+        }
+        #[cfg(not(windows))]
+        anyhow::bail!("Windows credentials cannot be decrypted here");
+    } else {
+        value
+    };
+    anyhow::ensure!(
+        ["apiKey", "ablApiKey", "chatgptAuth"]
+            .iter()
+            .any(|k| value.get(k).is_some()),
+        "unknown credential format"
+    );
+    Ok(Some(serde_json::from_value(value)?))
+}
+
+pub fn load_window_bounds() -> Option<WindowBoundsState> {
+    let raw = fs::read_to_string(window_bounds_path()).ok()?;
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let b = serde_json::from_str::<WindowBoundsState>(clean).ok()?;
+    if b.width.is_finite()
+        && b.height.is_finite()
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && b.width >= 640.0
+        && b.height >= 420.0
+        && b.width <= 16_384.0
+        && b.height <= 16_384.0
+    {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+pub fn save_window_bounds(bounds: WindowBoundsState) -> Result<()> {
+    let _guard = WINDOW_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let json = serde_json::to_vec_pretty(&bounds)?;
+    atomic_write(&window_bounds_path(), &json)
+}
+
+#[derive(Debug)]
+enum StorageWarning {
+    CorruptState {
+        backup: Option<String>,
+    },
+    StateRead {
+        error: String,
+        backup: Option<String>,
+    },
+    LegacyBackup {
+        error: String,
+    },
+    Duplicates {
+        count: usize,
+    },
+    UnreadableChats,
+    CorruptChats {
+        count: usize,
+    },
+    PendingSecrets {
+        error: String,
+    },
+    CredentialsUnavailable,
+}
+
+#[derive(Debug)]
+pub struct StorageWarnings(Vec<StorageWarning>);
+
+impl StorageWarnings {
+    pub fn message(&self, language: Language) -> String {
+        self.0
+            .iter()
+            .map(|warning| match warning {
+                StorageWarning::CorruptState { backup } => {
+                    language.storage_corrupt_state(backup.as_deref())
+                }
+                StorageWarning::StateRead { error, backup } => {
+                    language.storage_state_read(error, backup.as_deref())
+                }
+                StorageWarning::LegacyBackup { error } => language.storage_legacy_backup(error),
+                StorageWarning::Duplicates { count } => language.storage_duplicates(*count),
+                StorageWarning::UnreadableChats => language.unreadable_chat().to_owned(),
+                StorageWarning::CorruptChats { count } => language.storage_corrupt_chats(*count),
+                StorageWarning::PendingSecrets { error } => language.storage_pending_secrets(error),
+                StorageWarning::CredentialsUnavailable => {
+                    language.credentials_unavailable().to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+#[allow(dead_code)]
+pub fn load_state() -> PersistedState {
+    load_state_with_warning().0
+}
+
+pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
+    let mut access = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = state_path();
+    let mut warnings: Vec<StorageWarning> = Vec::new();
+
+    // Parse a successfully-read state.json body, backing up + warning on corruption.
+    let parse_state = |raw: String, warnings: &mut Vec<StorageWarning>| -> PersistedState {
+        let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        match serde_json::from_str::<PersistedState>(clean) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let backup = backup_corrupt_file(&path).map(|bak| {
+                    bak.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("backup")
+                        .to_owned()
+                });
+                warnings.push(StorageWarning::CorruptState { backup });
+                PersistedState::default()
+            }
+        }
+    };
+
+    let mut state = match fs::read_to_string(&path) {
+        Ok(raw) => parse_state(raw, &mut warnings),
+        Err(e) => {
+            // `NotFound` is a fresh install. Any other read failure (AV /
+            // indexer sharing violation, permissions, transient I/O) must NOT
+            // load defaults silently: the next persist would overwrite the
+            // user's settings with them. Retry briefly, then preserve the
+            // unreadable file via rename before falling back.
+            if e.kind() == std::io::ErrorKind::NotFound {
+                PersistedState::default()
+            } else {
+                let mut last_err = e;
+                let mut recovered: Option<PersistedState> = None;
+                for _ in 0..5 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    match fs::read_to_string(&path) {
+                        Ok(raw) => {
+                            recovered = Some(parse_state(raw, &mut warnings));
+                            break;
+                        }
+                        Err(retry_err) => last_err = retry_err,
+                    }
+                }
+                match recovered {
+                    Some(parsed) => parsed,
+                    None => {
+                        // Rename so the unreadable original is preserved (a
+                        // plain default-load would let the next persist
+                        // destroy it); a fresh state.json is written in its place.
+                        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                        let bak = path.with_extension(format!("json.read-error-{ts}.bak"));
+                        let preserved = fs::rename(&path, &bak).is_ok();
+                        let backup = preserved.then(|| {
+                            bak.file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("backup")
+                                .to_owned()
+                        });
+                        warnings.push(StorageWarning::StateRead {
+                            error: last_err.to_string(),
+                            backup,
+                        });
+                        PersistedState::default()
+                    }
+                }
+            }
+        }
+    };
+
+    // Load split per-conversation files from conversations/ (merges with any legacy inline chats)
+    let mut managed = MANAGED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    managed.clear();
+    let mut saved = SAVED_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    saved.clear();
+    *LAST_WRITTEN_SECRETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+
+    // Legacy inline duplicates, stale running tool flags, and pre-migration
+    // backups must run even when `conversations/` does not exist yet.
+    let mut inline_ids = HashSet::new();
+    let mut inline_duplicates = 0usize;
+    for conv in &mut state.conversations {
+        if conv.id.trim().is_empty() {
+            continue;
+        }
+        if !inline_ids.insert(conv.id.clone()) {
+            let recovered = format!("{}-recovered-{}", conv.id, uuid::Uuid::new_v4().simple());
+            Arc::make_mut(conv).id = recovered;
+            inline_duplicates += 1;
+        }
+        if conv
+            .messages
+            .iter()
+            .any(|m| m.tool_info.as_ref().is_some_and(|i| i.running))
+        {
+            for m in &mut Arc::make_mut(conv).messages {
+                if let Some(info) = m.tool_info.as_mut()
+                    && info.running
+                {
+                    info.running = false;
+                }
+            }
+        }
+    }
+    let inline_snapshot: Vec<Arc<Conversation>> = state.conversations.to_vec();
+    if !inline_snapshot.is_empty()
+        && let Err(error) = backup_conversations_before_import(&inline_snapshot)
+    {
+        // Fail closed: keep every legacy record under a fresh ID so a
+        // same-ID file cannot replace the only remaining copy.
+        for conv in &mut state.conversations {
+            let recovered = format!("{}-recovered-{}", conv.id, uuid::Uuid::new_v4().simple());
+            Arc::make_mut(conv).id = recovered;
+        }
+        warnings.push(StorageWarning::LegacyBackup {
+            error: format!("{error:#}"),
+        });
+    }
+    let mut by_id: HashMap<String, Arc<Conversation>> = state
+        .conversations
+        .drain(..)
+        .filter(|c| !c.id.trim().is_empty())
+        .map(|c| (c.id.clone(), c))
+        .collect();
+    let mut file_ids: HashMap<String, String> = HashMap::new();
+    let mut winner_files: HashMap<String, String> = HashMap::new();
+    let mut duplicate_ids: HashSet<String> = HashSet::new();
+    let mut corrupt_chats = 0usize;
+    let mut unreadable = false;
+
+    let conv_dir = conversations_dir();
+    if let Ok(entries) = fs::read_dir(&conv_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string());
+            match fs::read_to_string(&p) {
+                Ok(raw) => {
+                    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+                    match serde_json::from_str::<Conversation>(clean) {
+                        Ok(mut conv) if !conv.id.trim().is_empty() => {
+                            // Clear any stale `running: true` tool cards left by a prior crash.
+                            for m in &mut conv.messages {
+                                if let Some(info) = m.tool_info.as_mut()
+                                    && info.running
+                                {
+                                    info.running = false;
+                                }
+                            }
+                            let duplicate = by_id.contains_key(&conv.id);
+                            if duplicate {
+                                duplicate_ids.insert(conv.id.clone());
+                            }
+                            if let Some(name) = fname.clone() {
+                                file_ids.insert(name, conv.id.clone());
+                            }
+                            let replace = by_id
+                                .get(&conv.id)
+                                .is_none_or(|prev| conv.updated_at >= prev.updated_at);
+                            if replace {
+                                if let Some(name) = fname.clone() {
+                                    managed.insert(name.clone());
+                                    winner_files.insert(conv.id.clone(), name);
+                                }
+                                let conv = Arc::new(conv);
+                                // A previous duplicate may have seeded this
+                                // weak ref; never leave it pointing at a file
+                                // that is about to be quarantined.
+                                saved.remove(&conv.id);
+                                if p == conv_dir
+                                    .join(format!("{}.json", sanitize_chat_id(&conv.id)))
+                                {
+                                    saved.insert(conv.id.clone(), Arc::downgrade(&conv));
+                                }
+                                by_id.insert(conv.id.clone(), conv);
+                            }
+                        }
+                        _ => {
+                            corrupt_chats += 1;
+                            if backup_corrupt_file(&p).is_some()
+                                && let Some(name) = fname
+                            {
+                                managed.insert(name);
+                            }
+                        }
+                    }
+                }
+                Err(_) => unreadable = true,
+            }
+        }
+
+        // A duplicate loser must never become eligible for pruning merely
+        // because the winner has the same conversation ID. Quarantine it;
+        // if the OS refuses, leaving it unmanaged is deliberately fail-safe.
+        for (name, id) in &file_ids {
+            if duplicate_ids.contains(id) && winner_files.get(id) != Some(name) {
+                managed.remove(name);
+                if quarantine_conversation_file(&conv_dir.join(name)).is_none() {
+                    unreadable = true;
+                }
+            }
+        }
+    }
+
+    if inline_duplicates > 0 || !duplicate_ids.is_empty() {
+        warnings.push(StorageWarning::Duplicates {
+            count: inline_duplicates + duplicate_ids.len(),
+        });
+    }
+    if unreadable {
+        warnings.push(StorageWarning::UnreadableChats);
+    }
+    if corrupt_chats > 0 {
+        warnings.push(StorageWarning::CorruptChats {
+            count: corrupt_chats,
+        });
+    }
+
+    let mut merged: Vec<Arc<Conversation>> = by_id.into_values().collect();
+    merged.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+    state.conversations = merged;
+
+    let settings = &mut state.settings;
+    let primary = load_secrets(&secrets_path());
+    let pending_path = pending_secrets_path();
+    let pending = match load_secrets(&pending_path) {
+        Err(error) => {
+            // A damaged or temporarily unreadable pending migration must not
+            // permanently block every later save. Preserve it under a backup
+            // name first; if preservation fails, the original error remains
+            // fail-closed and no credential file is overwritten.
+            if preserve_file_with_tag(&pending_path, "read-error").is_some() {
+                warnings.push(StorageWarning::PendingSecrets {
+                    error: format!("{error:#}"),
+                });
+            }
+            Err(error)
+        }
+        Ok(value) => Ok(value),
+    };
+    let (api_origin, abl_origin) = legacy_origins(settings);
+    *access = if primary.is_err() || pending.is_err() {
+        settings.secrets_unavailable = true;
+        warnings.push(StorageWarning::CredentialsUnavailable);
+        // If the primary store is inaccessible, a lightweight save must not
+        // discard inline credentials or bind old keys to an edited endpoint.
+        let original = (!matches!(pending, Ok(Some(_)))).then(|| {
+            Box::new(StoredSecrets {
+                api_origin: Some(api_origin.clone()),
+                abl_origin: Some(abl_origin.clone()),
+                ..StoredSecrets::from(&*settings)
+            })
+        });
+        SecretAccess::Unavailable(original)
+    } else if matches!(pending, Ok(Some(_))) {
+        SecretAccess::Migrating
+    } else {
+        SecretAccess::Ready
+    };
+
+    // Inline legacy keys take precedence, followed by any interrupted migration.
+    // Explicit bindings in the primary store always beat inferred origins.
+    for sec in [pending, primary]
+        .into_iter()
+        .filter_map(Result::ok)
+        .flatten()
+    {
+        if settings.api_key.is_empty() {
+            settings.api_key = sec.api_key;
+            settings.api_origin = sec.api_origin.or(settings.api_origin.take());
+        }
+        if settings.abl_api_key.is_empty() {
+            settings.abl_api_key = sec.abl_api_key;
+            settings.abl_origin = sec.abl_origin.or(settings.abl_origin.take());
+        }
+        if settings.chatgpt_auth.is_empty() && !sec.chatgpt_auth.is_empty() {
+            settings.chatgpt_auth = sec.chatgpt_auth;
+        }
+    }
+    if settings.provider_mode.is_none() && state.intro_seen && !settings.chatgpt_auth.is_signed_in()
+    {
+        // Existing profiles upgrading from API-key-only versions keep API-key mode.
+        settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
+    }
+    if !settings.api_key.is_empty() && settings.api_origin.is_none() {
+        settings.api_origin = Some(api_origin);
+    }
+    if !settings.abl_api_key.is_empty() && settings.abl_origin.is_none() {
+        settings.abl_origin = Some(abl_origin);
+    }
+
+    let warning = (!warnings.is_empty()).then_some(StorageWarnings(warnings));
+    (state, warning)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LightState<'a> {
+    conversations: [Conversation; 0],
+    active_id: &'a Option<String>,
+    settings: Settings,
+    theme: crate::theme::ThemeMode,
+    sidebar_collapsed: bool,
+    intro_seen: bool,
+    #[serde(default)]
+    open_tabs: &'a Vec<String>,
+}
+
+#[allow(dead_code)]
+pub fn save_state(state: &PersistedState) -> Result<()> {
+    let rev = SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    save_state_with_gen(state, rev)
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        res => Ok(res?),
+    }
+}
+
+#[derive(Default)]
+struct FileTransaction {
+    originals: Vec<(PathBuf, Option<Vec<u8>>)>,
+    seen: HashSet<PathBuf>,
+}
+
+impl FileTransaction {
+    fn capture(&mut self, path: &Path) -> Result<()> {
+        if self.seen.contains(path) {
+            return Ok(());
+        }
+        // A symlink or directory is never a safe file to replace or roll back.
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            anyhow::ensure!(metadata.is_file(), "not a regular file: {}", path.display());
+        }
+        let original = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| format!("read before save {}", path.display()));
+            }
+        };
+        self.seen.insert(path.to_path_buf());
+        self.originals.push((path.to_path_buf(), original));
+        Ok(())
+    }
+
+    fn write(&mut self, path: &Path, content: &[u8]) -> Result<()> {
+        self.capture(path)?;
+        atomic_write(path, content)
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        self.capture(path)?;
+        remove_if_present(path)
+    }
+
+    fn rollback(&self) -> Result<()> {
+        let mut first_error = None;
+        for (path, original) in self.originals.iter().rev() {
+            let result = match original {
+                Some(bytes) => atomic_write(path, bytes),
+                None => remove_if_present(path),
+            };
+            if let Err(e) = result
+                && first_error.is_none()
+            {
+                first_error = Some(e.context(format!("roll back {}", path.display())));
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn conversation_file_key(name: &str) -> String {
+    name.to_lowercase()
+}
+
+#[cfg(not(windows))]
+fn conversation_file_key(name: &str) -> String {
+    name.to_string()
+}
+
+fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
+    let mut access = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Never let an older queued snapshot overwrite a newer write (e.g. shutdown),
+    // even if a synchronous shutdown save failed transiently.
+    if rev < LAST_WRITTEN_GEN.load(Ordering::SeqCst) || rev < LATEST_SYNC_GEN.load(Ordering::SeqCst)
+    {
+        return Ok(());
+    }
+    let dir = data_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("create dir {}", dir.display()))?;
+    let conv_dir = conversations_dir();
+    fs::create_dir_all(&conv_dir).with_context(|| format!("create dir {}", conv_dir.display()))?;
+
+    let mut managed = MANAGED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut saved = SAVED_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    // Work on copies so a failed multi-file save cannot corrupt the load/save
+    // bookkeeping even when the filesystem rollback itself needs a retry.
+    let mut next_managed = managed.clone();
+    let mut next_saved = saved.clone();
+    let mut next_access = access.clone();
+    let mut next_written_secrets: Option<(PathBuf, StoredSecrets)> = None;
+    let mut transaction = FileTransaction::default();
+
+    let result = (|| -> Result<()> {
+        // Validate the complete snapshot before touching any file. In
+        // particular, a duplicate late in the vector must not leave earlier
+        // conversations written and the rest of the save partially applied.
+        let mut live_names = HashSet::with_capacity(state.conversations.len());
+        let mut live_keys = HashSet::with_capacity(state.conversations.len());
+        let mut live_ids = HashSet::with_capacity(state.conversations.len());
+        let mut planned = Vec::with_capacity(state.conversations.len());
+        for conv in &state.conversations {
+            anyhow::ensure!(!conv.id.trim().is_empty(), "blank conversation id");
+            anyhow::ensure!(
+                live_ids.insert(conv.id.clone()),
+                "duplicate conversation id"
+            );
+            let fname = format!("{}.json", sanitize_chat_id(&conv.id));
+            anyhow::ensure!(
+                live_keys.insert(conversation_file_key(&fname)),
+                "duplicate conversation file"
+            );
+            live_names.insert(fname.clone());
+            planned.push((
+                conv,
+                fname,
+                conv_dir.join(format!("{}.json", sanitize_chat_id(&conv.id))),
+            ));
+        }
+
+        // 1. Write changed conversations, but do not prune anything yet.
+        for (conv, fname, path) in planned {
+            let unchanged = next_saved
+                .get(&conv.id)
+                .is_some_and(|old| old.ptr_eq(&Arc::downgrade(conv)))
+                && path.try_exists()?;
+            if !unchanged {
+                // Never replace a conversation we couldn't read during startup.
+                anyhow::ensure!(
+                    next_managed.contains(&fname) || !path.try_exists()?,
+                    "unmanaged conversation file"
+                );
+                transaction.write(&path, &serde_json::to_vec_pretty(conv)?)?;
+                next_managed.insert(fname);
+                next_saved.insert(conv.id.clone(), Arc::downgrade(conv));
+            }
+        }
+        next_saved.retain(|_, weak| weak.strong_count() > 0);
+
+        // 2. Never touch an unreadable credential file. If a legacy key or
+        // endpoint would otherwise be lost, protect the original before replacing
+        // state.json. A later unlocked save finishes this migration.
+        let mut finish_migration = false;
+        match &mut next_access {
+            SecretAccess::Unavailable(original) => {
+                if let Some(legacy) = original {
+                    let (api_origin, abl_origin) = legacy_origins(&state.settings);
+                    if !legacy.is_empty()
+                        || Some(api_origin) != legacy.api_origin
+                        || Some(abl_origin) != legacy.abl_origin
+                    {
+                        let path = pending_secrets_path();
+                        anyhow::ensure!(
+                            matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                            "cannot preserve legacy credentials"
+                        );
+                        transaction.write(&path, &encode_secrets(legacy)?)?;
+                        *original = None;
+                    }
+                }
+            }
+            _ if !state.settings.secrets_unavailable => {
+                let secrets = StoredSecrets::from(&state.settings);
+                let sec_path = secrets_path();
+                let already_saved = !matches!(next_access, SecretAccess::Migrating)
+                    && LAST_WRITTEN_SECRETS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|(p, prev)| {
+                            p == &sec_path
+                                && prev == &secrets
+                                && if secrets.is_empty() {
+                                    !sec_path.exists()
+                                } else {
+                                    sec_path.exists()
+                                }
+                        });
+                if !already_saved {
+                    if secrets.is_empty() {
+                        transaction.remove(&sec_path)?;
+                    } else {
+                        transaction.write(&sec_path, &encode_secrets(&secrets)?)?;
+                    }
+                    next_written_secrets = Some((sec_path, secrets));
+                }
+                if matches!(next_access, SecretAccess::Migrating) {
+                    transaction.remove(&pending_secrets_path())?;
+                    finish_migration = true;
+                }
+            }
+            _ => {}
+        }
+        if finish_migration {
+            next_access = SecretAccess::Ready;
+        }
+
+        // 3. Write lightweight state.json without cloning conversations or storing secret keys.
+        let mut light_settings = state.settings.clone();
+        light_settings.api_key.clear();
+        light_settings.abl_api_key.clear();
+        light_settings.chatgpt_auth.clear();
+        let light_state = LightState {
+            conversations: [],
+            active_id: &state.active_id,
+            settings: light_settings,
+            theme: state.theme,
+            sidebar_collapsed: state.sidebar_collapsed,
+            intro_seen: state.intro_seen,
+            open_tabs: &state.open_tabs,
+        };
+        let json = serde_json::to_vec_pretty(&light_state)?;
+        transaction.write(&state_path(), &json)?;
+
+        // 4. Prune only after every replacement succeeded. The transaction
+        // still covers these removals, so a failure restores deleted chats too.
+        for name in next_managed
+            .difference(&live_names)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            transaction.remove(&conv_dir.join(&name))?;
+            next_managed.remove(&name);
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            *access = next_access;
+            *managed = next_managed;
+            *saved = next_saved;
+            if let Some(cached) = next_written_secrets {
+                *LAST_WRITTEN_SECRETS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(cached);
+            }
+            LAST_WRITTEN_GEN.store(rev, Ordering::SeqCst);
+            Ok(())
+        }
+        Err(error) => {
+            let rollback = transaction.rollback();
+            match rollback {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(error.context(format!(
+                    "additionally, filesystem rollback failed: {rollback_error:#}"
+                ))),
+            }
+        }
+    }
+}
+
+pub fn export_conversation_markdown(chat: &Conversation) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {}\n\n", chat.title));
+    if let Some(comp) = &chat.compaction {
+        out.push_str("> **Compacted earlier context**\n>\n");
+        for line in comp.summary.lines() {
+            out.push_str(&format!("> {line}\n"));
+        }
+        out.push('\n');
+    }
+    for msg in &chat.messages {
+        let heading = match msg.role {
+            Role::User => "## User",
+            Role::Assistant => "## Utter",
+            Role::System => "## System",
+            Role::Tool => "## Tool",
+        };
+        out.push_str(heading);
+        if let Some(model) = &msg.model {
+            out.push_str(&format!(" ({model})"));
+        }
+        out.push_str("\n\n");
+        if !msg.attachments.is_empty() {
+            let names: Vec<&str> = msg.attachments.iter().map(|a| a.name.as_str()).collect();
+            out.push_str(&format!("*Attachments: {}*\n\n", names.join(", ")));
+        }
+        if let Some(thinking) = &msg.thinking
+            && !thinking.trim().is_empty()
+        {
+            out.push_str("<details>\n<summary>Thinking</summary>\n\n");
+            out.push_str(thinking.trim());
+            out.push_str("\n\n</details>\n\n");
+        }
+        if let Some(calls) = &msg.tool_calls
+            && !calls.is_empty()
+        {
+            out.push_str("**Tool calls:**\n");
+            for c in calls {
+                out.push_str(&format!("- `{}`(`{}`)\n", c.name, c.arguments.trim()));
+            }
+            out.push('\n');
+        }
+        out.push_str(msg.content.trim());
+        out.push_str("\n\n");
+        out.push_str("---\n\n");
+    }
+    out
+}
+
+// Keep both sides of the versioned JSON format under the same on-disk limit.
+pub(crate) const MAX_IMPORT_BYTES: usize = 512 * 1024 * 1024;
+
+struct ExportWriter<W> {
+    writer: W,
+    remaining: usize,
+}
+
+impl<W: Write> Write for ExportWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(std::io::Error::other(format!(
+                "Chat export exceeds the {} MiB import limit.",
+                MAX_IMPORT_BYTES / (1024 * 1024)
+            )));
+        }
+        let written = self.writer.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+pub(crate) fn export_all_json(path: &Path, conversations: &[Arc<Conversation>]) -> Result<()> {
+    atomic_write_with(path, |file| {
+        write_bundle(file, conversations, MAX_IMPORT_BYTES)
+    })
+}
+
+fn write_bundle(
+    file: &mut fs::File,
+    conversations: &[Arc<Conversation>],
+    limit: usize,
+) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Export<'a> {
+        version: u32,
+        exported_at: String,
+        conversations: &'a [Arc<Conversation>],
+    }
+    let bundle = Export {
+        version: 1,
+        exported_at: Utc::now().to_rfc3339(),
+        conversations,
+    };
+    let mut writer = BufWriter::new(ExportWriter {
+        writer: file,
+        remaining: limit,
+    });
+    serde_json::to_writer(&mut writer, &bundle)?;
+    writer.flush()?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) enum ImportError {
+    Read(std::io::Error),
+    TooLarge,
+    InvalidUtf8,
+    InvalidJson { line: usize, column: usize },
+    InvalidFormat,
+    Empty,
+    InvalidIds,
+}
+
+pub(crate) fn read_import_json(path: &Path) -> Result<Vec<Conversation>, ImportError> {
+    let file = fs::File::open(path).map_err(ImportError::Read)?;
+    let metadata = file.metadata().map_err(ImportError::Read)?;
+    if !metadata.is_file() {
+        return Err(ImportError::InvalidFormat);
+    }
+    if metadata.len() > MAX_IMPORT_BYTES as u64 {
+        return Err(ImportError::TooLarge);
+    }
+    parse_import_json(file, MAX_IMPORT_BYTES)
+}
+
+fn parse_import_json(input: impl Read, limit: usize) -> Result<Vec<Conversation>, ImportError> {
+    // Check the sentinel byte as well as metadata: a file can grow after open.
+    let mut reader = BufReader::new(input.take(limit as u64 + 1));
+    let first = reader.fill_buf().map_err(ImportError::Read)?;
+    if first.starts_with(b"\xef\xbb\xbf") {
+        reader.consume(3);
+    }
+    // Accept legacy arrays without buffering an untyped copy of the bundle.
+    let array = loop {
+        let bytes = reader.fill_buf().map_err(ImportError::Read)?;
+        if let Some(&byte) = bytes.iter().find(|b| !b.is_ascii_whitespace()) {
+            if !byte.is_ascii() {
+                return Err(ImportError::InvalidUtf8);
+            }
+            break byte == b'[';
+        }
+        if bytes.is_empty() {
+            break false;
+        }
+        let len = bytes.len();
+        reader.consume(len);
+    };
+    let result = if array {
+        serde_json::from_reader::<_, Vec<Conversation>>(&mut reader)
+    } else {
+        serde_json::from_reader::<_, ExportBundle>(&mut reader).map(|bundle| bundle.conversations)
+    };
+    if reader.get_ref().limit() == 0 {
+        return Err(ImportError::TooLarge);
+    }
+    let mut chats = result.map_err(|err| {
+        if err.is_io() {
+            ImportError::Read(err.into())
+        } else if err.is_data() {
+            ImportError::InvalidFormat
+        } else {
+            ImportError::InvalidJson {
+                line: err.line(),
+                column: err.column(),
+            }
+        }
+    })?;
+    if chats.is_empty() {
+        return Err(ImportError::Empty);
+    }
+    let mut ids = HashSet::with_capacity(chats.len());
+    if chats
+        .iter()
+        .any(|chat| chat.id.trim().is_empty() || !ids.insert(chat.id.as_str()))
+    {
+        return Err(ImportError::InvalidIds);
+    }
+    drop(ids);
+    for chat in &mut chats {
+        chat.messages.retain(|msg| msg.role != Role::System);
+        let mut assistant_ids = HashMap::new();
+        for msg in &mut chat.messages {
+            for att in &mut msg.attachments {
+                att.id = uuid::Uuid::new_v4().to_string();
+            }
+            // Imported cards are history, never local restore capabilities.
+            let old_id = std::mem::replace(&mut msg.id, uuid::Uuid::new_v4().to_string());
+            if let Some(comp) = &mut chat.compaction
+                && comp.through_message_id == old_id
+            {
+                comp.through_message_id.clone_from(&msg.id);
+            }
+            if !chat.prediction_usage.is_empty() && msg.role == Role::Assistant {
+                assistant_ids.insert(old_id, &msg.id);
+            }
+            if let Some(info) = &mut msg.tool_info {
+                info.target_path = None;
+                info.backup_path = None;
+                info.running = false;
+                info.restored = false;
+            }
+        }
+        // Retain historical charges, but never present imported text as a local offer.
+        for entry in &mut chat.prediction_usage {
+            entry.id = uuid::Uuid::new_v4().to_string();
+            if let Some(new_id) = assistant_ids.get(&entry.leaf_id) {
+                entry.leaf_id.clone_from(new_id);
+            } else {
+                entry.leaf_id.clear();
+            }
+            entry.invalidated = true;
+            if let Some(completion) = &mut entry.completion {
+                completion.reply = None;
+            }
+        }
+        regenerate_import_tool_call_ids(chat);
+    }
+    Ok(chats)
+}
+
+/// Gives every imported call a unique ID and remaps replies when the old ID
+/// is unambiguous within its assistant turn. Duplicate old IDs are retained
+/// only on the first call; the wire sanitizer remains a second line of defense
+/// for malformed history that cannot be mapped safely.
+fn regenerate_import_tool_call_ids(chat: &mut Conversation) {
+    let mut used_ids = HashSet::new();
+    let mut maps: Vec<HashMap<String, String>> = Vec::with_capacity(chat.messages.len());
+    for msg in &mut chat.messages {
+        let mut map = HashMap::new();
+        if let Some(calls) = msg.tool_calls.as_mut() {
+            for call in calls {
+                let old_id = call.id.clone();
+                let mut new_id = old_id.trim().to_string();
+                if new_id.is_empty() || used_ids.contains(&new_id) {
+                    new_id = uuid::Uuid::new_v4().to_string();
+                    while used_ids.contains(&new_id) {
+                        new_id = uuid::Uuid::new_v4().to_string();
+                    }
+                }
+                call.id = new_id.clone();
+                used_ids.insert(new_id.clone());
+                // If the source repeated an ID, only the first call can be
+                // paired with a reply carrying that ambiguous old ID. Key by
+                // trimmed ID to match the Role::Tool lookup below.
+                map.entry(old_id.trim().to_string()).or_insert(new_id);
+            }
+        }
+        maps.push(map);
+    }
+    for i in 0..chat.messages.len() {
+        if chat.messages[i].role != Role::Tool {
+            continue;
+        }
+        let Some(old_id) = chat.messages[i].tool_call_id.clone() else {
+            continue;
+        };
+        let assistant = (0..i).rev().find(|&j| {
+            chat.messages[j].role == Role::Assistant
+                && chat.messages[j]
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+        });
+        if let Some(assistant) = assistant
+            && let Some(new_id) = maps[assistant].get(old_id.trim())
+        {
+            chat.messages[i].tool_call_id = Some(new_id.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportConflictPolicy {
+    /// Keep the local conversation when its timestamp is newer or equal.
+    KeepNewer,
+    /// Replace every matching ID; only use after explicit confirmation.
+    Replace,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImportMergeOutcome {
+    pub added: usize,
+    pub replaced: usize,
+    pub kept_local: usize,
+    /// Nonzero means the existing vector was corrupt and no merge was done.
+    pub duplicate_ids: usize,
+}
+
+pub fn merge_imported_conversations_with_policy(
+    existing: &mut Vec<Arc<Conversation>>,
+    incoming: Vec<Conversation>,
+    policy: ImportConflictPolicy,
+) -> ImportMergeOutcome {
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    // Do not silently select a winner if a damaged in-memory vector already
+    // contains duplicate IDs. The loader repairs this state; refusing the
+    // merge is safer than overwriting an arbitrary duplicate.
+    let mut outcome = ImportMergeOutcome::default();
+    for (i, conv) in existing.iter().enumerate() {
+        if index_by_id.insert(conv.id.clone(), i).is_some() {
+            outcome.duplicate_ids += 1;
+        }
+    }
+    if outcome.duplicate_ids > 0 {
+        return outcome;
+    }
+
+    for conv in incoming {
+        if conv.id.trim().is_empty() {
+            continue;
+        }
+        if let Some(&idx) = index_by_id.get(&conv.id) {
+            let keep_local = policy == ImportConflictPolicy::KeepNewer
+                && existing[idx].updated_at >= conv.updated_at;
+            if keep_local {
+                outcome.kept_local += 1;
+            } else {
+                existing[idx] = Arc::new(conv);
+                outcome.replaced += 1;
+            }
+        } else {
+            index_by_id.insert(conv.id.clone(), existing.len());
+            existing.push(Arc::new(conv));
+            outcome.added += 1;
+        }
+    }
+
+    existing.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    outcome
+}
+
+/// Saves a private, secret-free snapshot before an import can replace chats.
+pub fn backup_conversations_before_import(conversations: &[Arc<Conversation>]) -> Result<PathBuf> {
+    let dir = data_dir().join("backups");
+    fs::create_dir_all(&dir).with_context(|| format!("create dir {}", dir.display()))?;
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "import-{}-{seq}.json",
+        Utc::now().format("%Y%m%d-%H%M%S%.3f")
+    ));
+    export_all_json(&path, conversations)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DEFAULT_API_BASE_URL;
+
+    fn chat(id: &str, title: &str, updated_at: i64) -> Arc<Conversation> {
+        Arc::new(Conversation {
+            id: id.into(),
+            title: title.into(),
+            created_at: 1,
+            updated_at,
+            messages: vec![],
+            skill: None,
+            compaction: None,
+            prediction_usage: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn storage_warnings_include_recovery_details() {
+        let message = StorageWarnings(vec![
+            StorageWarning::CorruptState {
+                backup: Some("state.bak".into()),
+            },
+            StorageWarning::CorruptState { backup: None },
+            StorageWarning::StateRead {
+                error: "reason".into(),
+                backup: Some("read.bak".into()),
+            },
+            StorageWarning::StateRead {
+                error: "reason".into(),
+                backup: None,
+            },
+            StorageWarning::LegacyBackup {
+                error: "reason".into(),
+            },
+            StorageWarning::Duplicates { count: 2 },
+            StorageWarning::UnreadableChats,
+            StorageWarning::CorruptChats { count: 3 },
+            StorageWarning::PendingSecrets {
+                error: "reason".into(),
+            },
+            StorageWarning::CredentialsUnavailable,
+        ])
+        .message(Language::English);
+        for expected in [
+            "backup saved to state.bak",
+            "the original was preserved as read.bak",
+            "Could not back up legacy inline chats: reason",
+            "Preserved 2 duplicate conversation",
+            "Some chats could not be read",
+            "Backed up 3 corrupt conversation",
+            "Preserved unreadable secrets.pending.json",
+            "Saved keys could not be read",
+        ] {
+            assert!(message.contains(expected), "missing warning: {expected}");
+        }
+        assert_eq!(
+            message.matches("Recovered from corrupt state.json").count(),
+            2
+        );
+        assert_eq!(message.matches("state.json could not be read").count(), 2);
+    }
+
+    #[test]
+    fn export_replaces_only_after_success_and_cleans_up_failed_replacements() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("chats.json");
+        let chats = [chat("example", "hello", 1)];
+        atomic_write(&path, b"old export").unwrap();
+        export_all_json(&path, &chats).unwrap();
+        assert_eq!(read_import_json(&path).unwrap()[0].title, "hello");
+        let json = fs::read(&path).unwrap();
+        assert!(
+            atomic_write_with(&path, |file| write_bundle(file, &chats, json.len() - 1)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), json);
+        assert_eq!(
+            parse_import_json(&json[..], json.len()).unwrap()[0].id,
+            "example"
+        );
+        assert!(matches!(
+            parse_import_json(&json[..], json.len() - 1),
+            Err(ImportError::TooLarge)
+        ));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            assert!(atomic_write(&path, b"incomplete").is_err());
+            drop(lock);
+            assert_eq!(fs::read(&path).unwrap(), json);
+        }
+        let folder = dir.join("folder.md");
+        fs::create_dir(&folder).unwrap();
+        assert!(atomic_write(&folder, b"not a folder").is_err());
+        assert!(folder.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn parse_import_json_str(raw: &str) -> Result<Vec<Conversation>, ImportError> {
+        parse_import_json(raw.as_bytes(), MAX_IMPORT_BYTES)
+    }
+
+    #[test]
+    fn import_drops_empty_compaction_and_keeps_the_original_messages() {
+        let chats = parse_import_json_str(
+            "\u{feff} \n[{\"id\":\"chat\",\"title\":\"history\",\"createdAt\":0,\"updatedAt\":1,
+            \"messages\":[{\"id\":\"one\",\"role\":\"user\",\"content\":\"original\"}],
+            \"compaction\":{\"summary\":\"  \",\"throughMessageId\":\"one\",\"createdAt\":0,\"savedTokens\":1}}]",
+        ).unwrap();
+        assert!(chats[0].compaction.is_none());
+        assert_eq!(chats[0].messages[0].content, "original");
+    }
+
+    #[test]
+    fn import_distinguishes_size_io_encoding_and_content_failures() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(matches!(read_import_json(&path), Err(ImportError::Read(_))));
+        fs::write(&path, [0xff]).unwrap();
+        assert!(matches!(
+            read_import_json(&path),
+            Err(ImportError::InvalidUtf8)
+        ));
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_IMPORT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(matches!(
+            read_import_json(&path),
+            Err(ImportError::TooLarge)
+        ));
+        fs::remove_file(path).unwrap();
+
+        assert!(matches!(
+            parse_import_json_str("{\n!"),
+            Err(ImportError::InvalidJson { line: 2, .. })
+        ));
+        assert!(matches!(
+            parse_import_json_str("{}"),
+            Err(ImportError::InvalidFormat)
+        ));
+        assert!(matches!(
+            parse_import_json_str("[]"),
+            Err(ImportError::Empty)
+        ));
+        for conversations in [
+            vec![chat(" ", "blank", 1)],
+            vec![chat("a", "first", 1), chat("a", "second", 2)],
+        ] {
+            let raw = serde_json::to_string(&conversations).unwrap();
+            assert!(matches!(
+                parse_import_json_str(&raw),
+                Err(ImportError::InvalidIds)
+            ));
+        }
+    }
+
+    #[test]
+    fn profile_excludes_second_writer_and_releases_on_close() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let first = lock_profile(&dir).unwrap();
+        assert!(matches!(
+            lock_profile(&dir),
+            Err(ProfileLockError::AlreadyLocked)
+        ));
+        drop(first);
+        drop(lock_profile(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_lock_distinguishes_access_denied_and_io_errors() {
+        let file_path = std::env::temp_dir().join(format!("utter-file-{}", uuid::Uuid::new_v4()));
+        fs::write(&file_path, b"not a directory").unwrap();
+        let err = lock_profile(&file_path).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProfileLockError::Io {
+                    step: "create profile folder",
+                    ..
+                }
+            ),
+            "unexpected error variant: {err:?}"
+        );
+        fs::remove_file(file_path).unwrap();
+
+        let denied = ProfileLockError::from_io(
+            "create profile folder",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access is denied"),
+        );
+        assert!(matches!(
+            denied,
+            ProfileLockError::AccessDenied {
+                step: "create profile folder",
+                ..
+            }
+        ));
+        assert!(denied.to_string().contains("create profile folder:"));
+    }
+
+    // Run in a child so no other parallel test can observe this profile's
+    // environment or process-wide storage caches.
+    #[test]
+    fn storage_roundtrip() {
+        if std::env::var_os("UTTER_STORAGE_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("utter-test-{}", uuid::Uuid::new_v4()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::storage_roundtrip",
+                    "--nocapture",
+                ])
+                .env_remove("UTTER_ENV_FILE")
+                .env_remove("API_KEY")
+                .env_remove("API_BASE_URL")
+                .env("UTTER_STATE_DIR", &dir)
+                .env("UTTER_STORAGE_CHILD", &dir)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert_eq!(
+            data_dir(),
+            PathBuf::from(std::env::var_os("UTTER_STORAGE_CHILD").unwrap())
+        );
+        let _lock = lock_profile(&data_dir()).unwrap();
+        let snapshot = [chat("backup", &"sample".repeat(4096), 1)];
+        let backup = backup_conversations_before_import(&snapshot).unwrap();
+        let restored = read_import_json(&backup).unwrap();
+        assert_eq!(restored[0].title, snapshot[0].title);
+        fs::remove_file(backup).unwrap();
+        // This child's only file-based provider configuration is the isolated profile.
+        fs::write(
+            data_dir().join(".env"),
+            "API_KEY=profile-test\nAPI_BASE_URL=https://file.example/v1\n",
+        )
+        .unwrap();
+        let env = crate::models::EnvConfig::load();
+        assert_eq!(env.api_key, "profile-test");
+        assert_eq!(env.api_base_url, "https://file.example/v1");
+        assert!(std::env::var_os("API_KEY").is_none());
+        let mut state = PersistedState {
+            conversations: vec![
+                chat("merged", "old", 1),
+                chat("Example", "upper", 1),
+                chat("example", "lower", 1),
+            ],
+            ..Default::default()
+        };
+        save_state_now(&state).unwrap();
+        assert_eq!(load_state().conversations.len(), 3);
+        let mut legacy = PersistedState {
+            conversations: vec![chat("merged", "new", 2)],
+            ..Default::default()
+        };
+        fs::write(state_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let merged = load_state();
+        assert_eq!(merged.conversations[0].title, "new");
+        save_state_now(&merged).unwrap();
+        state = load_state();
+        assert_eq!(state.conversations[0].title, "new");
+        assert_eq!(state.conversations.len(), 3);
+        let unknown = conversations_dir().join("unseen.json");
+        fs::write(
+            &unknown,
+            serde_json::to_vec(&chat("unseen", "new", 3)).unwrap(),
+        )
+        .unwrap();
+        save_state_now(&state).unwrap();
+        assert!(unknown.exists());
+        // Same id, timestamp and string length, but a new copy-on-write version.
+        Arc::make_mut(&mut state.conversations[0]).title = "NEW".into();
+        save_state_now(&state).unwrap();
+        assert!(load_state().conversations.iter().any(|c| c.title == "NEW"));
+        state.conversations.retain(|c| c.id != "Example");
+        save_state_now(&state).unwrap();
+        assert!(load_state().conversations.iter().all(|c| c.id != "Example"));
+        legacy.settings.api_key = "legacy-key".into();
+        fs::write(secrets_path(), r#"{"apiKey":"legacy-key"}"#).unwrap();
+        state = load_state();
+        assert_eq!(state.settings.api_key, legacy.settings.api_key);
+        assert_eq!(
+            state.settings.api_origin,
+            crate::models::provider_origin(DEFAULT_API_BASE_URL)
+        );
+        save_state_now(&state).unwrap();
+        assert!(
+            !fs::read_to_string(state_path())
+                .unwrap()
+                .contains("legacy-key")
+        );
+        assert_eq!(load_state().settings.api_key, legacy.settings.api_key);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let before = fs::read_to_string(secrets_path()).unwrap();
+            assert!(!before.contains("legacy-key"));
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(secrets_path())
+                .unwrap();
+            assert!(atomic_write(&secrets_path(), b"partial").is_err());
+            let (unavailable, warning) = load_state_with_warning();
+            assert!(warning.is_some() && unavailable.settings.secrets_unavailable);
+            drop(lock);
+            save_state_now(&unavailable).unwrap();
+            assert_eq!(fs::read_to_string(secrets_path()).unwrap(), before);
+        }
+        fs::write(secrets_path(), "{broken").unwrap();
+        let mut bad = load_state();
+        assert!(bad.settings.secrets_unavailable);
+        bad.settings.api_key = "session-primary".into();
+        bad.settings.abl_api_key = "session-alternate".into();
+        bad.settings.model = "new-preference".into();
+        bad.sidebar_collapsed = true;
+        save_state_now(&bad).unwrap();
+        assert_eq!(fs::read_to_string(secrets_path()).unwrap(), "{broken");
+        assert!(
+            !fs::read_to_string(state_path())
+                .unwrap()
+                .contains("session-")
+        );
+        assert!(!pending_secrets_path().exists());
+        let mut recovered = load_state();
+        assert!(recovered.sidebar_collapsed);
+        assert_eq!(recovered.settings.model, "new-preference");
+        assert!(recovered.settings.api_key.is_empty());
+
+        // An inaccessible primary store must not cause an inline legacy key
+        // to be discarded or rebound to a newly entered provider address.
+        recovered.settings.api_key = "inline-original".into();
+        recovered.settings.api_base_url = "https://original.example/v1".into();
+        fs::write(state_path(), serde_json::to_vec(&recovered).unwrap()).unwrap();
+        let mut unavailable = load_state();
+        unavailable.settings.api_key = "session-only".into();
+        unavailable.settings.api_base_url = "https://other.example/v1".into();
+        unavailable.settings.abl_api_base_url = "https://changed.example/v1".into();
+        unavailable.settings.model = "edited".into();
+        save_state_now(&unavailable).unwrap();
+        assert_eq!(fs::read_to_string(secrets_path()).unwrap(), "{broken");
+        let light = fs::read_to_string(state_path()).unwrap();
+        assert!(!light.contains("inline-original") && !light.contains("session-only"));
+        let pending = fs::read(pending_secrets_path()).unwrap();
+        assert!(!String::from_utf8_lossy(&pending).contains("session-only"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                pending_secrets_path()
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+        #[cfg(windows)]
+        assert!(!String::from_utf8_lossy(&pending).contains("inline-original"));
+        let again = load_state();
+        assert_eq!(again.settings.api_key, "inline-original");
+        save_state_now(&again).unwrap();
+        assert_eq!(fs::read(pending_secrets_path()).unwrap(), pending);
+        fs::write(secrets_path(), r#"{"ablApiKey":"original-alternate"}"#).unwrap();
+        let restored = load_state();
+        assert!(!restored.settings.secrets_unavailable);
+        assert_eq!(restored.settings.model, "edited");
+        assert_eq!(restored.settings.api_key, "inline-original");
+        assert_eq!(restored.settings.abl_api_key, "original-alternate");
+        assert_eq!(
+            restored.settings.api_origin.as_deref(),
+            Some("https://original.example")
+        );
+        assert_eq!(
+            restored.settings.abl_origin,
+            crate::models::provider_origin(crate::models::DEFAULT_ABL_API_BASE_URL)
+        );
+        assert!(env.effective_api_key(&restored.settings).is_empty());
+        assert!(env.effective_abl_key(&restored.settings).is_empty());
+        save_state_now(&restored).unwrap();
+        assert!(!pending_secrets_path().exists());
+        assert_eq!(load_state().settings.api_key, "inline-original");
+
+        // Even when no key was inline, editing an endpoint while locked
+        // cannot claim an unbound key when the original file becomes readable.
+        let mut invalid = PersistedState::default();
+        invalid.settings.api_base_url = "not a provider URL".into();
+        fs::write(state_path(), serde_json::to_vec(&invalid).unwrap()).unwrap();
+        fs::write(secrets_path(), "{broken").unwrap();
+        let mut unavailable = load_state();
+        unavailable.settings.api_base_url = "https://changed.example/v1".into();
+        save_state_now(&unavailable).unwrap();
+        fs::write(secrets_path(), r#"{"apiKey":"old-primary"}"#).unwrap();
+        let restored = load_state();
+        assert!(env.effective_api_key(&restored.settings).is_empty());
+        save_state_now(&restored).unwrap();
+        assert!(env.effective_api_key(&load_state().settings).is_empty());
+    }
+
+    #[test]
+    fn import_keeps_prediction_charges_without_restoring_foreign_offers() {
+        let raw = r#"[{
+            "id":"chat","title":"import","createdAt":0,"updatedAt":0,
+            "messages":[{"id":"assistant","role":"assistant","content":"Done"}],
+            "predictionUsage":[{
+                "id":"offer","leafId":"assistant","purpose":"composer-prediction",
+                "provider":"primary","model":"model","api":"chat/completions",
+                "stopReason":"stop","duration":12,"usage":{"total_tokens":42},
+                "completion":{"offered":true,"reply":"Injected draft"}
+            }]
+        }]"#;
+        let chats = parse_import_json_str(raw).unwrap();
+        let chat = &chats[0];
+        let entry = &chat.prediction_usage[0];
+        assert_ne!(entry.id, "offer");
+        assert_eq!(entry.leaf_id, chat.messages[0].id);
+        assert!(entry.completion.as_ref().unwrap().reply.is_none());
+        assert!(chat.restorable_prediction().is_none());
+        assert_eq!(chat.session_usage().reported_tokens, Some(42));
+    }
+
+    #[test]
+    fn import_remaps_duplicate_tool_call_ids() {
+        let raw = r#"[{
+            "id":"chat","title":"import","createdAt":0,"updatedAt":0,
+            "messages":[
+                {"id":"assistant","role":"assistant","content":"", "toolCalls":[
+                    {"id":"duplicate","callType":"function","name":"one","arguments":"{}"},
+                    {"id":"duplicate","callType":"function","name":"two","arguments":"{}"}
+                ]},
+                {"id":"tool-one","role":"tool","content":"first","toolCallId":"duplicate"},
+                {"id":"tool-two","role":"tool","content":"second","toolCallId":"duplicate"}
+            ]
+        }]"#;
+        let chats = parse_import_json_str(raw).unwrap();
+        let calls = chats[0].messages[0].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0].id, calls[1].id);
+        let first_id = calls[0].id.clone();
+        assert_eq!(
+            chats[0].messages[1].tool_call_id.as_deref(),
+            Some(first_id.as_str())
+        );
+        let wire = crate::compaction::build_model_messages(
+            &chats[0].messages,
+            None,
+            |m| m.content.clone(),
+            None,
+        );
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0].tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(wire[1].content, "first");
+    }
+
+    // Run in a child so environment and process-wide storage caches cannot
+    // race with the other profile tests.
+    #[test]
+    fn storage_safety_regressions() {
+        const CHILD: &str = "UTTER_STORAGE_SAFETY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("utter-safety-{}", uuid::Uuid::new_v4()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::storage_safety_regressions",
+                    "--nocapture",
+                ])
+                .env_remove("API_KEY")
+                .env_remove("ABL_API_KEY")
+                .env_remove("SUBQ_API_KEY")
+                .env_remove("TAVILY_API_KEY")
+                .env("UTTER_STATE_DIR", &dir)
+                .env("UTTER_ENV_FILE", dir.join("missing.env"))
+                .env(CHILD, &dir)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let _lock = lock_profile(&dir).unwrap();
+
+        // A duplicate late in the snapshot is rejected before any file write.
+        let duplicate = PersistedState {
+            conversations: vec![chat("dup", "one", 1), chat("dup", "two", 2)],
+            ..Default::default()
+        };
+        assert!(save_state_now(&duplicate).is_err());
+        assert!(!state_path().exists());
+
+        // An old profile keeps its chats and settings when its locale is dropped.
+        let mut state = PersistedState {
+            conversations: vec![chat("a", "old", 1), chat("b", "keep", 1)],
+            ..Default::default()
+        };
+        save_state_now(&state).unwrap();
+        let legacy = serde_json::json!({
+            "conversations": [], "activeId": "a", "openTabs": ["a"],
+            "settings": {"sendOnEnter": false}, "theme": "dark",
+            "locale": "mk", "sidebarCollapsed": true, "introSeen": true,
+        });
+        fs::write(state_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let (loaded, warning) = load_state_with_warning();
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(loaded.conversations.len(), 2);
+        assert_eq!(loaded.active_id.as_deref(), Some("a"));
+        assert_eq!(loaded.open_tabs, ["a"]);
+        assert_eq!(loaded.theme, crate::theme::ThemeMode::Dark);
+        assert!(!loaded.settings.send_on_enter);
+        assert_eq!(loaded.settings.language, Language::English);
+        assert!(loaded.sidebar_collapsed && loaded.intro_seen);
+        save_state_now(&loaded).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_path()).unwrap()).unwrap();
+        assert!(saved.get("locale").is_none());
+        assert_eq!(saved["activeId"], "a");
+        assert_eq!(saved["settings"]["sendOnEnter"], false);
+        let mut loaded = loaded;
+        loaded.settings.language = Language::DevTerms;
+        save_state_now(&loaded).unwrap();
+        assert_eq!(load_state().settings.language, Language::DevTerms);
+
+        // Fail the credential step after a conversation write. The original
+        // conversation, deleted chat, and lightweight state must all survive.
+        let a_path = conversations_dir().join("a.json");
+        let b_path = conversations_dir().join("b.json");
+        let old_a = fs::read(&a_path).unwrap();
+        let old_state = fs::read(state_path()).unwrap();
+        fs::create_dir(secrets_path()).unwrap();
+        Arc::make_mut(&mut state.conversations[0]).title = "new".into();
+        state.conversations.retain(|c| c.id != "b");
+        assert!(save_state_now(&state).is_err());
+        assert_eq!(fs::read(&a_path).unwrap(), old_a);
+        assert!(b_path.exists());
+        assert_eq!(fs::read(state_path()).unwrap(), old_state);
+        fs::remove_dir(secrets_path()).unwrap();
+
+        // Duplicate files are quarantined, never silently pruned on the next save.
+        fs::remove_dir_all(conversations_dir()).unwrap();
+        fs::remove_file(state_path()).unwrap();
+        fs::create_dir_all(conversations_dir()).unwrap();
+        fs::write(
+            conversations_dir().join("one.json"),
+            serde_json::to_vec_pretty(chat("same", "older", 1).as_ref()).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            conversations_dir().join("two.json"),
+            serde_json::to_vec_pretty(chat("same", "newer", 2).as_ref()).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_state();
+        assert_eq!(loaded.conversations.len(), 1);
+        assert_eq!(loaded.conversations[0].title, "newer");
+        let duplicate_backups = fs::read_dir(conversations_dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".duplicate-"))
+            .count();
+        assert_eq!(duplicate_backups, 1);
+        save_state_now(&loaded).unwrap();
+        assert!(
+            fs::read_dir(conversations_dir())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|entry| { entry.file_name().to_string_lossy().contains(".duplicate-") })
+        );
+
+        // An invalid pending credential file is preserved and no longer blocks
+        // the legacy-credential save path.
+        fs::remove_dir_all(conversations_dir()).unwrap();
+        fs::remove_file(state_path()).unwrap();
+        let mut legacy = PersistedState::default();
+        legacy.settings.api_key = "dummy-legacy-key".into();
+        fs::write(state_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::write(pending_secrets_path(), "{broken").unwrap();
+        let (loaded, warning) = load_state_with_warning();
+        assert!(warning.is_some());
+        assert!(!pending_secrets_path().exists());
+        save_state_now(&loaded).unwrap();
+        assert!(pending_secrets_path().exists());
+
+        // ChatGPT OAuth tokens persist only in secrets.json (never state.json),
+        // and legacy intro_seen profiles without providerMode stay in ApiKey mode.
+        let _ = fs::remove_file(pending_secrets_path());
+        let _ = fs::remove_file(secrets_path());
+        let _ = fs::remove_file(state_path());
+        let _ = load_state_with_warning();
+        let mut chatgpt_state = PersistedState::default();
+        chatgpt_state.settings.chatgpt_host_id =
+            "urn:uuid:11111111-1111-4111-8111-111111111111".into();
+        chatgpt_state.settings.chatgpt_auth = crate::chatgpt_auth::ChatGptAuth {
+            access_token: "at_secret_test".into(),
+            refresh_token: "rt_secret_test".into(),
+            client_id: "oaiapp_test".into(),
+            expires_at: Some(9_999_999_999),
+            scope: crate::chatgpt_auth::REQUESTED_SCOPES.into(),
+            email: Some("test@example.com".into()),
+            name: Some("Test User".into()),
+        };
+        save_state_now(&chatgpt_state).unwrap();
+        let raw_state = fs::read_to_string(state_path()).unwrap();
+        assert!(!raw_state.contains("at_secret_test"));
+        assert!(!raw_state.contains("rt_secret_test"));
+        assert!(!raw_state.contains("oaiapp_test"));
+        assert!(secrets_path().exists());
+        let (reloaded, warning) = load_state_with_warning();
+        assert!(warning.is_none());
+        assert_eq!(
+            reloaded.settings.chatgpt_auth.access_token,
+            "at_secret_test"
+        );
+        assert_eq!(
+            reloaded.settings.chatgpt_auth.refresh_token,
+            "rt_secret_test"
+        );
+        assert_eq!(reloaded.settings.chatgpt_auth.client_id, "oaiapp_test");
+        assert_eq!(
+            reloaded.settings.chatgpt_auth.email.as_deref(),
+            Some("test@example.com")
+        );
+
+        let _ = fs::remove_file(secrets_path());
+        let _ = fs::remove_file(state_path());
+        fs::write(
+            state_path(),
+            r#"{"conversations":[],"activeId":null,"settings":{},"theme":"light","sidebarCollapsed":false,"introSeen":true}"#,
+        )
+        .unwrap();
+        let (upgraded, _) = load_state_with_warning();
+        assert_eq!(
+            upgraded.settings.provider_mode,
+            Some(crate::models::ProviderMode::ApiKey)
+        );
+    }
+}

@@ -1,0 +1,62 @@
+name: Platform checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust components
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Lint
+        run: cargo +stable clippy --all-targets --locked -- -D warnings
+      - name: Test with an isolated profile
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "utter-tests"
+          $env:UTTER_STATE_DIR = Join-Path $tmp "state"
+          $env:UTTER_ENV_FILE = Join-Path $tmp "missing.env"
+          New-Item -ItemType Directory -Path $env:UTTER_STATE_DIR -Force | Out-Null
+          $env:TEMP = $tmp
+          $env:TMP = $tmp
+          foreach ($name in 'API_KEY','ABL_API_KEY','SUBQ_API_KEY','TAVILY_API_KEY') {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+          }
+          cargo +stable test --locked
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Record native toolchain and verify Metal
+        run: |
+          sw_vers
+          uname -m
+          rustc +stable -vV
+          xcodebuild -version
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --sdk macosx metal --version
+          fi
+          xcrun --sdk macosx --find metallib
+      - name: Inspect GPUI features
+        run: cargo +stable tree --locked -e features -i gpui_platform
+      - name: Build
+        run: cargo +stable build --locked
+      - name: Test with an isolated profile
+        run: |
+          tmp="$(mktemp -d "$RUNNER_TEMP/utter-tests.XXXXXX")"
+          export TMPDIR="$tmp"
+          export UTTER_STATE_DIR="$tmp/state"
+          export UTTER_ENV_FILE="$tmp/missing.env"
+          mkdir "$UTTER_STATE_DIR"
+          unset API_KEY ABL_API_KEY SUBQ_API_KEY TAVILY_API_KEY
+          cargo +stable test --locked

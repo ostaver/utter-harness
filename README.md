@@ -1,0 +1,65 @@
+# Utter Harness
+
+A native desktop app for chatting with AI models, studying documents and running local tools with your approval. Conversations live on your machine. **Inference runs at the provider you configure** — there's no separate Utter server or database to install.
+
+## First chat on Windows
+
+1. Install stable Rust (MSVC toolchain), Visual Studio C++ Build Tools and the Windows SDK. From the repository root, run:
+
+   ```powershell
+   cargo run --release --locked
+   ```
+
+2. On first launch (or in **Settings → Providers**), click **Sign in with ChatGPT** to connect your ChatGPT Plus or Pro plan directly — no API key required. Prefer an API key? Switch to **API Key**, pick a preset (OpenAI, Mistral, OpenRouter, Ollama) or set a custom **base URL** first, then enter your key. If you change provider origin, enter the key again.
+3. Pick a model and send a message. Tools are off by default; you don't need to trust a folder to chat.
+
+Prefer a file? Copy [`.env.example`](.env.example) to `%LOCALAPPDATA%\Utter-Harness\.env`, fill in `API_KEY`, then restart. See [provider configuration](docs/BACKEND.md#configuration) for ChatGPT OAuth, API-key overrides, custom endpoints, SubQ Savant and Abliterated.
+
+Windows is the [CI target](.github/workflows/check.yml). See [build notes](docs/DEVELOPMENT.md) for troubleshooting and the status of macOS and Linux.
+
+## Working with chats
+
+| To… | Use… |
+|---|---|
+| Send / insert a newline | `Enter` / `Shift+Enter`. With **Send on Enter** off, use `Ctrl+Enter` to send. |
+| Start a chat / close a tab | `Ctrl+K` or `Ctrl+T` / `Ctrl+W`. Closing removes the tab while keeping its history and any active background run. |
+| Switch tabs | `Ctrl+Tab` / `Ctrl+Shift+Tab`, or `Ctrl+1`–`Ctrl+9`. Other tabs can keep streaming. |
+| Search | Sidebar searches chat titles, messages, thinking, attachment names and tool details; `Ctrl+F` filters the current thread by the same fields. Neither searches file bodies. |
+| Study a document | Enter `/book` **before** attaching a PDF, EPUB, DOCX, PPTX or text file (`/book off` leaves book mode). **Book Index** shows whether your documents are indexing, ready or need a retry. You can send an ordinary question while indexing; Study and Quiz require a ready index. |
+| Recover an answer | Continue a partial response or Retry. A failed retry keeps the original answer. |
+| Predict the next message | **Settings → General → Predict my next message** is on by default. After a reply, an empty composer can trigger another **billable** request to the same provider. Press **Tab** or **Right** to insert the dim suggestion without sending. Enable alternatives for up to four choices; press **Tab** again to switch. `/stats` opens reported token totals. |
+| Check context and usage | Below the composer, `40.1%/272K` means about 40.1% of a 272,000-token context window is in use. If the provider doesn't list a window size, you'll see a token count instead. `/stats` shows reported cached and uncached input across replies and predictions. |
+| Make room in context | `/compact [focus]` asks the provider to summarize earlier turns. It doesn't delete the local transcript. |
+| Manage a chat | `/new`, `/rename [title]`, `/export` (Markdown). Deleting a chat offers Undo for six seconds; hovering over the notice pauses the countdown. |
+| Change appearance | `/theme light`, `dark`, `midnight` or `auto`. **Settings → General → Contrast → On** adds hairline edges, dividers and focus rings; **Off** (default) separates surfaces by fill and shadow only. In **Settings → General → Motion**, choose **Full** for all effects, **Balanced** for shorter, quieter transitions, or **None** for instant changes and steady carets. |
+| Back out | `Esc` dismisses the top overlay, denies an active-chat approval, cancels loading or editing, or stops streaming in the active chat. `Enter` confirms a restore review. |
+
+English is the default. **Settings → General → Language → DevTerms** shows stable message keys and named placeholders for translation work. Language-pack downloads are not available yet.
+
+The composer is shared across tabs. **Check the draft and attachment chips before sending.** While files load, keep typing or press `Esc` to cancel the batch after closing overlays. Your prior draft stays intact. When loading finishes, send explicitly.
+
+The composer shows remaining text capacity. **Partial** means only the beginning of that file is included. Empty files and files with no space left are skipped; successful files stay attached. To include more text, remove the affected files, enter `/book`, then reattach them. If a mode change would shorten a staged file, Send keeps the draft and asks you to switch back or remove files.
+
+## Before enabling tools or sharing a chat
+
+In **Settings → Agent Harness**, add only folders you trust. Review the proposed command or diff before approving. Trusted folders constrain file tools and the shell's starting directory. **The shell runs as your OS user, not in a sandbox.**
+
+Prompts, selected document content, images and tool results can reach the provider. JSON exports can include attachments, tool output and local paths. Neither JSON nor Markdown is automatically scrubbed of sensitive conversation content. Read [privacy, backups and recovery](docs/SECURITY.md) before sharing.
+
+## How it's built
+
+| Layer | Technology and guide |
+|---|---|
+| [Frontend](docs/FRONTEND.md) | Rust + GPUI, Direct3D 11 on Windows, [visual design and motion](IDENTITY.md) |
+| [Backend](docs/BACKEND.md) | In-process Rust + Tokio, Reqwest, OpenAI-compatible HTTP and server-sent events |
+| Documents | `lopdf`, `zip`, `quick-xml`, local BM25 search; `pulldown-cmark` for rendered Markdown |
+| [Agent harness](docs/HARNESS.md) | Rust permission engine, filesystem tools, PowerShell or `sh` |
+| [Storage](docs/SECURITY.md) | Local JSON files; Windows DPAPI for saved provider keys |
+
+[Architecture](docs/ARCHITECTURE.md) · [Build, test and measure](docs/DEVELOPMENT.md) · [Agent instructions](AGENTS.md)
+
+## License
+
+Utter Harness is released under the [MIT License](LICENSE).
+
+The bundled typefaces are not covered by that license: [Inter](assets/fonts/OFL-Inter.txt) by The Inter Project Authors and [JetBrains Mono](assets/fonts/OFL-JetBrainsMono.txt) by JetBrains are each distributed under the SIL Open Font License 1.1. Their license texts ship alongside the font files in `assets/fonts/`.

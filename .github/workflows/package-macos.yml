@@ -1,0 +1,83 @@
+name: Package macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Target macOS architecture
+        type: choice
+        default: universal
+        options:
+          - universal
+          - arm64
+          - x86_64
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          case "${{ inputs.arch || 'universal' }}" in
+            universal)
+              rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+              ;;
+            arm64)
+              rustup target add --toolchain stable aarch64-apple-darwin
+              ;;
+            x86_64)
+              rustup target add --toolchain stable x86_64-apple-darwin
+              ;;
+          esac
+
+      - name: Verify Xcode and Metal toolchain
+        run: |
+          sw_vers
+          uname -m
+          rustc +stable -vV
+          xcodebuild -version
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --sdk macosx metal --version
+          fi
+          xcrun --sdk macosx --find metallib
+
+      - name: Build release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          arch="${{ inputs.arch || 'universal' }}"
+          if [[ "$arch" == "universal" || "$arch" == "arm64" ]]; then
+            cargo +stable build --release --locked --target aarch64-apple-darwin
+          fi
+          if [[ "$arch" == "universal" || "$arch" == "x86_64" ]]; then
+            cargo +stable build --release --locked --target x86_64-apple-darwin
+          fi
+
+      - name: Package .app, .dmg, and .zip
+        run: |
+          arch="${{ inputs.arch || 'universal' }}"
+          args=(--out dist)
+          if [[ "$arch" == "universal" || "$arch" == "arm64" ]]; then
+            args+=(--arm64 target/aarch64-apple-darwin/release/utter-harness)
+          fi
+          if [[ "$arch" == "universal" || "$arch" == "x86_64" ]]; then
+            args+=(--x86_64 target/x86_64-apple-darwin/release/utter-harness)
+          fi
+          bash scripts/package-macos.sh "${args[@]}"
+
+      - name: Upload macOS package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: utter-harness-macos-${{ inputs.arch || 'universal' }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
