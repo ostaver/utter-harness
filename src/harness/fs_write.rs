@@ -1302,7 +1302,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let res = EditTool.execute(
             &json!({"path": link.to_string_lossy(), "old_string": "alpha", "new_string": "BETA"}),
-            &test_ctx(),
+            &test_ctx_for(&dir),
         );
         assert!(res.is_err(), "expected identity abort");
         // The swap target was left untouched.
