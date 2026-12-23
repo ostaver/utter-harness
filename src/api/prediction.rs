@@ -136,6 +136,8 @@ impl PredictionPrefix {
             tools: HashMap::new(),
             responses_slots: HashMap::new(),
             next_responses_slot: 0,
+            web_citations: Vec::new(),
+            streamed_text: String::new(),
         };
         completion.read_response(response).await?;
         if !completion.tools.is_empty() {

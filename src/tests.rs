@@ -2064,6 +2064,7 @@ fn test_restore_backup_file_roundtrip_and_rejects_outside_backups_dir() {
         cancel: Arc::new(AtomicBool::new(false)),
         deadline: Instant::now() + Duration::from_secs(10),
         shell_timeout: Duration::from_secs(10),
+        web: Default::default(),
     };
     let res = EditTool
         .execute(

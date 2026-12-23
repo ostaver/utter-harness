@@ -18,7 +18,8 @@ pub const CHATGPT_API_BASE_URL: &str = "https://api.openai.com/v1";
 pub const CHATGPT_RESOURCE: &str = "https://api.openai.com/v1";
 pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 pub const AGENT_NAME_HINT: &str = "Utter Harness";
-pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5";
+pub const DEFAULT_CHATGPT_MODEL: &str = "luna-6";
+pub const DEFAULT_OPENAI_REASONING_EFFORT: &str = "medium";
 pub const REQUIRED_PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const REQUESTED_SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";

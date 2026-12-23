@@ -917,6 +917,7 @@ mod tests {
             cancel: std::sync::Arc::new(AtomicBool::new(false)),
             deadline: std::time::Instant::now() + Duration::from_secs(10),
             shell_timeout: Duration::from_secs(10),
+            web: Default::default(),
         }
     }
 

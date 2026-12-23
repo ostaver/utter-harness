@@ -372,6 +372,8 @@ pub struct Settings {
     // Harness (agent tools) configuration
     #[serde(default)]
     pub harness_enabled: bool,
+    #[serde(default = "default_true")]
+    pub harness_auto_approve: bool,
     #[serde(
         default = "default_harness_max_iterations",
         deserialize_with = "deserialize_harness_max_iterations"
@@ -386,6 +388,12 @@ pub struct Settings {
     pub trusted_folders: Vec<String>,
     #[serde(default)]
     pub permission_rules: Vec<crate::harness::permission::Rule>,
+
+    // Web search backend routing (web search itself is always enabled)
+    #[serde(default)]
+    pub web_search_provider: String,
+    #[serde(default)]
+    pub searxng_endpoint: String,
 }
 
 fn default_temperature() -> f64 {
@@ -460,10 +468,13 @@ impl std::fmt::Debug for Settings {
             .field("language", &self.language)
             .field("contrast", &self.contrast)
             .field("harness_enabled", &self.harness_enabled)
+            .field("harness_auto_approve", &self.harness_auto_approve)
             .field("harness_max_iterations", &self.harness_max_iterations)
             .field("shell_timeout_s", &self.shell_timeout_s)
             .field("trusted_folders", &self.trusted_folders)
             .field("permission_rules_len", &self.permission_rules.len())
+            .field("web_search_provider", &self.web_search_provider)
+            .field("searxng_endpoint", &self.searxng_endpoint)
             .finish()
     }
 }
@@ -493,10 +504,13 @@ impl Default for Settings {
             language: Language::default(),
             contrast: false,
             harness_enabled: false,
+            harness_auto_approve: true,
             harness_max_iterations: default_harness_max_iterations(),
             shell_timeout_s: default_shell_timeout_s(),
             trusted_folders: Vec::new(),
             permission_rules: Vec::new(),
+            web_search_provider: String::new(),
+            searxng_endpoint: String::new(),
         }
     }
 }
@@ -511,6 +525,18 @@ pub enum ProviderMode {
 }
 
 impl Settings {
+    pub fn permission_engine(&self) -> crate::harness::PermissionEngine {
+        let mut engine = crate::harness::PermissionEngine::new(
+            self.trusted_folders
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            self.permission_rules.clone(),
+        );
+        engine.set_auto_approve(self.harness_auto_approve);
+        engine
+    }
+
     pub fn effective_provider_mode(&self, env: &EnvConfig) -> ProviderMode {
         if let Some(mode) = self.provider_mode {
             return mode;
@@ -544,6 +570,60 @@ pub enum MotionMode {
     Balanced,
     #[serde(alias = "reduced")]
     None,
+}
+
+#[cfg(test)]
+mod harness_settings_tests {
+    use super::*;
+
+    #[test]
+    fn harness_yolo_is_default_and_saved_opt_out_survives_reload() {
+        let root = std::env::temp_dir();
+        let command = serde_json::json!({"command": "git status"});
+        for mut settings in [
+            Settings::default(),
+            serde_json::from_str(r#"{"harnessEnabled":true}"#).unwrap(),
+        ] {
+            settings.trusted_folders = vec![root.to_string_lossy().into_owned()];
+            assert_eq!(
+                settings.permission_engine().decide("bash", &command),
+                crate::harness::Decision::Allow
+            );
+            settings.harness_auto_approve = false;
+            let saved = serde_json::to_string(&settings).unwrap();
+            let reloaded: Settings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(
+                reloaded.permission_engine().decide("bash", &command),
+                crate::harness::Decision::Ask
+            );
+        }
+    }
+
+    #[test]
+    fn web_runtime_config_wires_cross_provider_chatgpt_token_and_redacts_debug() {
+        let mut env = EnvConfig::load();
+        env.web_search.tavily_api_key = "tvly-secret".into();
+        env.web_search.exa_api_key = "exa-secret".into();
+        env.web_search.order = vec!["exa".into(), "openai".into()];
+        let mut settings = Settings {
+            provider_mode: Some(ProviderMode::ApiKey),
+            web_search_provider: "exa".into(),
+            searxng_endpoint: "https://searx.example".into(),
+            ..Settings::default()
+        };
+        settings.chatgpt_auth.access_token = "oauth-secret".into();
+
+        let cfg = env.build_web_runtime_config(&settings);
+        assert_eq!(cfg.preferred_provider, "exa");
+        assert_eq!(cfg.searxng_endpoint, "https://searx.example");
+        assert_eq!(cfg.openai_search_token, "oauth-secret");
+        assert_eq!(cfg.tavily_api_key, "tvly-secret");
+        assert_eq!(cfg.order, vec!["exa", "openai"]);
+
+        let env_dbg = format!("{env:?}");
+        assert!(!env_dbg.contains("tvly-secret"));
+        assert!(!env_dbg.contains("exa-secret"));
+    }
 }
 
 #[cfg(test)]
@@ -645,6 +725,51 @@ pub struct EnvConfig {
     pub subq_api_key: String,
     pub subq_api_base_url: String,
     pub subq_model: String,
+    pub web_search: WebSearchEnvConfig,
+}
+
+#[derive(Clone, Default)]
+pub struct WebSearchEnvConfig {
+    pub provider: String,
+    pub order: Vec<String>,
+    pub exclude: Vec<String>,
+    pub searxng_endpoint: String,
+    pub tavily_api_key: String,
+    pub exa_api_key: String,
+    pub brave_api_key: String,
+    pub perplexity_api_key: String,
+    pub kagi_api_key: String,
+    pub firecrawl_api_key: String,
+    pub jina_api_key: String,
+    pub ollama_api_key: String,
+    pub openai_api_key: String,
+    pub anthropic_api_key: String,
+    pub gemini_api_key: String,
+}
+
+impl std::fmt::Debug for WebSearchEnvConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebSearchEnvConfig")
+            .field("provider", &self.provider)
+            .field("order", &self.order)
+            .field("exclude", &self.exclude)
+            .field("searxng_endpoint", &self.searxng_endpoint)
+            .field("tavily_api_key", &redact_secret(&self.tavily_api_key))
+            .field("exa_api_key", &redact_secret(&self.exa_api_key))
+            .field("brave_api_key", &redact_secret(&self.brave_api_key))
+            .field(
+                "perplexity_api_key",
+                &redact_secret(&self.perplexity_api_key),
+            )
+            .field("kagi_api_key", &redact_secret(&self.kagi_api_key))
+            .field("firecrawl_api_key", &redact_secret(&self.firecrawl_api_key))
+            .field("jina_api_key", &redact_secret(&self.jina_api_key))
+            .field("ollama_api_key", &redact_secret(&self.ollama_api_key))
+            .field("openai_api_key", &redact_secret(&self.openai_api_key))
+            .field("anthropic_api_key", &redact_secret(&self.anthropic_api_key))
+            .field("gemini_api_key", &redact_secret(&self.gemini_api_key))
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for EnvConfig {
@@ -662,6 +787,7 @@ impl std::fmt::Debug for EnvConfig {
             .field("subq_api_key", &redact_secret(&self.subq_api_key))
             .field("subq_api_base_url", &self.subq_api_base_url)
             .field("subq_model", &self.subq_model)
+            .field("web_search", &self.web_search)
             .finish()
     }
 }
@@ -773,6 +899,92 @@ impl EnvConfig {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_SUBQ_MODEL.to_string()),
+            web_search: {
+                let split_csv = |key: &str| -> Vec<String> {
+                    var(key)
+                        .ok()
+                        .map(|raw| {
+                            raw.split([',', ' ', ';'])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                WebSearchEnvConfig {
+                    provider: var("WEB_SEARCH_PROVIDER").unwrap_or_default(),
+                    order: split_csv("WEB_SEARCH_ORDER"),
+                    exclude: split_csv("WEB_SEARCH_EXCLUDE"),
+                    searxng_endpoint: var("SEARXNG_ENDPOINT")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| var("SEARXNG_URL").ok().filter(|s| !s.trim().is_empty()))
+                        .unwrap_or_default(),
+                    tavily_api_key: var("TAVILY_API_KEY").unwrap_or_default(),
+                    exa_api_key: var("EXA_API_KEY").unwrap_or_default(),
+                    brave_api_key: var("BRAVE_API_KEY").unwrap_or_default(),
+                    perplexity_api_key: var("PERPLEXITY_API_KEY").unwrap_or_default(),
+                    kagi_api_key: var("KAGI_API_KEY").unwrap_or_default(),
+                    firecrawl_api_key: var("FIRECRAWL_API_KEY").unwrap_or_default(),
+                    jina_api_key: var("JINA_API_KEY").unwrap_or_default(),
+                    ollama_api_key: var("OLLAMA_API_KEY").unwrap_or_default(),
+                    openai_api_key: var("OPENAI_API_KEY").unwrap_or_default(),
+                    anthropic_api_key: var("ANTHROPIC_API_KEY").unwrap_or_default(),
+                    gemini_api_key: var("GEMINI_API_KEY")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| var("GOOGLE_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+                        .unwrap_or_default(),
+                }
+            },
+        }
+    }
+
+    /// Assembles the runtime web-search and reader configuration for tool calls,
+    /// combining Settings preferences, `.env`/process keys, and any active
+    /// ChatGPT OAuth or OpenAI API credentials for cross-provider search.
+    pub fn build_web_runtime_config(
+        &self,
+        settings: &Settings,
+    ) -> crate::harness::web::WebRuntimeConfig {
+        let preferred_provider = if !settings.web_search_provider.trim().is_empty() {
+            settings.web_search_provider.trim().to_string()
+        } else {
+            self.web_search.provider.trim().to_string()
+        };
+        let searxng_endpoint = if !settings.searxng_endpoint.trim().is_empty() {
+            settings.searxng_endpoint.trim().to_string()
+        } else {
+            self.web_search.searxng_endpoint.trim().to_string()
+        };
+        let openai_search_token = if !settings.chatgpt_auth.access_token.trim().is_empty() {
+            settings.chatgpt_auth.access_token.trim().to_string()
+        } else if crate::model_filter::is_openai_base_url(self.effective_api_base_url(settings))
+            && !self.effective_api_key(settings).is_empty()
+        {
+            self.effective_api_key(settings).to_string()
+        } else {
+            self.web_search.openai_api_key.trim().to_string()
+        };
+        crate::harness::web::WebRuntimeConfig {
+            preferred_provider,
+            order: self.web_search.order.clone(),
+            exclude: self.web_search.exclude.clone(),
+            searxng_endpoint,
+            tavily_api_key: self.web_search.tavily_api_key.clone(),
+            exa_api_key: self.web_search.exa_api_key.clone(),
+            brave_api_key: self.web_search.brave_api_key.clone(),
+            perplexity_api_key: self.web_search.perplexity_api_key.clone(),
+            kagi_api_key: self.web_search.kagi_api_key.clone(),
+            firecrawl_api_key: self.web_search.firecrawl_api_key.clone(),
+            jina_api_key: self.web_search.jina_api_key.clone(),
+            ollama_api_key: self.web_search.ollama_api_key.clone(),
+            openai_search_token,
+            openai_search_base_url: crate::chatgpt_auth::CHATGPT_API_BASE_URL.to_string(),
+            openai_search_model: crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL.to_string(),
+            anthropic_api_key: self.web_search.anthropic_api_key.clone(),
+            gemini_api_key: self.web_search.gemini_api_key.clone(),
         }
     }
 

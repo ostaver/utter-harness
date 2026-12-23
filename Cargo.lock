@@ -5983,6 +5983,7 @@ dependencies = [
  "dirs",
  "dotenvy",
  "dunce",
+ "flate2",
  "flume",
  "futures-util",
  "gpui",

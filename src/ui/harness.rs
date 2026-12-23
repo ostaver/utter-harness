@@ -29,14 +29,7 @@ impl UtterApp {
     /// Rebuilds the engine from `Settings` while preserving session grants.
     pub fn sync_engine_from_settings(&mut self) {
         let session: Vec<_> = self.permission_engine.session_rules().to_vec();
-        let mut engine = PermissionEngine::new(
-            self.settings
-                .trusted_folders
-                .iter()
-                .map(std::path::PathBuf::from)
-                .collect(),
-            self.settings.permission_rules.clone(),
-        );
+        let mut engine = self.settings.permission_engine();
         for rule in session {
             engine.add_session_rule(rule);
         }
@@ -427,12 +420,39 @@ impl UtterApp {
         backdrop.child(panel).into_any_element()
     }
 
-    /// Wire-format tool schemas when the harness is enabled.
-    pub fn harness_tool_schemas(&self) -> Option<Vec<Value>> {
-        if !self.settings.harness_enabled {
-            return None;
+    /// Whether a specific tool is allowed: web tools are always enabled, while
+    /// local workspace/shell tools follow `harness_enabled`.
+    pub fn tool_enabled_by_settings(&self, tool: &str) -> bool {
+        if crate::harness::web::is_web_tool(tool) {
+            true
+        } else {
+            self.settings.harness_enabled
         }
-        Some(shared_default_registry().wire_schemas())
+    }
+
+    /// Wire-format tool schemas for the resolved provider protocol.
+    /// - Web tools are always enabled (ChatGPT `OpenAiResponses` gets OpenAI's
+    ///   native `web_search` with automatic fallback to local `web_search` in
+    ///   `api.rs` plus local `web_fetch`; API Key `ChatCompletions` gets local
+    ///   `web_search` and `web_fetch`).
+    /// - Local file/shell tools are included when `harness_enabled` is on.
+    pub fn tool_schemas_for_protocol(
+        &self,
+        protocol: crate::provider::ApiProtocol,
+    ) -> Option<Vec<Value>> {
+        let local = self.settings.harness_enabled;
+        let native_search = protocol == crate::provider::ApiProtocol::OpenAiResponses;
+        let mut schemas = shared_default_registry().wire_schemas_filtered(|name| {
+            if crate::harness::web::is_web_tool(name) {
+                !(native_search && name == "web_search")
+            } else {
+                local
+            }
+        });
+        if native_search {
+            schemas.push(json!({ "type": "web_search" }));
+        }
+        (!schemas.is_empty()).then_some(schemas)
     }
 
     // ===== Round counting =====
@@ -504,26 +524,251 @@ impl UtterApp {
         // require serial tool rounds. Always recheck ownership after waiting.
         let lock = self.tool_lock.clone();
         let rt = self.rt.clone();
+        let http_client = self.http.clone();
         let shell_timeout = Duration::from_secs(self.settings.shell_timeout_s.clamp(5, 300));
+        let needs_web_oauth_refresh = calls.iter().any(|c| c.name == "web_search")
+            && self.settings.chatgpt_auth.is_signed_in()
+            && self
+                .settings
+                .chatgpt_auth
+                .needs_refresh(chrono::Utc::now().timestamp())
+            && self.settings.chatgpt_auth.can_refresh();
+        let refresh_auth_snapshot =
+            needs_web_oauth_refresh.then(|| self.settings.chatgpt_auth.clone());
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let _guard = lock.lock().await;
+            // Keep cross-provider OpenAI search side-calls authenticated even
+            // when the active chat model is on an API-key provider.
+            if let Some(auth) = refresh_auth_snapshot {
+                let (tx, rx) = flume::bounded(1);
+                let client = http_client.clone();
+                rt.spawn(async move {
+                    let res = crate::chatgpt_auth::ensure_fresh_auth(
+                        &client,
+                        &crate::chatgpt_auth::OAuthEndpoints::default(),
+                        &auth,
+                    )
+                    .await;
+                    let _ = tx.send(res);
+                });
+                if let Ok(Ok(Some(updated))) = rx.recv_async().await {
+                    let _ = this.update(cx, |this, _| {
+                        this.apply_refreshed_chatgpt_auth(updated);
+                    });
+                }
+            }
             let registry = shared_default_registry().clone();
-            for call in calls {
-                let alive = this.update(cx, |this, cx| {
-                    if !this.is_current(&chat_id, &cancel) {
-                        return false;
+            let mut idx = 0usize;
+            while idx < calls.len() {
+                // Fast path: execute contiguous auto-allowed read-only / web calls
+                // concurrently (bounded to 4 in-flight tasks) while preserving exact
+                // card order and cooperative cancellation.
+                let mut par_end = idx;
+                while par_end < calls.len() && is_parallel_safe_tool(&calls[par_end].name) {
+                    par_end += 1;
+                }
+                if par_end - idx >= 2 {
+                    let parsed_slice: Option<Vec<Value>> = calls[idx..par_end]
+                        .iter()
+                        .map(|c| {
+                            serde_json::from_str::<Value>(&c.arguments)
+                                .ok()
+                                .filter(|v| v.is_object())
+                        })
+                        .collect();
+                    if let Some(parsed_batch) = parsed_slice {
+                        let batch_prep = this.update(cx, |this, cx| {
+                            if !this.is_current(&chat_id, &cancel) {
+                                return None;
+                            }
+                            let mut ready: Vec<(String, String, Value)> =
+                                Vec::with_capacity(parsed_batch.len());
+                            for (c, raw) in calls[idx..par_end].iter().zip(parsed_batch.iter()) {
+                                if registry.get(&c.name).is_none()
+                                    || !this.tool_enabled_by_settings(&c.name)
+                                {
+                                    return Some(Err(()));
+                                }
+                                let mut canonical = raw.clone();
+                                if !this.permission_engine.canonicalize_args(&c.name, &mut canonical)
+                                    || !this
+                                        .permission_engine
+                                        .has_required_primary_arg(&c.name, &canonical)
+                                    || this.permission_engine.decide(&c.name, &canonical)
+                                        != Decision::Allow
+                                {
+                                    return Some(Err(()));
+                                }
+                                ready.push((c.id.clone(), c.name.clone(), canonical));
+                            }
+                            let roots = this.permission_engine.roots().to_vec();
+                            let web_cfg = this.env.build_web_runtime_config(&this.settings);
+                            let mut jobs: Vec<(String, String, Value)> =
+                                Vec::with_capacity(ready.len());
+                            if let Some(chat) = this.chat_mut(&chat_id) {
+                                for (call_id, tool_name, canonical) in ready {
+                                    let msg_id = Uuid::new_v4().to_string();
+                                    let card_summary = summarize_args(&tool_name, &canonical);
+                                    chat.messages.push(Message {
+                                        id: msg_id.clone(),
+                                        role: Role::Tool,
+                                        content: String::new(),
+                                        error: None,
+                                        interruption: None,
+                                        notice: None,
+                                        thinking: None,
+                                        thought_ms: None,
+                                        work_ms: None,
+                                        model: None,
+                                        usage: None,
+                                        tokens_per_second: None,
+                                        attachments: Vec::new(),
+                                        suggestion: None,
+                                        tool_calls: None,
+                                        tool_call_id: Some(call_id),
+                                        tool_info: Some(ToolInfo {
+                                            name: tool_name.clone(),
+                                            args: card_summary,
+                                            running: true,
+                                            is_error: false,
+                                            summary: None,
+                                            diff: None,
+                                            duration_ms: None,
+                                            target_path: None,
+                                            backup_path: None,
+                                            post_write_hash: None,
+                                            restored: false,
+                                        }),
+                                    });
+                                    jobs.push((msg_id, tool_name, canonical));
+                                }
+                                chat.updated_at = chrono::Utc::now().timestamp_millis();
+                            }
+                            cx.notify();
+                            Some(Ok((jobs, roots, web_cfg)))
+                        });
+                        match batch_prep {
+                            Ok(Some(Ok((jobs, roots, web_cfg)))) => {
+                                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+                                let (done_tx, done_rx) = flume::bounded(jobs.len().max(1));
+                                for (msg_id, tool_name, args_run) in jobs {
+                                    let sem = sem.clone();
+                                    let done_tx = done_tx.clone();
+                                    let registry = registry.clone();
+                                    let cancel = cancel.clone();
+                                    let roots = roots.clone();
+                                    let web_cfg = web_cfg.clone();
+                                    let rt_inner = rt.clone();
+                                    rt.spawn(async move {
+                                        let Ok(_permit) = sem.acquire_owned().await else {
+                                            return;
+                                        };
+                                        let started = Instant::now();
+                                        let ctx = crate::harness::ToolContext {
+                                            roots,
+                                            cancel,
+                                            deadline: Instant::now() + shell_timeout,
+                                            shell_timeout,
+                                            web: web_cfg,
+                                        };
+                                        let res = match rt_inner
+                                            .spawn_blocking(move || match registry.get(&tool_name) {
+                                                Some(tool) => tool.execute(&args_run, &ctx),
+                                                None => Ok(crate::harness::ToolResult::err(
+                                                    format!("unknown tool: {tool_name}"),
+                                                )),
+                                            })
+                                            .await
+                                        {
+                                            Ok(Ok(res)) => res,
+                                            Ok(Err(e)) => crate::harness::ToolResult::err(format!(
+                                                "tool failed: {e}"
+                                            )),
+                                            Err(_) => crate::harness::ToolResult::err(
+                                                "tool task panicked",
+                                            ),
+                                        };
+                                        let duration_ms = started.elapsed().as_millis() as u64;
+                                        let _ = done_tx.send((msg_id, duration_ms, res));
+                                    });
+                                }
+                                drop(done_tx);
+                                while let Ok((msg_id, duration_ms, result)) =
+                                    done_rx.recv_async().await
+                                {
+                                    let still_alive = this
+                                        .update(cx, |this, cx| {
+                                            if !this.is_current(&chat_id, &cancel) {
+                                                return false;
+                                            }
+                                            if let Some(chat) = this.chat_mut(&chat_id) {
+                                                if let Some(m) = chat
+                                                    .messages
+                                                    .iter_mut()
+                                                    .find(|m| m.id == msg_id)
+                                                {
+                                                    m.content = result.content.clone();
+                                                    m.error = Some(result.is_error);
+                                                    if let Some(info) = m.tool_info.as_mut() {
+                                                        info.running = false;
+                                                        info.is_error = result.is_error;
+                                                        info.summary = result.summary.clone();
+                                                        info.diff = result.diff.clone();
+                                                        info.duration_ms = Some(duration_ms);
+                                                        info.target_path =
+                                                            result.target_path.clone();
+                                                        info.backup_path =
+                                                            result.backup_path.clone();
+                                                        info.post_write_hash =
+                                                            result.post_write_hash;
+                                                        info.restored = false;
+                                                    }
+                                                }
+                                                chat.updated_at =
+                                                    chrono::Utc::now().timestamp_millis();
+                                            }
+                                            cx.notify();
+                                            true
+                                        })
+                                        .unwrap_or(false);
+                                    if !still_alive {
+                                        return;
+                                    }
+                                }
+                                let persisted = this
+                                    .update(cx, |this, cx| {
+                                        if !this.is_current(&chat_id, &cancel) {
+                                            return false;
+                                        }
+                                        this.persist();
+                                        cx.notify();
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                if !persisted {
+                                    return;
+                                }
+                                idx = par_end;
+                                continue;
+                            }
+                            Ok(None) | Err(_) => return,
+                            Ok(Some(Err(()))) => {
+                                // Fall through to the serial path (handles Ask/Deny/errors cleanly).
+                            }
+                        }
                     }
-                    if !this.settings.harness_enabled {
-                        this.cancel_run(&chat_id);
-                        this.persist();
-                        cx.notify();
-                        return false;
-                    }
-                    true
-                }).unwrap_or(false);
-                if !alive { return; }
+                }
+
+                let call = calls[idx].clone();
+                idx += 1;
+                let alive = this
+                    .update(cx, |this, _| this.is_current(&chat_id, &cancel))
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
                 let tool_exists = registry.get(&call.name).is_some();
                 let parse_res = serde_json::from_str::<Value>(&call.arguments);
                 let (parsed, json_invalid) = match parse_res {
@@ -535,16 +780,18 @@ impl UtterApp {
                 // Decide + canonicalize under one update, then summarize canonical args.
                 let prep = this.update(cx, |this, cx| {
                     let mut args = parsed.clone();
-                    let in_root = if !tool_exists || json_invalid {
+                    let capability_enabled = this.tool_enabled_by_settings(&call.name);
+                    let in_root = if !tool_exists || json_invalid || !capability_enabled {
                         false
                     } else {
                         this.permission_engine.canonicalize_args(&call.name, &mut args)
                     };
                     let has_primary = tool_exists
                         && !json_invalid
+                        && capability_enabled
                         && in_root
                         && this.permission_engine.has_required_primary_arg(&call.name, &args);
-                    let decision = if !tool_exists || json_invalid || !in_root {
+                    let decision = if !tool_exists || json_invalid || !capability_enabled || !in_root {
                         Decision::Deny
                     } else {
                         this.permission_engine.decide(&call.name, &args)
@@ -555,10 +802,20 @@ impl UtterApp {
                         && this.permission_engine.can_grant(&call.name, &args, Scope::Always);
                     let deny_reason = if !tool_exists {
                         Some(format!("unknown tool: {}", call.name))
+                    } else if !capability_enabled {
+                        if crate::harness::web::is_web_tool(&call.name) {
+                            Some("web search and browsing is currently disabled".to_string())
+                        } else {
+                            Some("local agent harness tools are currently disabled".to_string())
+                        }
                     } else if json_invalid {
                         Some("invalid JSON arguments for tool call; pass a valid JSON object matching the tool schema".to_string())
                     } else if !in_root {
-                        Some("path or cwd is outside the configured trusted workspace folders (or no trusted folder is configured)".to_string())
+                        if crate::harness::web::is_web_tool(&call.name) {
+                            Some("invalid URL or query for web tool (expected public http:// or https:// URL without credentials)".to_string())
+                        } else {
+                            Some("path or cwd is outside the configured trusted workspace folders (or no trusted folder is configured)".to_string())
+                        }
                     } else if !has_primary {
                         Some("missing required argument for tool call".to_string())
                     } else if decision == Decision::Deny {
@@ -738,7 +995,8 @@ impl UtterApp {
                             .update(cx, |this, _| {
                                 let mut fresh = args.clone();
                                 let roots = this.permission_engine.roots().to_vec();
-                                let unchanged = this.settings.harness_enabled
+                                let web_cfg = this.env.build_web_runtime_config(&this.settings);
+                                let unchanged = this.tool_enabled_by_settings(&call.name)
                                     && this.is_current(&chat_id, &cancel)
                                     && !cancel.load(Ordering::Relaxed)
                                     && this.permission_engine.canonicalize_args(&call.name, &mut fresh)
@@ -756,9 +1014,14 @@ impl UtterApp {
                                 {
                                     this.sync_harness_settings_from_engine();
                                 }
-                                (unchanged, fresh, roots)
+                                (unchanged, fresh, roots, web_cfg)
                             })
-                            .unwrap_or((false, args.clone(), engine_roots.clone()));
+                            .unwrap_or((
+                                false,
+                                args.clone(),
+                                engine_roots.clone(),
+                                crate::harness::web::WebRuntimeConfig::default(),
+                            ));
                         if !revalidated_args.0 {
                             crate::harness::ToolResult::err(
                                 "denied: target, permissions or active turn changed before execution",
@@ -781,6 +1044,7 @@ impl UtterApp {
                                 cancel: cancel.clone(),
                                 deadline: Instant::now() + Duration::from_secs(deadline_secs),
                                 shell_timeout,
+                                web: revalidated_args.3,
                             };
                             let tool_name = call.name.clone();
                             let args_run = revalidated_args.1;
@@ -939,7 +1203,8 @@ impl UtterApp {
         let tool_icon = match tool.as_str() {
             "bash" => "icons/bolt.svg",
             "edit" => "icons/edit.svg",
-            "grep" | "glob" => "icons/search.svg",
+            "grep" | "glob" | "web_search" => "icons/search.svg",
+            "web_fetch" => "icons/globe.svg",
             _ => "icons/file-text.svg",
         };
 
@@ -1673,6 +1938,32 @@ impl UtterApp {
         );
 
         if on {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(self.settings_toggle(
+                        "harness-yolo-toggle",
+                        text.settings_harness_yolo(),
+                        self.settings.harness_auto_approve,
+                        theme,
+                        cx,
+                        |this, on, cx| {
+                            this.settings.harness_auto_approve = on;
+                            this.permission_engine.set_auto_approve(on);
+                            this.schedule_persist();
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(text.settings_harness_yolo_hint()),
+                    ),
+            );
+
             // Trusted folders
             let mut folders = div().flex().flex_col().gap_1();
             if roots.is_empty() {
@@ -2223,6 +2514,15 @@ where
         .child(label.to_string())
 }
 
+/// Read-only and web tools that may run concurrently within a single tool batch
+/// when auto-approved (never mutating file or shell tools).
+fn is_parallel_safe_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "web_search" | "web_fetch" | "read_file" | "list_dir" | "glob" | "grep"
+    )
+}
+
 /// Appends synthetic `"cancelled by user"` `Role::Tool` replies for any
 /// unexecuted calls so OpenAI-compatible APIs never fail with orphaned `tool_calls`.
 fn tool_reply_ids(messages: &[Message], assistant_pos: usize) -> HashSet<String> {
@@ -2343,6 +2643,26 @@ fn format_approval_preview(
             }
             format!("{path} {meta}\n---\n{content}")
         }
+        "web_search" => {
+            let mut out = get("query").unwrap_or_default();
+            if let Some(domains) = args.get("domains").and_then(Value::as_array) {
+                let list: Vec<&str> = domains.iter().filter_map(Value::as_str).collect();
+                if !list.is_empty() {
+                    out.push_str(&format!("\n[domains: {}]", list.join(", ")));
+                }
+            }
+            if let Some(recency) = get("recency") {
+                out.push_str(&format!(" [recency: {recency}]"));
+            }
+            out
+        }
+        "web_fetch" => {
+            let mut out = get("url").unwrap_or_default();
+            if let Some(q) = get("query").filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("\n[query: {q}]"));
+            }
+            out
+        }
         _ => summarize_args(tool, args),
     }
 }
@@ -2366,6 +2686,31 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
         ),
         "write_file" => get("path").unwrap_or_default(),
         "edit" => get("path").unwrap_or_default(),
+        "web_search" => {
+            let q = get("query").unwrap_or_default();
+            if let Some(domains) = args.get("domains").and_then(Value::as_array) {
+                let list: Vec<&str> = domains.iter().filter_map(Value::as_str).take(3).collect();
+                if !list.is_empty() {
+                    return format!("{q} ({})", list.join(", "));
+                }
+            }
+            q
+        }
+        "web_fetch" => {
+            let url = get("url").unwrap_or_default();
+            let count = url.chars().count();
+            let short_url = if count > 100 {
+                let s: String = url.chars().take(100).collect();
+                format!("{s}…")
+            } else {
+                url
+            };
+            if let Some(q) = get("query").filter(|s| !s.trim().is_empty()) {
+                format!("{short_url} · {q}")
+            } else {
+                short_url
+            }
+        }
         "bash" => {
             let cmd = get("command").unwrap_or_default();
             let count = cmd.chars().count();

@@ -587,6 +587,7 @@ pub struct UtterApp {
     pub abl_key_input: Entity<TextInput>,
     pub abl_base_url_input: Entity<TextInput>,
     pub abl_model_input: Entity<TextInput>,
+    pub searxng_endpoint_input: Entity<TextInput>,
 
     // Expandable message sections
     pub expanded_thinking: HashSet<String>,
@@ -768,6 +769,14 @@ impl UtterApp {
             TextInput::new(&env.abl_model, false, cx)
                 .with_value(persisted.settings.abl_model.clone())
         });
+        let searxng_endpoint_input = cx.new(|cx| {
+            let ph = if env.web_search.searxng_endpoint.is_empty() {
+                language.searxng_placeholder()
+            } else {
+                env.web_search.searxng_endpoint.as_str()
+            };
+            TextInput::new(ph, false, cx).with_value(persisted.settings.searxng_endpoint.clone())
+        });
 
         let hovers = cx.new(|_| HoverSet::default());
 
@@ -786,6 +795,7 @@ impl UtterApp {
             &abl_key_input,
             &abl_base_url_input,
             &abl_model_input,
+            &searxng_endpoint_input,
         ] {
             cx.observe(ti, |this, _, cx| {
                 this.caret_reset_at = Instant::now();
@@ -1020,6 +1030,19 @@ impl UtterApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &searxng_endpoint_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(v) => {
+                    this.settings.searxng_endpoint = v.clone();
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => this.close_top_overlay(cx),
+                _ => {}
+            },
+        )
+        .detach();
 
         // Housekeeping and real deadlines are independent of animation frames.
         cx.spawn(async move |this, cx| {
@@ -1112,13 +1135,7 @@ impl UtterApp {
         })
         .detach();
 
-        let engine_roots: Vec<PathBuf> = persisted
-            .settings
-            .trusted_folders
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        let permission_rules = persisted.settings.permission_rules.clone();
+        let permission_engine = persisted.settings.permission_engine();
         let sidebar_anim = if persisted.sidebar_collapsed {
             0.0
         } else {
@@ -1235,13 +1252,11 @@ impl UtterApp {
             abl_key_input,
             abl_base_url_input,
             abl_model_input,
+            searxng_endpoint_input,
             expanded_thinking: HashSet::new(),
             expanded_compaction: HashSet::new(),
             expanded_tools: HashSet::new(),
-            permission_engine: crate::harness::PermissionEngine::new(
-                engine_roots,
-                permission_rules,
-            ),
+            permission_engine,
             pending_approval: None,
             last_focused_approval_id: None,
             messages_scroll: ListState::new(0, ListAlignment::Top, px(400.0)),
@@ -1644,6 +1659,7 @@ impl UtterApp {
             &self.abl_key_input,
             &self.abl_base_url_input,
             &self.abl_model_input,
+            &self.searxng_endpoint_input,
         ]
         .iter()
         .any(|ti| ti.read(cx).focus_handle.is_focused(window))
@@ -1905,10 +1921,29 @@ impl UtterApp {
         self.settings.effective_provider_mode(&self.env)
     }
 
+    pub fn is_openai_provider(&self) -> bool {
+        self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt
+            || crate::model_filter::is_openai_base_url(
+                self.env.effective_api_base_url(&self.settings),
+            )
+    }
+
     pub fn effective_default_model(&self) -> &str {
         match self.effective_provider_mode() {
             crate::models::ProviderMode::ChatGpt => crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
-            crate::models::ProviderMode::ApiKey => self.env.default_model.trim(),
+            crate::models::ProviderMode::ApiKey => {
+                let env_def = self.env.default_model.trim();
+                if crate::model_filter::is_openai_base_url(
+                    self.env.effective_api_base_url(&self.settings),
+                ) && (env_def.is_empty()
+                    || env_def == crate::models::DEFAULT_MODEL
+                    || crate::model_filter::is_removed_gpt5_model(env_def))
+                {
+                    crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL
+                } else {
+                    env_def
+                }
+            }
         }
     }
 
@@ -1916,8 +1951,9 @@ impl UtterApp {
         if self.settings.abliterated && self.env.abliterated_enabled(&self.settings) {
             return self.env.effective_abl_model(&self.settings);
         }
-        if !self.settings.model.trim().is_empty() {
-            self.settings.model.trim()
+        let saved = self.settings.model.trim();
+        if !saved.is_empty() && !crate::model_filter::is_removed_gpt5_model(saved) {
+            saved
         } else {
             self.effective_default_model()
         }
@@ -1926,6 +1962,8 @@ impl UtterApp {
     pub fn effective_reasoning_effort(&self) -> String {
         if !self.settings.reasoning_effort.trim().is_empty() {
             self.settings.reasoning_effort.trim().to_string()
+        } else if self.is_openai_provider() {
+            crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string()
         } else {
             self.env.default_reasoning_effort.clone()
         }
@@ -1991,6 +2029,12 @@ impl UtterApp {
         }
         self.settings.provider_mode = Some(mode);
         self.settings.model.clear();
+        if mode == crate::models::ProviderMode::ChatGpt
+            && self.settings.reasoning_effort.trim().is_empty()
+        {
+            self.settings.reasoning_effort =
+                crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string();
+        }
         self.chatgpt_sign_in_error = None;
         self.cancel_prediction();
         self.persist();
@@ -2002,6 +2046,12 @@ impl UtterApp {
         self.settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
         self.settings.api_base_url = base_url.to_string();
         self.settings.model.clear();
+        if crate::model_filter::is_openai_base_url(base_url)
+            && self.settings.reasoning_effort.trim().is_empty()
+        {
+            self.settings.reasoning_effort =
+                crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string();
+        }
         self.api_base_url_input
             .update(cx, |ti, cx| ti.set_value(base_url, cx));
         self.cancel_prediction();
@@ -2132,6 +2182,11 @@ impl UtterApp {
                             this.settings.provider_mode =
                                 Some(crate::models::ProviderMode::ChatGpt);
                             this.settings.model.clear();
+                            if this.settings.reasoning_effort.trim().is_empty() {
+                                this.settings.reasoning_effort =
+                                    crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT
+                                        .to_string();
+                            }
                             this.chatgpt_sign_in_error = None;
                             this.cancel_prediction();
                             this.persist();
@@ -2192,7 +2247,7 @@ impl UtterApp {
             crate::models::ProviderMode::ApiKey => (
                 self.env.effective_api_base_url(&self.settings).to_string(),
                 self.env.effective_api_key(&self.settings).to_string(),
-                self.env.default_model.clone(),
+                self.effective_default_model().to_string(),
                 crate::provider::ApiProtocol::ChatCompletions,
                 None,
             ),
@@ -2320,6 +2375,11 @@ impl UtterApp {
         ] {
             input.update(cx, |input, _| input.placeholder = placeholder.to_owned());
         }
+        if self.env.web_search.searxng_endpoint.is_empty() {
+            self.searxng_endpoint_input.update(cx, |input, _| {
+                input.placeholder = language.searxng_placeholder().to_owned();
+            });
+        }
     }
 
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
@@ -2353,6 +2413,8 @@ impl UtterApp {
             self.update_language_placeholders(cx);
         }
         self.system_prompt_input.update(cx, |ti, cx| ti.clear(cx));
+        self.searxng_endpoint_input
+            .update(cx, |ti, cx| ti.clear(cx));
         self.permission_engine.clear_session_rules();
         self.sync_engine_from_settings();
         self.settings_ui.cancel_reset();

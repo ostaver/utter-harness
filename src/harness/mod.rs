@@ -6,6 +6,7 @@ pub mod fs_write;
 pub mod permission;
 pub mod registry;
 pub mod shell;
+pub mod web;
 
 #[allow(unused_imports)]
 pub use permission::{Decision, Effect, PathResolution, PermissionEngine, Rule, Scope};

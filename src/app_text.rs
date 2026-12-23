@@ -271,7 +271,9 @@ labels! {
     approval_timeout => "approval.timeout", "Auto-denied (timeout)";
     settings_harness => "settings.harness", "Agent Harness";
     settings_harness_enable => "harness.enable", "Enable agent tools";
-    settings_harness_hint => "harness.hint", "The assistant can read, edit and run commands in your trusted folders — always with your approval.";
+    settings_harness_hint => "harness.hint", "The assistant can read and edit files and run commands when a trusted folder is configured.";
+    settings_harness_yolo => "harness.yolo", "YOLO auto-approval";
+    settings_harness_yolo_hint => "harness.yolo.hint", "Automatically approves calls not covered by a rule, including guarded shell commands.";
     settings_trusted_folders => "harness.folders", "Trusted folders";
     settings_trusted_folders_empty => "harness.folders.empty", "No trusted folders yet. File and shell tools need one.";
     settings_add_folder => "settings.add_folder", "Add folder";
@@ -316,6 +318,11 @@ labels! {
     label_abl_key => "label.abl_key", "Abliterated API Key";
     label_abl_base_url => "label.abl_base_url", "Abliterated Base URL";
     label_abl_model => "label.abl_model", "Abliterated Model";
+    label_web_search_backend => "label.web_search_backend", "Web Search Backend";
+    web_search_auto => "web.search.auto", "Auto";
+    label_searxng_url => "label.searxng_url", "SearXNG Endpoint (optional)";
+    searxng_placeholder => "placeholder.searxng", "https://searx.example (self-hosted)";
+    web_search_keyless_hint => "web.search.keyless_hint", "Using keyless search (DuckDuckGo, Bing, Wikipedia). Sign in with ChatGPT or add TAVILY/EXA/BRAVE/PERPLEXITY/KAGI/JINA/FIRECRAWL/OLLAMA/ANTHROPIC/GEMINI keys in .env for priority backends.";
     refresh_models => "refresh.models", "Refresh Models";
     toast_refreshing_models => "toast.refreshing_models", "Refreshing model catalog…";
     find_placeholder => "find.placeholder", "Find in conversation…";
@@ -334,6 +341,15 @@ labels! {
 }
 
 impl Language {
+    pub fn web_search_priority_hint(self, backends: &str) -> String {
+        phrase!(
+            self,
+            "web.search.priority_hint",
+            "Priority backends: {backends} · Keyless fallback: DuckDuckGo, Bing, Wikipedia",
+            backends
+        )
+    }
+
     pub fn worked_for(self, duration: &str) -> String {
         phrase!(self, "work.duration", "Worked for {duration}", duration)
     }
@@ -343,6 +359,13 @@ impl Language {
             "read_file" => phrase!(self, "work.read_group", "Read {count} files", count),
             "list_dir" => phrase!(self, "work.list_group", "Listed {count} directories", count),
             "grep" | "glob" => phrase!(self, "work.search_group", "Ran {count} searches", count),
+            "web_search" => phrase!(
+                self,
+                "work.web_search_group",
+                "Ran {count} web searches",
+                count
+            ),
+            "web_fetch" => phrase!(self, "work.web_fetch_group", "Fetched {count} pages", count),
             "edit" => phrase!(self, "work.edit_group", "Made {count} edits", count),
             "write_file" => phrase!(self, "work.write_group", "Wrote {count} files", count),
             "bash" => phrase!(self, "work.shell_group", "Ran {count} commands", count),
@@ -366,6 +389,20 @@ impl Language {
                 phrase!(self, "work.searching", "Searching for {args}", args)
             }
             ("glob" | "grep", false) => phrase!(self, "work.searched", "Searched for {args}", args),
+            ("web_search", true) => phrase!(
+                self,
+                "work.web_searching",
+                "Searching the web for {args}",
+                args
+            ),
+            ("web_search", false) => phrase!(
+                self,
+                "work.web_searched",
+                "Searched the web for {args}",
+                args
+            ),
+            ("web_fetch", true) => phrase!(self, "work.web_fetching", "Fetching {args}", args),
+            ("web_fetch", false) => phrase!(self, "work.web_fetched", "Fetched {args}", args),
             ("edit", true) => phrase!(self, "work.editing", "Editing {args}", args),
             ("edit", false) => phrase!(self, "work.edited", "Edited {args}", args),
             ("write_file", true) => phrase!(self, "work.writing", "Writing {args}", args),

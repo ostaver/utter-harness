@@ -42,7 +42,9 @@ The composer shows remaining text capacity. **Partial** means only the beginning
 
 ## Before enabling tools or sharing a chat
 
-In **Settings → Agent Harness**, add only folders you trust. Review the proposed command or diff before approving. Trusted folders constrain file tools and the shell's starting directory. **The shell runs as your OS user, not in a sandbox.**
+**Web search & browsing** is always enabled (no trusted folder needed): ChatGPT mode uses OpenAI's built-in search plus local page fetching (`web_fetch`), and API Key mode uses local `web_search` and `web_fetch`.
+
+In **Settings → Agent Harness**, add only folders you trust. When you enable agent tools, [YOLO auto-approval](docs/HARNESS.md#permission-order) is on by default. Turn it off to review unmatched tool calls before they run. Trusted folders constrain file tools and the shell's starting directory. **The shell runs as your OS user, not in a sandbox.**
 
 Prompts, selected document content, images and tool results can reach the provider. JSON exports can include attachments, tool output and local paths. Neither JSON nor Markdown is automatically scrubbed of sensitive conversation content. Read [privacy, backups and recovery](docs/SECURITY.md) before sharing.
 

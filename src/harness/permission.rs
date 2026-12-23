@@ -3,11 +3,9 @@
 //! The engine is deliberately self-contained (no GPUI, no models) so it can be
 //! unit-tested in isolation and serialized into `Settings`.
 //!
-//! Precedence: path/root escapes always `Deny`; a matched rule's `Deny` beats
-//! the destructive-command `Ask` beats `Allow`/`Ask` specificity beats the
-//! default `Ask`; more specific (longer) patterns beat shorter ones. The
-//! destructive-command denylist forces `Ask` for the shell tool no matter
-//! what non-Deny rules say.
+//! Precedence: path/root escapes and matching `Deny` rules win, followed by
+//! guarded shell commands (`Ask`) when YOLO auto-approval is off, then the
+//! most specific matching rule. Auto-approval allows otherwise unmatched calls.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -82,6 +80,7 @@ pub struct PermissionEngine {
     persistent: Vec<Rule>,
     /// Session-scoped rules granted via the approval modal.
     session: Vec<Rule>,
+    auto_approve: bool,
 }
 
 /// Linear-time glob-style matcher where `*` spans any characters (including
@@ -776,6 +775,9 @@ fn normalize_match_string(s: &str, tool: &str) -> String {
     if tool == "bash" {
         return s.to_owned();
     }
+    if crate::harness::web::is_web_tool(tool) {
+        return s.to_ascii_lowercase();
+    }
     if cfg!(windows) {
         // On Windows paths are case-insensitive and `\` is a separator.
         s.replace('\\', "/").to_ascii_lowercase()
@@ -800,8 +802,12 @@ impl PermissionEngine {
             roots,
             raw_roots,
             persistent: persistent_rules,
-            session: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    pub fn set_auto_approve(&mut self, auto_approve: bool) {
+        self.auto_approve = auto_approve;
     }
 
     pub fn roots(&self) -> &[PathBuf] {
@@ -939,7 +945,7 @@ impl PermissionEngine {
     }
 
     /// The primary match string for rule patterns: path-like args use their
-    /// canonical path; shell uses the raw command; otherwise the first string arg.
+    /// canonical path; shell uses the raw command; web tools use query/URL.
     fn primary_arg<'a>(
         &self,
         tool: &str,
@@ -952,6 +958,19 @@ impl PermissionEngine {
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+        }
+        if tool == "web_search" {
+            return args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if tool == "web_fetch" {
+            return args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(crate::harness::web::normalize_web_url);
         }
         if let Some(c) = canonical {
             return Some(c.to_string());
@@ -979,11 +998,35 @@ impl PermissionEngine {
     }
 
     /// Rewrites path-like argument strings (`path`, `cwd`) into their canonical
-    /// absolute form inside a trusted root. Returns `false` when the path
-    /// escapes the roots (the caller must deny).
+    /// absolute form inside a trusted root, or normalizes web tool arguments
+    /// (`query`/`url`) without requiring trusted folders. Returns `false` when
+    /// the target is invalid or escapes the roots (the caller must deny).
     pub fn canonicalize_args(&self, tool: &str, args: &mut serde_json::Value) -> bool {
         let mut ok = true;
         if let Some(obj) = args.as_object_mut() {
+            if tool == "web_search" {
+                let Some(q) = obj
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                obj.insert("query".into(), serde_json::Value::String(q));
+                return true;
+            }
+            if tool == "web_fetch" {
+                let Some(norm) = obj
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::harness::web::normalize_web_url)
+                else {
+                    return false;
+                };
+                obj.insert("url".into(), serde_json::Value::String(norm));
+                return true;
+            }
             if tool == "bash" {
                 if obj.get("cwd").is_some_and(|v| !v.is_string()) {
                     return false;
@@ -1110,9 +1153,10 @@ impl PermissionEngine {
             }
         }
 
-        // Denylist & metacharacter guard always forces an explicit approval, still
-        // beating any Allow rule: Deny > destructive-Ask > Allow/Ask > default Ask.
-        if tool == "bash" && is_destructive_command(&primary) {
+        // Guarded shell syntax and destructive commands force one-time approval
+        // when YOLO is off, even over Allow rules. YOLO skips this guard, while
+        // explicit Ask/Deny rules, trust boundaries and restore consent still win.
+        if tool == "bash" && !self.auto_approve && is_destructive_command(&primary) {
             return Decision::Ask;
         }
 
@@ -1122,6 +1166,7 @@ impl PermissionEngine {
                 Effect::Deny => Decision::Deny,
                 Effect::Ask => Decision::Ask,
             },
+            None if self.auto_approve => Decision::Allow,
             None => Decision::Ask,
         }
     }
@@ -1235,6 +1280,92 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         PermissionEngine::new(vec![dir.clone()], vec![])
+    }
+
+    #[test]
+    fn harness_yolo_approves_unmatched_calls_but_respects_rules_and_trust() {
+        let root = engine().roots()[0].clone();
+        let mut engine = PermissionEngine::new(
+            vec![root],
+            vec![
+                Rule::new("bash", "git push*", Effect::Ask),
+                Rule::new("bash", "git clean*", Effect::Deny),
+                Rule::new("read_file", "*/.env", Effect::Deny),
+            ],
+        );
+        engine.set_auto_approve(true);
+        for (tool, args, expected) in [
+            ("bash", json!({"command": "git status"}), Decision::Allow),
+            ("read_file", json!({"path": "notes.txt"}), Decision::Allow),
+            (
+                "bash",
+                json!({"command": "Get-Location; Get-ChildItem | Select-Object"}),
+                Decision::Allow,
+            ),
+            (
+                "bash",
+                json!({"command": "git reset --hard"}),
+                Decision::Allow,
+            ),
+            ("bash", json!({"command": "git push"}), Decision::Ask),
+            ("bash", json!({"command": "git clean -fd"}), Decision::Deny),
+            (
+                "bash",
+                json!({"command": "git status", "cwd": ".."}),
+                Decision::Deny,
+            ),
+            ("bash", json!({"command": "  "}), Decision::Deny),
+            ("read_file", json!({"path": ".env"}), Decision::Deny),
+        ] {
+            assert_eq!(engine.decide(tool, &args), expected, "{tool}: {args}");
+        }
+        engine.set_auto_approve(false);
+        assert_eq!(
+            engine.decide("bash", &json!({"command": "git status"})),
+            Decision::Ask
+        );
+        assert_eq!(
+            engine.decide("bash", &json!({"command": "git reset --hard"})),
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn web_tools_work_without_trusted_folders_and_respect_rules() {
+        let mut engine = PermissionEngine::new(
+            Vec::new(),
+            vec![
+                Rule::new("web_fetch", "*://blocked.example/*", Effect::Deny),
+                Rule::new("web_fetch", "*://review.example/*", Effect::Ask),
+            ],
+        );
+        engine.set_auto_approve(true);
+
+        let mut search_args = json!({"query": "  laptops in macedonia  "});
+        assert!(engine.canonicalize_args("web_search", &mut search_args));
+        assert_eq!(search_args["query"], "laptops in macedonia");
+        assert_eq!(engine.decide("web_search", &search_args), Decision::Allow);
+
+        let mut fetch_args = json!({"url": "https://anhoch.example/laptops"});
+        assert!(engine.canonicalize_args("web_fetch", &mut fetch_args));
+        assert_eq!(engine.decide("web_fetch", &fetch_args), Decision::Allow);
+
+        assert_eq!(
+            engine.decide("web_fetch", &json!({"url": "https://BLOCKED.example/a"})),
+            Decision::Deny
+        );
+        assert_eq!(
+            engine.decide("web_fetch", &json!({"url": "https://review.example/a"})),
+            Decision::Ask
+        );
+
+        let mut bad_scheme = json!({"url": "file:///etc/passwd"});
+        assert!(!engine.canonicalize_args("web_fetch", &mut bad_scheme));
+        assert_eq!(engine.decide("web_fetch", &bad_scheme), Decision::Deny);
+
+        engine.set_auto_approve(false);
+        assert_eq!(engine.decide("web_search", &search_args), Decision::Ask);
+        assert_eq!(engine.decide("web_fetch", &fetch_args), Decision::Ask);
     }
 
     #[test]

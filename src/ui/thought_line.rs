@@ -73,7 +73,8 @@ pub(super) fn action_icon(tool: &str) -> &'static str {
     match tool {
         "bash" => "icons/code.svg",
         "edit" | "write_file" => "icons/edit.svg",
-        "grep" | "glob" => "icons/search.svg",
+        "grep" | "glob" | "web_search" => "icons/search.svg",
+        "web_fetch" => "icons/globe.svg",
         "list_dir" => "icons/book-open.svg",
         _ => "icons/file-text.svg",
     }

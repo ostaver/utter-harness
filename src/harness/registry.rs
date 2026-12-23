@@ -34,6 +34,8 @@ pub struct ToolContext {
     pub deadline: std::time::Instant,
     /// Configured shell timeout (settings), also the default for tools.
     pub shell_timeout: Duration,
+    /// Web search and reader configuration (keys redacted in Debug).
+    pub web: crate::harness::web::WebRuntimeConfig,
 }
 
 impl ToolContext {
@@ -197,9 +199,16 @@ impl Registry {
     }
 
     /// OpenAI-compatible `tools` array for the chat completions payload.
+    #[cfg(test)]
     pub fn wire_schemas(&self) -> Vec<Value> {
+        self.wire_schemas_filtered(|_| true)
+    }
+
+    /// Filtered OpenAI-compatible `tools` array matching `predicate` on tool name.
+    pub fn wire_schemas_filtered(&self, predicate: impl Fn(&str) -> bool) -> Vec<Value> {
         self.tools
             .iter()
+            .filter(|t| predicate(t.name()))
             .map(|t| {
                 serde_json::json!({
                     "type": "function",
@@ -224,6 +233,8 @@ pub fn default_registry() -> Registry {
     reg.register(Box::new(crate::harness::fs_write::EditTool));
     reg.register(Box::new(crate::harness::fs_write::WriteFileTool));
     reg.register(Box::new(crate::harness::shell::BashTool));
+    reg.register(Box::new(crate::harness::web::WebSearchTool));
+    reg.register(Box::new(crate::harness::web::WebFetchTool));
     reg
 }
 
@@ -243,6 +254,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             deadline,
             shell_timeout: Duration::from_secs(1),
+            web: Default::default(),
         }
     }
 

@@ -189,10 +189,11 @@ impl UtterApp {
         let harness_tools = if overrides.disable_tools {
             None
         } else {
-            self.harness_tool_schemas()
+            self.tool_schemas_for_protocol(protocol)
         };
         if harness_tools.is_some() {
             system_prompt.push_str("\n\nFor multi-step tool work, include a short user-facing progress update in the assistant content alongside the first tool calls and when a finding changes the next step. State the goal or a verified finding, not private reasoning. Avoid narrating each call. Keep the final answer self-contained.");
+            system_prompt.push_str("\n\nFor web research, use web search (supports `domains`, `exclude_domains`, `recency`, `provider`) for discovery and `web_fetch` to read pages, APIs, RSS feeds, `llms.txt`, or developer/community links (GitHub, Reddit, Wikipedia, arXiv, Crates.io, npm, PyPI, Hacker News, Stack Exchange, YouTube) directly — never shell out to `curl` for web pages. Batch independent `web_search` or `web_fetch` calls in the same turn so they run in parallel, use `web_fetch`'s `query`/`offset`/`extract_links` parameters on large pages, and cite clickable `[Title](URL)` sources.");
         }
         let tool_choice = harness_tools.as_ref().map(|_| "auto".to_string());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(128);
@@ -460,7 +461,7 @@ impl UtterApp {
                                     let language = this.settings.language;
 
                                     // The client only emits calls for requests that offered tools.
-                                    let tools_enabled = this.settings.harness_enabled;
+                                    let tools_enabled = true;
                                     let Some(chat) = this.chat_mut(&chat_id) else {
                                         return false;
                                     };

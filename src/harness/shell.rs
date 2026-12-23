@@ -540,7 +540,24 @@ fn augment_macos_path(
 
 fn isolated_command(command: &str) -> std::process::Command {
     let mut child = build_command(command);
-    for key in ["API_KEY", "ABL_API_KEY", "SUBQ_API_KEY", "UTTER_ENV_FILE"] {
+    for key in [
+        "API_KEY",
+        "ABL_API_KEY",
+        "SUBQ_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "TAVILY_API_KEY",
+        "BRAVE_API_KEY",
+        "EXA_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "KAGI_API_KEY",
+        "JINA_API_KEY",
+        "FIRECRAWL_API_KEY",
+        "OLLAMA_API_KEY",
+        "UTTER_ENV_FILE",
+    ] {
         child.env_remove(key);
     }
     #[cfg(target_os = "macos")]
@@ -601,6 +618,7 @@ mod tests {
             cancel: std::sync::Arc::new(AtomicBool::new(false)),
             deadline: std::time::Instant::now() + Duration::from_secs(60),
             shell_timeout: Duration::from_secs(30),
+            web: Default::default(),
         }
     }
 

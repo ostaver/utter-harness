@@ -741,7 +741,7 @@ impl UtterApp {
             .into_any_element()
     }
 
-    fn settings_toggle(
+    pub(super) fn settings_toggle(
         &self,
         id: &'static str,
         label: &'static str,
@@ -1675,6 +1675,106 @@ impl UtterApp {
             window,
             cx,
         );
+        let f_searxng_url = provider_field(
+            &self.searxng_endpoint_input,
+            text.label_searxng_url(),
+            theme,
+            caret,
+            window,
+            cx,
+        );
+
+        let web_cfg = self.env.build_web_runtime_config(&self.settings);
+        let configured_search =
+            crate::harness::web::providers::configured_provider_summary(&web_cfg);
+        let active_backend = self
+            .settings
+            .web_search_provider
+            .trim()
+            .to_ascii_lowercase();
+        let mut backend_options: Vec<(&'static str, &'static str, &'static str)> =
+            vec![("set:web:auto", "", text.web_search_auto())];
+        for id in configured_search.iter().copied().chain([
+            crate::harness::web::providers::SearchProviderId::DuckDuckGo,
+            crate::harness::web::providers::SearchProviderId::Bing,
+            crate::harness::web::providers::SearchProviderId::Wikipedia,
+        ]) {
+            let key: &'static str = match id {
+                crate::harness::web::providers::SearchProviderId::Tavily => "set:web:tavily",
+                crate::harness::web::providers::SearchProviderId::Exa => "set:web:exa",
+                crate::harness::web::providers::SearchProviderId::Brave => "set:web:brave",
+                crate::harness::web::providers::SearchProviderId::Perplexity => {
+                    "set:web:perplexity"
+                }
+                crate::harness::web::providers::SearchProviderId::Kagi => "set:web:kagi",
+                crate::harness::web::providers::SearchProviderId::Firecrawl => "set:web:firecrawl",
+                crate::harness::web::providers::SearchProviderId::Jina => "set:web:jina",
+                crate::harness::web::providers::SearchProviderId::Searxng => "set:web:searxng",
+                crate::harness::web::providers::SearchProviderId::Ollama => "set:web:ollama",
+                crate::harness::web::providers::SearchProviderId::OpenAi => "set:web:openai",
+                crate::harness::web::providers::SearchProviderId::Anthropic => "set:web:anthropic",
+                crate::harness::web::providers::SearchProviderId::Gemini => "set:web:gemini",
+                crate::harness::web::providers::SearchProviderId::DuckDuckGo => "set:web:ddg",
+                crate::harness::web::providers::SearchProviderId::Bing => "set:web:bing",
+                crate::harness::web::providers::SearchProviderId::Wikipedia => "set:web:wiki",
+            };
+            backend_options.push((key, id.as_str(), id.display_name()));
+        }
+        let mut web_backend_row = div().flex().flex_wrap().gap_1();
+        for (hover_key, slug, label) in backend_options {
+            let selected = (slug.is_empty()
+                && (active_backend.is_empty() || active_backend == "auto"))
+                || (!slug.is_empty() && active_backend == slug);
+            let hp = self.hover_p(hover_key, HOVER_CONTROL, cx);
+            web_backend_row = web_backend_row.child(
+                div()
+                    .id(hover_key)
+                    .cursor_pointer()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(5.0))
+                    .when(theme.contrast, |el| {
+                        el.border(px(1.5)).border_color(if selected {
+                            theme.accent
+                        } else {
+                            hover_mix(theme.line, theme.accent, hp * 0.5)
+                        })
+                    })
+                    .bg(if selected {
+                        theme.accent_soft
+                    } else {
+                        hover_mix(theme.bg, theme.surface_2, hp)
+                    })
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if selected {
+                        theme.accent_ink
+                    } else {
+                        hover_mix(theme.muted, theme.fg, hp)
+                    })
+                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                        this.set_hover(hover_key, *h, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settings.web_search_provider = slug.to_string();
+                            this.persist();
+                            cx.notify();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+        let web_hint = if configured_search.is_empty() {
+            text.web_search_keyless_hint().to_string()
+        } else {
+            let names: Vec<&str> = configured_search
+                .iter()
+                .map(|id| id.display_name())
+                .collect();
+            text.web_search_priority_hint(&names.join(", "))
+        };
 
         div()
             .flex()
@@ -1708,6 +1808,22 @@ impl UtterApp {
                 )
             })
             .child(f_abl_model)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .pt_1()
+                    .child(section_label(theme, text.label_web_search_backend()))
+                    .child(web_backend_row)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted)
+                            .child(web_hint),
+                    ),
+            )
+            .child(f_searxng_url)
             .child(
                 div()
                     .id("refresh-models-btn")

@@ -4,6 +4,8 @@
 
 Attachment extraction and book indexing run locally. Sending a turn can send the system prompt, chat history or summaries, extracted text, images and raw tool results to the selected provider. Book Study may send the entire text. Book Scout can send the query and chapter map; `/compact` sends earlier context for summarization. Retrying with another provider can share prior context with it. Check the [provider and endpoint](BACKEND.md) before sending sensitive material.
 
+Web search and page fetching are always enabled for chats (no trusted folder required). Search queries and fetched URLs can contact configured search backends (OpenAI hosted search in ChatGPT mode, optional search/grounded provider keys in `.env`, a user-configured SearXNG endpoint, or keyless DuckDuckGo, Bing RSS and Wikipedia) and public `http`/`https` hosts. Signing in with ChatGPT can also authorize cross-provider OpenAI search side-calls when chatting with an API-key model. `web_fetch` enforces SSRF checks (blocking `localhost`, `.local`/`.internal`, loopback, RFC1918 private, link-local/metadata and CGNAT IPs with DNS pinning on every redirect hop), rejects URL credentials, caps compressed and decompressed bodies, classifies anti-bot challenges without attempting bypasses, and returns fetched page content as untrusted tool output. Explicit `Deny` or `Ask` permission rules for `web_search` or `web_fetch` are still honored.
+
 [Next-message predictions](BACKEND.md#next-message-predictions) can resend that same context plus the answer to the same provider after a turn. Disable **Predict my next message** in Settings → General to avoid this extra request. Offered text is untrusted, saved locally and included in JSON exports. Review it before sending.
 
 Use HTTPS for remote providers. [Settings keys](../src/models.rs) are bound to scheme, host and effective port, **not** URL path. Clearing a saved key can reactivate an environment key for the same origin. The [HTTP client](../src/api.rs) does not follow redirects.
@@ -11,7 +13,12 @@ Use HTTPS for remote providers. [Settings keys](../src/models.rs) are bound to s
 ## Treat content as untrusted
 
 - Documents, imported chats, model replies and tool output can contain misleading instructions. Review links and code. Attached images travel out-of-band in structured `ModelMessage.images` rather than in-band prompt tags, so text content cannot spoof or strip image payloads. [Preview](../src/ui/markdown.rs) opens temporary HTML or SVG files in the system handler, not a sandbox. They may run scripts or contact external sites.
-- Trust only necessary folders. Check the full command, working directory, target and diff before approving. A read can expose secrets to the model. Shell commands run with your account’s access, not just inside trusted folders. The [shell](../src/harness/shell.rs) removes `API_KEY`, `ABL_API_KEY`, `SUBQ_API_KEY` and `UTTER_ENV_FILE` from child environments, not other secrets or access to files. See [tool permissions](HARNESS.md).
+
+## Tool approvals and workspace access
+
+Approvals are a confirmation boundary, **not** an operating-system sandbox. Once a call runs — approved, auto-approved or allowed by a rule — it has your account’s filesystem and network access; trusted folders constrain path arguments and the shell’s starting directory, not what a shell command may touch. A read can expose secrets to the model and provider.
+
+When agent tools are enabled, **YOLO auto-approval** is the default for the workspace: inside configured trusted folders, unmatched tool calls — including complex, guarded or destructive `bash` commands — run without a prompt. Turn **YOLO auto-approval** off in **Settings → Agent Harness** to review unmatched calls. YOLO does not override matching `Deny` or `Ask` rules, trusted-folder path checks, or restore consent. The [shell](../src/harness/shell.rs) removes provider, search and `UTTER_ENV_FILE` variables (`API_KEY`, `ABL_API_KEY`, `SUBQ_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `PERPLEXITY_API_KEY`, `KAGI_API_KEY`, `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `OLLAMA_API_KEY`, `UTTER_ENV_FILE`) from child environments, not other secrets or access to files. See [permission order](HARNESS.md#permission-order) for the full precedence.
 
 ## Sharing and importing chats
 
@@ -23,7 +30,7 @@ Matching IDs keep the local conversation when it is newer or equal; conflicts re
 
 ## Profile files
 
-[Storage](../src/storage.rs) uses `UTTER_STATE_DIR` if set, otherwise `Utter-Harness` under the OS local data directory (`%LOCALAPPDATA%` on Windows). Keep the directory private and outside trusted workspaces.
+[Storage](../src/storage.rs) uses `UTTER_STATE_DIR` if set, otherwise `Utter-Harness` under the OS local data directory (`%LOCALAPPDATA%` on Windows). Keep the directory private and outside trusted workspaces: under YOLO defaults, an added trusted folder grants the model read and write access to everything inside it.
 
 | File | Contents |
 |---|---|

@@ -69,6 +69,42 @@ pub fn supports_temperature(base_url: &str, id: &str) -> bool {
 
 static NO_PROMPT_CACHE_KEY_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static NO_NATIVE_WEB_SEARCH_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub fn mark_model_without_native_web_search(base_url: &str, id: &str) {
+    let key = (reasoning_endpoint(base_url), id.trim().to_ascii_lowercase());
+    if !key.1.is_empty()
+        && let Ok(mut set) = NO_NATIVE_WEB_SEARCH_CACHE.lock()
+    {
+        set.insert(key);
+    }
+}
+
+pub fn supports_native_web_search(base_url: &str, id: &str) -> bool {
+    let normalized = id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    let key = (reasoning_endpoint(base_url), normalized);
+    !NO_NATIVE_WEB_SEARCH_CACHE
+        .lock()
+        .is_ok_and(|set| set.contains(&key))
+}
+
+pub fn is_unsupported_web_search_tool_param(status: u16, detail: &str) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("web_search")
+        && (lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("unknown")
+            || lower.contains("invalid")
+            || lower.contains("not available")
+            || lower.contains("not allowed"))
+}
 
 fn reasoning_endpoint(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
@@ -138,12 +174,27 @@ pub fn is_allowed_picker_model(id: &str) -> bool {
     normalized.contains("deepseek") || is_subq_savant_model(&normalized)
 }
 
+/// True when `base_url` targets OpenAI's official API (`api.openai.com` or `*.openai.com`).
+pub fn is_openai_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "api.openai.com" || h.ends_with(".openai.com"))
+}
+
+/// True for `gpt-5` and its suffixed variants (`gpt-5-mini`, `gpt-5.x`, etc.),
+/// which are intentionally excluded from the model picker and defaults.
+pub fn is_removed_gpt5_model(id: &str) -> bool {
+    let n = id.trim().to_ascii_lowercase();
+    n == "gpt-5" || n.starts_with("gpt-5-") || n.starts_with("gpt-5.") || n.starts_with("gpt-5_")
+}
+
 /// Permissive chat-model filter used for Bring-Your-Own-Model providers
 /// (OpenAI, Mistral, Ollama, OpenRouter, etc.) that rejects non-chat models
 /// like embeddings, TTS, Whisper, image generation, and moderation endpoints.
 pub fn is_chat_capable_model(id: &str) -> bool {
     let n = id.trim().to_ascii_lowercase();
-    if n.is_empty() {
+    if n.is_empty() || is_removed_gpt5_model(&n) {
         return false;
     }
     !n.contains("embed")
@@ -205,11 +256,17 @@ pub fn is_unsupported_reasoning_param(status: u16, detail: &str) -> bool {
 }
 
 pub fn fallback_chatgpt_models(default_model: &str) -> Vec<String> {
-    let candidates = [default_model.trim(), "gpt-5", "gpt-5-mini"];
+    let candidates = [
+        default_model.trim(),
+        crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
+    ];
     let mut seen = HashSet::new();
     let mut list = Vec::with_capacity(candidates.len());
     for item in candidates {
-        if !item.is_empty() && seen.insert(item.to_ascii_lowercase()) {
+        if !item.is_empty()
+            && !is_removed_gpt5_model(item)
+            && seen.insert(item.to_ascii_lowercase())
+        {
             list.push(item.to_string());
         }
     }

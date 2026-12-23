@@ -7,11 +7,13 @@ use crate::compaction::{
 };
 use crate::model_filter::{
     effective_temperature, fallback_chatgpt_models, fallback_picker_models,
-    is_allowed_picker_model, is_chat_capable_model, is_subq_savant_model,
+    is_allowed_picker_model, is_chat_capable_model, is_removed_gpt5_model, is_subq_savant_model,
     is_unsupported_reasoning_param, is_unsupported_temperature_param,
+    is_unsupported_web_search_tool_param, mark_model_without_native_web_search,
     mark_model_without_prompt_cache_key, mark_model_without_reasoning,
-    mark_model_without_stream_options, mark_model_without_temperature, supports_prompt_cache_key,
-    supports_reasoning_effort, supports_stream_options, supports_temperature,
+    mark_model_without_stream_options, mark_model_without_temperature, supports_native_web_search,
+    supports_prompt_cache_key, supports_reasoning_effort, supports_stream_options,
+    supports_temperature,
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
@@ -238,6 +240,7 @@ pub async fn fetch_models(
                     context_window: ctx,
                 };
                 if (is_allowed_picker_model(id) || id == default_model)
+                    && !is_removed_gpt5_model(id)
                     && curated_seen.insert(id.to_string())
                 {
                     curated.push(pm.clone());
@@ -268,8 +271,8 @@ pub async fn fetch_models(
         return fallback(default_model);
     }
 
-    if protocol == ApiProtocol::ChatCompletions
-        && !default_model.trim().is_empty()
+    if !default_model.trim().is_empty()
+        && !is_removed_gpt5_model(default_model)
         && !out.iter().any(|m| m.id == default_model)
     {
         out.insert(
@@ -844,9 +847,105 @@ struct Completion<'a> {
     tools: HashMap<u16, ToolCallAccumulator>,
     responses_slots: HashMap<String, u16>,
     next_responses_slot: u16,
+    web_citations: Vec<(String, String)>,
+    streamed_text: String,
+}
+
+fn local_web_search_responses_tool() -> Option<Value> {
+    let schemas = crate::harness::shared_default_registry()
+        .wire_schemas_filtered(|name| name == "web_search");
+    convert_tools_for_responses(schemas).into_iter().next()
+}
+
+fn replace_native_web_search_with_local(tools: &mut Vec<Value>) -> bool {
+    let mut replaced = false;
+    let has_local = tools.iter().any(|t| {
+        t.get("type").and_then(Value::as_str) == Some("function")
+            && t.get("name").and_then(Value::as_str) == Some("web_search")
+    });
+    let mut out = Vec::with_capacity(tools.len());
+    for tool in tools.drain(..) {
+        if tool.get("type").and_then(Value::as_str) == Some("web_search") {
+            replaced = true;
+            if !has_local && let Some(local) = local_web_search_responses_tool() {
+                out.push(local);
+            }
+        } else {
+            out.push(tool);
+        }
+    }
+    *tools = out;
+    replaced
+}
+
+fn collect_url_citation(ann: &Value, out: &mut Vec<(String, String)>) {
+    if ann.get("type").and_then(Value::as_str) != Some("url_citation") {
+        return;
+    }
+    let Some(url) = ann
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(crate::harness::web::normalize_web_url)
+    else {
+        return;
+    };
+    if out.iter().any(|(_, existing)| existing == &url) || out.len() >= 12 {
+        return;
+    }
+    let title = ann
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace(['[', ']', '\n', '\r'], " "))
+        .unwrap_or_else(|| {
+            reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| url.clone())
+        });
+    out.push((title, url));
+}
+
+fn collect_url_citations(annotations: &[Value], out: &mut Vec<(String, String)>) {
+    for ann in annotations {
+        collect_url_citation(ann, out);
+    }
 }
 
 impl Completion<'_> {
+    fn record_streamed_text(&mut self, chunk: &str) {
+        if self.streamed_text.len() < 128 * 1024 {
+            let take = (128 * 1024 - self.streamed_text.len()).min(chunk.len());
+            let mut end = take;
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.streamed_text.push_str(&chunk[..end]);
+        }
+    }
+
+    async fn emit_missing_citations(&mut self) {
+        if !self.tools.is_empty() || self.web_citations.is_empty() {
+            return;
+        }
+        let missing: Vec<(String, String)> = self
+            .web_citations
+            .iter()
+            .filter(|(_, url)| !self.streamed_text.contains(url.as_str()))
+            .cloned()
+            .collect();
+        self.web_citations.clear();
+        if missing.is_empty() {
+            return;
+        }
+        let mut block = String::from("\n\n**Sources**\n");
+        for (title, url) in missing {
+            block.push_str(&format!("- [{title}]({url})\n"));
+        }
+        self.has_output = true;
+        self.output.emit(StreamEvent::Delta(block)).await;
+    }
     fn alloc_responses_slot(&mut self, key: &str) -> Result<u16, StreamEvent> {
         if let Some(&slot) = self.responses_slots.get(key) {
             return Ok(slot);
@@ -895,11 +994,19 @@ impl Completion<'_> {
                                     if matches!(
                                         part.get("type").and_then(Value::as_str),
                                         Some("output_text" | "text")
-                                    ) && let Some(t) = part.get("text").and_then(Value::as_str)
-                                        && !t.is_empty()
-                                    {
-                                        self.has_output |= !t.trim().is_empty();
-                                        self.output.emit(StreamEvent::Delta(t.into())).await;
+                                    ) {
+                                        if let Some(anns) =
+                                            part.get("annotations").and_then(Value::as_array)
+                                        {
+                                            collect_url_citations(anns, &mut self.web_citations);
+                                        }
+                                        if let Some(t) = part.get("text").and_then(Value::as_str)
+                                            && !t.is_empty()
+                                        {
+                                            self.has_output |= !t.trim().is_empty();
+                                            self.record_streamed_text(t);
+                                            self.output.emit(StreamEvent::Delta(t.into())).await;
+                                        }
                                     }
                                 }
                             }
@@ -932,6 +1039,7 @@ impl Completion<'_> {
             }
             match val.get("status").and_then(Value::as_str) {
                 Some("completed") | None => {
+                    self.emit_missing_citations().await;
                     self.finish = Some(if self.tools.is_empty() {
                         Finish::Stop
                     } else {
@@ -997,7 +1105,22 @@ impl Completion<'_> {
                     && !delta.is_empty()
                 {
                     self.has_output |= !delta.trim().is_empty();
+                    self.record_streamed_text(delta);
                     self.output.emit(StreamEvent::Delta(delta.into())).await;
+                }
+            }
+            "response.output_text.annotation.added" => {
+                if let Some(ann) = val.get("annotation") {
+                    collect_url_citation(ann, &mut self.web_citations);
+                }
+            }
+            "response.content_part.done" => {
+                if let Some(anns) = val
+                    .get("part")
+                    .and_then(|p| p.get("annotations"))
+                    .and_then(Value::as_array)
+                {
+                    collect_url_citations(anns, &mut self.web_citations);
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -1010,44 +1133,58 @@ impl Completion<'_> {
                 }
             }
             "response.output_item.added" | "response.output_item.done" => {
-                if let Some(item) = val.get("item").filter(|i| i.is_object())
-                    && item.get("type").and_then(Value::as_str) == Some("function_call")
-                {
-                    let key = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.get("call_id").and_then(Value::as_str))
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            val.get("output_index")
-                                .and_then(Value::as_u64)
-                                .map(|i| format!("idx:{i}"))
-                        })
-                        .unwrap_or_default();
-                    let slot = self.alloc_responses_slot(&key)?;
-                    let entry = self.tools.entry(slot).or_default();
-                    if let Some(cid) = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        entry.id = cid.to_string();
-                    }
-                    if let Some(name) = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        entry.name = name.to_string();
-                    }
-                    if let Some(args) = item
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        && (kind == "response.output_item.done" || entry.args.is_empty())
-                    {
-                        entry.args = args.to_string();
+                if let Some(item) = val.get("item").filter(|i| i.is_object()) {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("message") if kind == "response.output_item.done" => {
+                            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                                for part in parts {
+                                    if let Some(anns) =
+                                        part.get("annotations").and_then(Value::as_array)
+                                    {
+                                        collect_url_citations(anns, &mut self.web_citations);
+                                    }
+                                }
+                            }
+                        }
+                        Some("function_call") => {
+                            let key = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .or_else(|| item.get("call_id").and_then(Value::as_str))
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    val.get("output_index")
+                                        .and_then(Value::as_u64)
+                                        .map(|i| format!("idx:{i}"))
+                                })
+                                .unwrap_or_default();
+                            let slot = self.alloc_responses_slot(&key)?;
+                            let entry = self.tools.entry(slot).or_default();
+                            if let Some(cid) = item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                entry.id = cid.to_string();
+                            }
+                            if let Some(name) = item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                entry.name = name.to_string();
+                            }
+                            if let Some(args) = item
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                && (kind == "response.output_item.done" || entry.args.is_empty())
+                            {
+                                entry.args = args.to_string();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1098,6 +1235,7 @@ impl Completion<'_> {
                         self.output.emit(StreamEvent::Usage(usage)).await;
                     }
                 }
+                self.emit_missing_citations().await;
                 self.finish = Some(if self.tools.is_empty() {
                     Finish::Stop
                 } else {
@@ -1433,7 +1571,11 @@ impl Completion<'_> {
                 let tools = params.tools.filter(|t| !t.is_empty());
                 let tools_offered = tools.is_some();
                 if let Some(tools) = tools {
-                    payload["tools"] = Value::Array(convert_tools_for_responses(tools));
+                    let mut converted = convert_tools_for_responses(tools);
+                    if !supports_native_web_search(&params.base_url, &params.model) {
+                        replace_native_web_search_with_local(&mut converted);
+                    }
+                    payload["tools"] = Value::Array(converted);
                     payload["tool_choice"] =
                         Value::String(params.tool_choice.unwrap_or_else(|| "auto".into()));
                 }
@@ -1521,6 +1663,14 @@ impl Completion<'_> {
             {
                 mark_model_without_temperature(&params.base_url, &params.model);
                 payload.as_object_mut().unwrap().remove("temperature");
+                continue;
+            }
+            if params.protocol == ApiProtocol::OpenAiResponses
+                && is_unsupported_web_search_tool_param(status, &raw_detail)
+                && let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut)
+                && replace_native_web_search_with_local(tools)
+            {
+                mark_model_without_native_web_search(&params.base_url, &params.model);
                 continue;
             }
             if params.protocol == ApiProtocol::OpenAiResponses
@@ -1736,6 +1886,8 @@ async fn stream(
         tools: HashMap::new(),
         responses_slots: HashMap::new(),
         next_responses_slot: 0,
+        web_citations: Vec::new(),
+        streamed_text: String::new(),
     };
     let result = tokio::select! {
         biased;
@@ -1838,6 +1990,8 @@ async fn collect_responses_oneshot(
         tools: HashMap::new(),
         responses_slots: HashMap::new(),
         next_responses_slot: 0,
+        web_citations: Vec::new(),
+        streamed_text: String::new(),
     };
     completion
         .read_response(resp)
@@ -2261,7 +2415,7 @@ mod responses_api_tests {
                     &client,
                     &base_url,
                     "oauth-token",
-                    "gpt-5",
+                    "luna-6",
                     ApiProtocol::OpenAiResponses,
                 )
                 .await
@@ -2269,7 +2423,7 @@ mod responses_api_tests {
         };
         let (mut sock, headers, _) = read_request(&listener).await;
         assert!(headers.starts_with("GET /v1/models "));
-        let body = r#"{"models":[{"slug":"gpt-5","visibility":"list","context_window":272000},{"slug":"internal-hidden","visibility":"hidden"},{"slug":"gpt-5-mini","visibility":"list"}]}"#;
+        let body = r#"{"models":[{"slug":"luna-6","visibility":"list","context_window":272000},{"slug":"gpt-5","visibility":"list"},{"slug":"internal-hidden","visibility":"hidden"},{"slug":"o4-mini","visibility":"list"}]}"#;
         sock.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2282,15 +2436,15 @@ mod responses_api_tests {
         drop(sock);
         let models = fetch_task.await.unwrap();
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gpt-5");
+        assert_eq!(models[0].id, "luna-6");
         assert_eq!(models[0].context_window, Some(272_000));
-        assert_eq!(models[1].id, "gpt-5-mini");
+        assert_eq!(models[1].id, "o4-mini");
 
         // 2. Plan usage limit exceeded -> Notice::ChatGptPlanLimit.
         let params = ChatRequestParams {
             api_key: "oauth-token".into(),
             base_url,
-            model: "gpt-5".into(),
+            model: "luna-6".into(),
             messages: vec![ModelMessage {
                 role: Role::User,
                 content: "hi".into(),
@@ -2333,5 +2487,88 @@ mod responses_api_tests {
             StreamEvent::Error(Notice::ChatGptPlanLimit)
         ));
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn responses_web_search_falls_back_to_local_and_appends_missing_citations() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = http_client_builder().no_proxy().build().unwrap();
+
+        let params = ChatRequestParams {
+            api_key: "oauth-token".into(),
+            base_url,
+            model: "gpt-5-fallback-test".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "laptops in skopje".into(),
+                images: Vec::new(),
+                tool_call_id: None,
+                tool_calls: None,
+            }],
+            system_prompt: String::new(),
+            temperature: 0.7,
+            reasoning_effort: String::new(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![json!({ "type": "web_search" })]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(stream_chat(
+            client,
+            params,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        ));
+
+        // First attempt sends native `web_search`; reject it so the client falls back.
+        let (mut sock1, _, req1) = read_request(&listener).await;
+        assert_eq!(req1["tools"][0]["type"], "web_search");
+        let err =
+            r#"{"error":{"message":"Tool type 'web_search' is not supported for this model"}}"#;
+        sock1
+            .write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                    err.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock1);
+
+        // Retry should replace native `web_search` with local function `web_search`.
+        let (mut sock2, _, req2) = read_request(&listener).await;
+        assert_eq!(req2["tools"][0]["type"], "function");
+        assert_eq!(req2["tools"][0]["name"], "web_search");
+        let sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Anhoch sells Lenovo laptops.\"}\n\n",
+            "data: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\",\"title\":\"Anhoch\",\"url\":\"https://anhoch.com/laptops\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        sock2
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock2);
+
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                text.push_str(&d);
+            }
+        }
+        task.await.unwrap();
+        assert!(text.contains("Anhoch sells Lenovo laptops."));
+        assert!(text.contains("[Anhoch](https://anhoch.com/laptops)"));
     }
 }

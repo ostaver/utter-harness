@@ -1440,6 +1440,7 @@ mod tests {
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
             shell_timeout: std::time::Duration::from_secs(10),
+            web: Default::default(),
         }
     }
 
