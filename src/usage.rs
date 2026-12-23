@@ -2,7 +2,7 @@
 //! 53-week local activity aggregation for the `/usage` dashboard.
 
 use crate::api::{MAX_RESPONSE_BODY_BYTES, read_body_capped};
-use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, refresh_tokens};
+use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, base64url_decode, refresh_tokens};
 use crate::models::{Conversation, Role, Usage};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use reqwest::header::HeaderMap;
@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub const CHATGPT_SETTINGS_USAGE_URL: &str = "https://chatgpt.com/#settings/Usage";
 pub const ACTIVITY_WEEKS: usize = 53;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +391,20 @@ pub fn parse_rate_limit_headers(
     })
 }
 
+fn extract_chatgpt_account_id(access_token: &str) -> Option<String> {
+    let payload_b64 = access_token.split('.').nth(1)?;
+    let bytes = base64url_decode(payload_b64)?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(|v| v.get("chatgpt_account_id"))
+        .or_else(|| claims.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Actively fetch ChatGPT/Codex quota windows from `wham/usage` using the
 /// signed-in OAuth session. Never logs tokens or contacts untrusted hosts.
 pub async fn fetch_chatgpt_usage_quota(
@@ -418,11 +433,15 @@ pub async fn fetch_chatgpt_usage_quota(
     let mut auth_retried = false;
 
     let bytes = loop {
-        let resp = client
+        let mut req = client
             .get(url)
             .bearer_auth(&active_auth.access_token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(8));
+        if let Some(account_id) = extract_chatgpt_account_id(&active_auth.access_token) {
+            req = req.header("ChatGPT-Account-Id", account_id);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Usage check failed: {e}"))?;
@@ -471,12 +490,21 @@ pub struct ActivityDay {
     pub level: u8,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RollingWindowStats {
+    pub requests: u64,
+    pub tokens: u64,
+    pub cost_usd: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActivitySummary {
     pub weeks: usize,
     pub total_requests: u64,
     pub total_tokens: u64,
     pub estimated_cost_usd: f64,
+    pub rolling_5h: RollingWindowStats,
+    pub rolling_7d: RollingWindowStats,
     /// `(week_column_index, "Jan" | ...)` positioned above the heatmap.
     pub month_labels: Vec<(usize, &'static str)>,
     /// `weeks * 7` cells indexed by `week * 7 + weekday_from_monday`.
@@ -574,12 +602,24 @@ fn usage_total_tokens(usage: &Usage) -> u64 {
 }
 
 /// Aggregate local conversations into a Monday-aligned 53-week activity heatmap
-/// ending on `today`.
+/// ending on `today`, plus rolling 5-hour and 7-day local usage windows.
 pub fn build_activity_summary(chats: &[Arc<Conversation>], today: NaiveDate) -> ActivitySummary {
+    build_activity_summary_at(chats, today, Utc::now().timestamp_millis())
+}
+
+pub fn build_activity_summary_at(
+    chats: &[Arc<Conversation>],
+    today: NaiveDate,
+    now_unix_ms: i64,
+) -> ActivitySummary {
     let dow_today = today.weekday().num_days_from_monday() as i64;
     let current_week_monday = today - Duration::days(dow_today);
     let start_monday = current_week_monday - Duration::weeks((ACTIVITY_WEEKS - 1) as i64);
     let total_slots = ACTIVITY_WEEKS * 7;
+    let cutoff_5h = now_unix_ms.saturating_sub(5 * 3_600 * 1_000);
+    let cutoff_7d = now_unix_ms.saturating_sub(7 * 86_400 * 1_000);
+    let mut rolling_5h = RollingWindowStats::default();
+    let mut rolling_7d = RollingWindowStats::default();
 
     let mut days: Vec<Option<ActivityDay>> = (0..total_slots)
         .map(|slot| {
@@ -594,7 +634,17 @@ pub fn build_activity_summary(chats: &[Arc<Conversation>], today: NaiveDate) -> 
         })
         .collect();
 
-    let mut record = |date: NaiveDate, requests: u32, tokens: u64, cost_usd: f64| {
+    let mut record = |ts_ms: i64, date: NaiveDate, requests: u32, tokens: u64, cost_usd: f64| {
+        if ts_ms >= cutoff_5h {
+            rolling_5h.requests = rolling_5h.requests.saturating_add(u64::from(requests));
+            rolling_5h.tokens = rolling_5h.tokens.saturating_add(tokens);
+            rolling_5h.cost_usd += cost_usd;
+        }
+        if ts_ms >= cutoff_7d {
+            rolling_7d.requests = rolling_7d.requests.saturating_add(u64::from(requests));
+            rolling_7d.tokens = rolling_7d.tokens.saturating_add(tokens);
+            rolling_7d.cost_usd += cost_usd;
+        }
         let offset = (date - start_monday).num_days();
         if offset >= 0
             && (offset as usize) < total_slots
@@ -638,7 +688,7 @@ pub fn build_activity_summary(chats: &[Arc<Conversation>], today: NaiveDate) -> 
                 ),
                 None => (0, 0.0),
             };
-            record(date, 1, tokens, cost);
+            record(ts, date, 1, tokens, cost);
         }
 
         // Include side-turn prediction usage on the conversation's update date.
@@ -651,6 +701,7 @@ pub fn build_activity_summary(chats: &[Arc<Conversation>], today: NaiveDate) -> 
                 };
                 let model = (!pred.model.trim().is_empty()).then_some(pred.model.as_str());
                 record(
+                    chat.updated_at,
                     date,
                     1,
                     usage_total_tokens(u),
@@ -691,28 +742,23 @@ pub fn build_activity_summary(chats: &[Arc<Conversation>], today: NaiveDate) -> 
         }
     }
 
-    // Build month labels aligned to the week column where each month begins.
+    // Build month labels aligned to the first week whose Monday falls in each month
+    // (updating `last_month` only when emitted so adjacent months like Dec -> Jan
+    // are never skipped).
     let mut month_labels: Vec<(usize, &'static str)> = Vec::new();
     let mut last_month: Option<u32> = None;
     let mut last_col: Option<usize> = None;
     for week in 0..ACTIVITY_WEEKS {
         let week_start = start_monday + Duration::weeks(week as i64);
-        let week_end = (week_start + Duration::days(6)).min(today);
-        let month_for_col = if week == 0 {
-            week_start.month()
-        } else if week_start.month() != week_end.month() {
-            week_end.month()
-        } else {
-            week_start.month()
-        };
+        let month_for_col = week_start.month();
         if Some(month_for_col) != last_month {
             let far_enough = last_col.is_none_or(|prev| week >= prev + 2);
             if far_enough {
                 let idx = (month_for_col.saturating_sub(1) as usize).min(11);
                 month_labels.push((week, MONTH_ABBR[idx]));
                 last_col = Some(week);
+                last_month = Some(month_for_col);
             }
-            last_month = Some(month_for_col);
         }
     }
 
@@ -721,6 +767,8 @@ pub fn build_activity_summary(chats: &[Arc<Conversation>], today: NaiveDate) -> 
         total_requests,
         total_tokens,
         estimated_cost_usd,
+        rolling_5h,
+        rolling_7d,
         month_labels,
         days,
     }
@@ -947,12 +995,14 @@ mod tests {
             ],
         });
 
-        let summary = build_activity_summary(&[chat], today);
+        let summary = build_activity_summary_at(&[chat], today, wednesday_ts + 3_600_000);
         assert_eq!(summary.weeks, 53);
         assert_eq!(summary.days.len(), 53 * 7);
         assert_eq!(summary.total_requests, 2);
         assert_eq!(summary.total_tokens, 330_000);
         assert!(summary.estimated_cost_usd > 0.5);
+        assert_eq!(summary.rolling_5h.requests, 1);
+        assert_eq!(summary.rolling_7d.requests, 2);
 
         // Final week (col 52): Mon=0, Tue=1 (1 req), Wed=2 (1 req), Thu=3..Sun=6 are None (future).
         let base = 52 * 7;
@@ -962,6 +1012,9 @@ mod tests {
         assert_eq!(summary.days[base + 2].as_ref().unwrap().requests, 1);
         assert!(summary.days[base + 3].is_none());
         assert!(summary.days[base + 6].is_none());
-        assert!(summary.month_labels.len() >= 12);
+        let months: Vec<&str> = summary.month_labels.iter().map(|(_, m)| *m).collect();
+        assert_eq!(months[0], "Dec");
+        assert_eq!(months[1], "Jan");
+        assert!(months.len() >= 13);
     }
 }

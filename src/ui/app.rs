@@ -581,6 +581,7 @@ pub struct UtterApp {
     pub usage_quota: Option<crate::usage::ProviderQuotaSnapshot>,
     pub usage_checking: bool,
     pub usage_checked_instant: Option<Instant>,
+    pub usage_last_latency_ms: Option<u64>,
     pub usage_error: Option<String>,
     pub usage_fetch_gen: u64,
     pub usage_hovered_day: Option<usize>,
@@ -1257,6 +1258,7 @@ impl UtterApp {
             usage_quota: None,
             usage_checking: false,
             usage_checked_instant: None,
+            usage_last_latency_ms: None,
             usage_error: None,
             usage_fetch_gen: 0,
             usage_hovered_day: None,
@@ -3812,12 +3814,15 @@ impl UtterApp {
         let fetch_gen = self.usage_fetch_gen;
         if !self.settings.chatgpt_auth.is_signed_in() {
             self.usage_checking = false;
+            self.usage_checked_instant = Some(Instant::now());
+            self.usage_last_latency_ms = Some(0);
             self.usage_error = None;
             cx.notify();
             return;
         }
         self.usage_checking = true;
         self.usage_error = None;
+        let started = Instant::now();
         let client = self.http.clone();
         let auth = self.settings.chatgpt_auth.clone();
         let task = self.rt.spawn(async move {
@@ -3827,11 +3832,14 @@ impl UtterApp {
             let outcome = task
                 .await
                 .unwrap_or_else(|e| Err(format!("Usage check interrupted: {e}")));
+            let latency_ms = started.elapsed().as_millis() as u64;
             let _ = this.update(cx, |this, cx| {
                 if this.usage_fetch_gen != fetch_gen {
                     return;
                 }
                 this.usage_checking = false;
+                this.usage_checked_instant = Some(Instant::now());
+                this.usage_last_latency_ms = Some(latency_ms);
                 match outcome {
                     Ok((snapshot, refreshed_auth)) => {
                         if let Some(refreshed) = refreshed_auth {
@@ -3839,11 +3847,16 @@ impl UtterApp {
                             this.persist();
                         }
                         this.usage_quota = Some(snapshot);
-                        this.usage_checked_instant = Some(Instant::now());
                         this.usage_error = None;
                     }
                     Err(err) => {
-                        if this.usage_quota.is_none() {
+                        // Direct `chatgpt.tokens.use.direct` OAuth tokens target
+                        // `api.openai.com/v1` and normally receive HTTP 401/403 from
+                        // `chatgpt.com/backend-api/wham/usage`; fall back cleanly to
+                        // local rolling 5h/7d activity without an error banner.
+                        let expected_oauth_scope_gap =
+                            err.contains("HTTP 401") || err.contains("HTTP 403");
+                        if this.usage_quota.is_none() && !expected_oauth_scope_gap {
                             this.usage_error = Some(err);
                         }
                     }

@@ -1303,6 +1303,7 @@ impl UtterApp {
                 self.usage_quota
                     .as_ref()
                     .and_then(|q| q.latency_ms)
+                    .or(self.usage_last_latency_ms)
                     .unwrap_or(elapsed)
             } else {
                 elapsed
@@ -1312,12 +1313,14 @@ impl UtterApp {
             text.usage_not_checked().to_string()
         };
 
+        let is_chatgpt_mode =
+            self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt;
         let provider_label = self
             .usage_quota
             .as_ref()
             .map(|q| q.provider_label.clone())
             .unwrap_or_else(|| {
-                if self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt {
+                if is_chatgpt_mode {
                     "OpenAI Codex".to_string()
                 } else {
                     self.active_provider_summary()
@@ -1327,7 +1330,8 @@ impl UtterApp {
             .usage_quota
             .as_ref()
             .and_then(|q| q.plan_type.clone())
-            .map(|p| p.to_ascii_uppercase());
+            .map(|p| p.to_ascii_uppercase())
+            .or_else(|| Some(text.usage_local_badge().to_string()));
         let windows = self
             .usage_quota
             .as_ref()
@@ -1364,6 +1368,7 @@ impl UtterApp {
 
         let hp_close = self.hover_p("usage:close", HOVER_ICON, cx);
         let hp_refresh = self.hover_p("usage:refresh", HOVER_CONTROL, cx);
+        let hp_chatgpt_link = self.hover_p("usage:chatgpt-link", HOVER_CONTROL, cx);
 
         let level_color = |level: u8| -> Hsla {
             match level {
@@ -1470,58 +1475,134 @@ impl UtterApp {
         }
 
         let mut quota_rows = div().flex().flex_col().gap_1p5().pl_5();
-        for w in windows {
+        if has_windows {
+            for w in windows {
+                let bar_w = 196.0f32;
+                let fill_w = (bar_w * w.used_fraction()).clamp(0.0, bar_w);
+                let rem_pct = w.remaining_percent();
+                let reset_str = w.format_reset(now_unix);
+                let bar_color = if w.used_percent >= 85.0 {
+                    theme.accent_hover
+                } else {
+                    theme.accent
+                };
+                quota_rows = quota_rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(76.0))
+                                .flex_none()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.0))
+                                .text_color(theme.muted)
+                                .child(w.label),
+                        )
+                        .child(
+                            div()
+                                .w(px(bar_w))
+                                .h(px(14.0))
+                                .flex_none()
+                                .rounded(px(3.0))
+                                .bg(theme.surface_2)
+                                .overflow_hidden()
+                                .child(div().h_full().w(px(fill_w)).bg(bar_color)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_ink)
+                                        .child(format!("{rem_pct}%")),
+                                )
+                                .when_some(reset_str, |el, reset| {
+                                    el.child(div().text_color(theme.muted).child(reset))
+                                }),
+                        ),
+                );
+            }
+        } else {
             let bar_w = 196.0f32;
-            let fill_w = (bar_w * w.used_fraction()).clamp(0.0, bar_w);
-            let rem_pct = w.remaining_percent();
-            let reset_str = w.format_reset(now_unix);
-            let bar_color = if w.used_percent >= 85.0 {
-                theme.accent_hover
-            } else {
-                theme.accent
-            };
-            quota_rows = quota_rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(76.0))
-                            .flex_none()
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.0))
-                            .text_color(theme.muted)
-                            .child(w.label),
-                    )
-                    .child(
-                        div()
-                            .w(px(bar_w))
-                            .h(px(14.0))
-                            .flex_none()
-                            .rounded(px(3.0))
-                            .bg(theme.surface_2)
-                            .overflow_hidden()
-                            .child(div().h_full().w(px(fill_w)).bg(bar_color)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.0))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.accent_ink)
-                                    .child(format!("{rem_pct}%")),
-                            )
-                            .when_some(reset_str, |el, reset| {
-                                el.child(div().text_color(theme.muted).child(reset))
-                            }),
+            let ref_7d = activity.rolling_7d.requests.max(1) as f32;
+            let ref_53w = activity.total_requests.max(1) as f32;
+            let local_rows = [
+                (
+                    text.usage_window_5h(),
+                    if activity.rolling_5h.requests == 0 {
+                        0.0
+                    } else {
+                        (activity.rolling_5h.requests as f32 / ref_7d).clamp(0.06, 1.0)
+                    },
+                    text.usage_requests_count(activity.rolling_5h.requests),
+                    format!(
+                        "{} tok",
+                        crate::usage::format_compact_tokens(activity.rolling_5h.tokens)
                     ),
-            );
+                ),
+                (
+                    text.usage_window_7d(),
+                    if activity.rolling_7d.requests == 0 {
+                        0.0
+                    } else {
+                        (activity.rolling_7d.requests as f32 / ref_53w).clamp(0.06, 1.0)
+                    },
+                    text.usage_requests_count(activity.rolling_7d.requests),
+                    format!(
+                        "{} tok",
+                        crate::usage::format_compact_tokens(activity.rolling_7d.tokens)
+                    ),
+                ),
+            ];
+            for (label, frac, reqs_str, toks_str) in local_rows {
+                quota_rows = quota_rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(76.0))
+                                .flex_none()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.0))
+                                .text_color(theme.muted)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .w(px(bar_w))
+                                .h(px(14.0))
+                                .flex_none()
+                                .rounded(px(3.0))
+                                .bg(theme.surface_2)
+                                .overflow_hidden()
+                                .child(div().h_full().w(px(bar_w * frac)).bg(theme.accent)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_ink)
+                                        .child(reqs_str),
+                                )
+                                .child(div().text_color(theme.muted).child(toks_str)),
+                        ),
+                );
+            }
         }
 
         div()
@@ -1696,51 +1777,99 @@ impl UtterApp {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap_2()
                                     .child(
-                                        svg()
-                                            .path(if has_windows {
-                                                "icons/check.svg"
-                                            } else {
-                                                "icons/bolt.svg"
-                                            })
-                                            .size(px(13.0))
-                                            .text_color(if has_windows {
-                                                theme.accent_ink
-                                            } else {
-                                                theme.muted
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                svg()
+                                                    .path("icons/check.svg")
+                                                    .size(px(13.0))
+                                                    .text_color(theme.accent_ink),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.fg)
+                                                    .child(provider_label),
+                                            )
+                                            .when_some(plan_badge, |el, badge| {
+                                                el.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.accent_soft)
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(theme.accent_ink)
+                                                        .child(badge),
+                                                )
                                             }),
                                     )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.fg)
-                                            .child(provider_label),
-                                    )
-                                    .when_some(plan_badge, |el, badge| {
+                                    .when(is_chatgpt_mode, |el| {
                                         el.child(
                                             div()
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(theme.accent_soft)
+                                                .id("usage-open-chatgpt-link")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.surface_2,
+                                                    hp_chatgpt_link,
+                                                ))
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
-                                                .font_weight(FontWeight::BOLD)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.accent_ink)
-                                                .child(badge),
+                                                .on_hover(cx.listener(
+                                                    |this, hovered: &bool, _, cx| {
+                                                        this.set_hover(
+                                                            "usage:chatgpt-link",
+                                                            *hovered,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|_, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::theme::open_external_url(
+                                                            crate::usage::CHATGPT_SETTINGS_USAGE_URL,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(text.usage_open_chatgpt_settings())
+                                                .child(
+                                                    svg()
+                                                        .path("icons/external-link.svg")
+                                                        .size(px(11.0))
+                                                        .text_color(theme.accent_ink),
+                                                ),
                                         )
                                     }),
                             )
-                            .when(has_windows, |el| el.child(quota_rows))
+                            .child(quota_rows)
                             .when(!has_windows, |el| {
                                 el.child(
                                     div()
                                         .pl_5()
+                                        .pt_0p5()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(11.5))
+                                        .text_size(px(10.5))
                                         .text_color(theme.muted)
                                         .child(usage_error.unwrap_or_else(|| {
                                             text.usage_quota_unavailable().to_string()

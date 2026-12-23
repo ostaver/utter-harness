@@ -242,7 +242,11 @@ labels! {
     usage_refresh => "usage.refresh", "Refresh";
     usage_activity_heading => "usage.activity_heading", "Activity";
     usage_last_53_weeks => "usage.last_53_weeks", "last 53 weeks";
-    usage_quota_unavailable => "usage.quota_unavailable", "Live quota windows appear once ChatGPT quota is reachable or a turn reports rate limits.";
+    usage_quota_unavailable => "usage.quota_unavailable", "Local rolling activity from this workspace. Open ChatGPT Usage for official plan caps.";
+    usage_local_badge => "usage.local_badge", "LOCAL";
+    usage_window_5h => "usage.window_5h", "5 hours";
+    usage_window_7d => "usage.window_7d", "7 days";
+    usage_open_chatgpt_settings => "usage.open_chatgpt_settings", "ChatGPT Usage";
     usage_open_dashboard => "usage.open_dashboard", "Usage & activity";
     usage_legend_less => "usage.legend_less", "Less";
     usage_legend_more => "usage.legend_more", "More";
