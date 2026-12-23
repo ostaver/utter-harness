@@ -6,14 +6,15 @@ use crate::compaction::{
     format_transcript_for_compaction, strip_inline_thinking,
 };
 use crate::model_filter::{
-    effective_temperature, fallback_chatgpt_models, fallback_picker_models,
+    EffortTier, effective_temperature, fallback_chatgpt_models, fallback_picker_models,
     is_allowed_picker_model, is_chat_capable_model, is_removed_gpt5_model, is_subq_savant_model,
-    is_unsupported_reasoning_param, is_unsupported_temperature_param,
-    is_unsupported_web_search_tool_param, mark_model_without_native_web_search,
+    is_unsupported_effort_value, is_unsupported_reasoning_param, is_unsupported_temperature_param,
+    is_unsupported_web_search_tool_param, mark_model_allowed_efforts,
+    mark_model_effort_unsupported, mark_model_without_native_web_search,
     mark_model_without_prompt_cache_key, mark_model_without_reasoning,
-    mark_model_without_stream_options, mark_model_without_temperature, supports_native_web_search,
-    supports_prompt_cache_key, supports_reasoning_effort, supports_stream_options,
-    supports_temperature,
+    mark_model_without_stream_options, mark_model_without_temperature,
+    parse_supported_efforts_from_error, resolve_effort_for_model, supports_native_web_search,
+    supports_prompt_cache_key, supports_stream_options, supports_temperature,
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
@@ -37,6 +38,7 @@ pub enum StreamEvent {
     Thinking(String),
     Delta(String),
     Usage(Usage),
+    Quota(Box<crate::usage::ProviderQuotaSnapshot>),
     ToolCall(ToolCallData),
     AuthRefreshed(Box<ChatGptAuth>),
     Error(Notice),
@@ -738,13 +740,47 @@ pub fn convert_tools_for_responses(tools: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-fn normalized_responses_effort(effort: &str) -> Option<&str> {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "" | "none" | "off" | "disabled" => None,
-        "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" | "max" => Some("high"),
-        _ => Some("medium"),
+fn current_payload_effort(payload: &Value, protocol: ApiProtocol) -> Option<String> {
+    match protocol {
+        ApiProtocol::ChatCompletions => payload
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        ApiProtocol::OpenAiResponses => payload
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
+fn set_payload_effort(payload: &mut Value, protocol: ApiProtocol, effort: Option<&str>) {
+    match protocol {
+        ApiProtocol::ChatCompletions => match effort {
+            Some(e) => payload["reasoning_effort"] = Value::String(e.to_string()),
+            None => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("reasoning_effort");
+                }
+            }
+        },
+        ApiProtocol::OpenAiResponses => match effort {
+            Some(e) => {
+                if let Some(obj) = payload.get_mut("reasoning").and_then(Value::as_object_mut) {
+                    obj.insert("effort".into(), Value::String(e.to_string()));
+                } else {
+                    payload["reasoning"] = json!({
+                        "effort": e,
+                        "summary": "auto",
+                    });
+                }
+            }
+            None => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("reasoning");
+                }
+            }
+        },
     }
 }
 
@@ -1526,10 +1562,13 @@ impl Completion<'_> {
                 });
                 payload["messages"] = build_api_messages(&params.system_prompt, &params.messages);
                 drop(params.messages);
-                if !params.reasoning_effort.trim().is_empty()
-                    && supports_reasoning_effort(&params.base_url, &params.model)
-                {
-                    payload["reasoning_effort"] = Value::String(params.reasoning_effort);
+                if let Some(effort) = resolve_effort_for_model(
+                    &params.base_url,
+                    &params.model,
+                    &params.reasoning_effort,
+                    false,
+                ) {
+                    payload["reasoning_effort"] = Value::String(effort.to_string());
                 }
                 if params.stream_include_usage
                     && supports_stream_options(&params.base_url, &params.model)
@@ -1557,9 +1596,12 @@ impl Completion<'_> {
                 }
                 payload["input"] = build_responses_input(&params.messages);
                 drop(params.messages);
-                if let Some(effort) = normalized_responses_effort(&params.reasoning_effort)
-                    && supports_reasoning_effort(&params.base_url, &params.model)
-                {
+                if let Some(effort) = resolve_effort_for_model(
+                    &params.base_url,
+                    &params.model,
+                    &params.reasoning_effort,
+                    true,
+                ) {
                     payload["reasoning"] = json!({
                         "effort": effort,
                         "summary": "auto",
@@ -1600,6 +1642,21 @@ impl Completion<'_> {
                 cache_key.map(|key| (key, key)),
             )
             .await?;
+            let quota_label = if params.protocol == ApiProtocol::OpenAiResponses {
+                "OpenAI Codex".to_string()
+            } else {
+                reqwest::Url::parse(&params.base_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| "Provider".to_string())
+            };
+            if let Some(quota) = crate::usage::parse_rate_limit_headers(
+                resp.headers(),
+                &quota_label,
+                chrono::Utc::now().timestamp_millis(),
+            ) {
+                self.output.emit(StreamEvent::Quota(Box::new(quota))).await;
+            }
             if resp.status().is_success() {
                 break resp;
             }
@@ -1684,6 +1741,32 @@ impl Completion<'_> {
                 if let Some(obj) = payload.get_mut("reasoning").and_then(Value::as_object_mut) {
                     obj.remove("summary");
                 }
+                continue;
+            }
+            if let Some(current_effort) = current_payload_effort(&payload, params.protocol)
+                && is_unsupported_effort_value(status, &raw_detail, &current_effort)
+            {
+                if let Some(tier) = EffortTier::parse(&current_effort) {
+                    mark_model_effort_unsupported(&params.base_url, &params.model, tier);
+                }
+                let advertised = parse_supported_efforts_from_error(&raw_detail);
+                if !advertised.is_empty() {
+                    mark_model_allowed_efforts(&params.base_url, &params.model, &advertised);
+                }
+                let next_effort = resolve_effort_for_model(
+                    &params.base_url,
+                    &params.model,
+                    &params.reasoning_effort,
+                    params.protocol == ApiProtocol::OpenAiResponses,
+                );
+                if let Some(next) = next_effort
+                    && next != current_effort
+                {
+                    set_payload_effort(&mut payload, params.protocol, Some(next));
+                    continue;
+                }
+                mark_model_without_reasoning(&params.base_url, &params.model);
+                set_payload_effort(&mut payload, params.protocol, None);
                 continue;
             }
             if (payload.get("reasoning_effort").is_some() || payload.get("reasoning").is_some())
@@ -1927,8 +2010,8 @@ async fn collect_responses_oneshot(
     timeout_ms: u64,
 ) -> Result<(String, Option<Usage>)> {
     let url = format!("{}/responses", base_url.trim_end_matches('/'));
-    let include_reasoning = supports_reasoning_effort(base_url, model);
-    let build_body = |with_reasoning: bool| -> Value {
+    let mut current_effort = resolve_effort_for_model(base_url, model, "low", true);
+    let build_body = |effort: Option<&str>| -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("model".into(), json!(model));
         obj.insert("stream".into(), json!(true));
@@ -1936,8 +2019,8 @@ async fn collect_responses_oneshot(
         if !instructions.trim().is_empty() {
             obj.insert("instructions".into(), json!(instructions));
         }
-        if with_reasoning {
-            obj.insert("reasoning".into(), json!({ "effort": "low" }));
+        if let Some(effort) = effort {
+            obj.insert("reasoning".into(), json!({ "effort": effort }));
         }
         obj.insert(
             "input".into(),
@@ -1945,39 +2028,48 @@ async fn collect_responses_oneshot(
         );
         Value::Object(obj)
     };
-    let body = build_body(include_reasoning);
-    let body_bytes = serde_json::to_vec(&body)?;
-    if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
-        bail!("Request exceeded the 48 MiB safety limit.");
-    }
-    let mut resp =
-        send_completion_bytes(client, &url, api_key, body_bytes, Some(timeout_ms)).await?;
-    if !resp.status().is_success() && include_reasoning {
-        let status = resp.status().as_u16();
-        let detail = error_detail(resp).await;
-        if is_unsupported_reasoning_param(status, &detail) {
-            mark_model_without_reasoning(base_url, model);
-            let retry_bytes = serde_json::to_vec(&build_body(false))?;
-            if retry_bytes.len() > MAX_REQUEST_BODY_BYTES {
-                bail!("Request exceeded the 48 MiB safety limit.");
-            }
-            resp =
-                send_completion_bytes(client, &url, api_key, retry_bytes, Some(timeout_ms)).await?;
-        } else {
-            bail!(
-                "Provider error ({status}): {}",
-                detail.chars().take(300).collect::<String>()
-            );
+    let resp = loop {
+        let body = build_body(current_effort);
+        let body_bytes = serde_json::to_vec(&body)?;
+        if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
+            bail!("Request exceeded the 48 MiB safety limit.");
         }
-    }
-    if !resp.status().is_success() {
+        let resp =
+            send_completion_bytes(client, &url, api_key, body_bytes, Some(timeout_ms)).await?;
+        if resp.status().is_success() {
+            break resp;
+        }
         let status = resp.status().as_u16();
         let detail = error_detail(resp).await;
+        if let Some(effort) = current_effort
+            && is_unsupported_effort_value(status, &detail, effort)
+        {
+            if let Some(tier) = EffortTier::parse(effort) {
+                mark_model_effort_unsupported(base_url, model, tier);
+            }
+            let advertised = parse_supported_efforts_from_error(&detail);
+            if !advertised.is_empty() {
+                mark_model_allowed_efforts(base_url, model, &advertised);
+            }
+            let next = resolve_effort_for_model(base_url, model, "low", true);
+            if next != current_effort {
+                current_effort = next;
+                continue;
+            }
+            mark_model_without_reasoning(base_url, model);
+            current_effort = None;
+            continue;
+        }
+        if current_effort.is_some() && is_unsupported_reasoning_param(status, &detail) {
+            mark_model_without_reasoning(base_url, model);
+            current_effort = None;
+            continue;
+        }
         bail!(
             "Provider error ({status}): {}",
             detail.chars().take(300).collect::<String>()
         );
-    }
+    };
     let mut result = PredictionResult::default();
     let start = tokio::time::Instant::now();
     let mut completion = Completion {
@@ -2034,9 +2126,9 @@ pub async fn run_compaction(
         return Ok((summary, usage));
     }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let include_reasoning = supports_reasoning_effort(base_url, model);
+    let mut current_effort = resolve_effort_for_model(base_url, model, "low", false);
 
-    let build_body = |with_reasoning: bool| -> Value {
+    let build_body = |effort: Option<&str>| -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("model".into(), json!(model));
         obj.insert("stream".into(), json!(false));
@@ -2044,8 +2136,8 @@ pub async fn run_compaction(
             "temperature".into(),
             json!(effective_temperature(model, 0.2)),
         );
-        if with_reasoning {
-            obj.insert("reasoning_effort".into(), json!("low"));
+        if let Some(effort) = effort {
+            obj.insert("reasoning_effort".into(), json!(effort));
         }
         obj.insert(
             "messages".into(),
@@ -2057,38 +2149,47 @@ pub async fn run_compaction(
         Value::Object(obj)
     };
 
-    let body = build_body(include_reasoning);
-    let body_bytes = serde_json::to_vec(&body)?;
-    if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
-        bail!("Request exceeded the 48 MiB safety limit.");
-    }
-    let mut resp = send_completion_bytes(client, &url, api_key, body_bytes, Some(90_000)).await?;
-    if !resp.status().is_success() && include_reasoning {
-        let status = resp.status().as_u16();
-        let detail = error_detail(resp).await;
-        if is_unsupported_reasoning_param(status, &detail) {
-            mark_model_without_reasoning(base_url, model);
-            let retry = build_body(false);
-            let retry_bytes = serde_json::to_vec(&retry)?;
-            if retry_bytes.len() > MAX_REQUEST_BODY_BYTES {
-                bail!("Request exceeded the 48 MiB safety limit.");
-            }
-            resp = send_completion_bytes(client, &url, api_key, retry_bytes, Some(90_000)).await?;
-        } else {
-            bail!(
-                "Provider error ({status}): {}",
-                detail.chars().take(300).collect::<String>()
-            );
+    let resp = loop {
+        let body = build_body(current_effort);
+        let body_bytes = serde_json::to_vec(&body)?;
+        if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
+            bail!("Request exceeded the 48 MiB safety limit.");
         }
-    }
-    if !resp.status().is_success() {
+        let resp = send_completion_bytes(client, &url, api_key, body_bytes, Some(90_000)).await?;
+        if resp.status().is_success() {
+            break resp;
+        }
         let status = resp.status().as_u16();
         let detail = error_detail(resp).await;
+        if let Some(effort) = current_effort
+            && is_unsupported_effort_value(status, &detail, effort)
+        {
+            if let Some(tier) = EffortTier::parse(effort) {
+                mark_model_effort_unsupported(base_url, model, tier);
+            }
+            let advertised = parse_supported_efforts_from_error(&detail);
+            if !advertised.is_empty() {
+                mark_model_allowed_efforts(base_url, model, &advertised);
+            }
+            let next = resolve_effort_for_model(base_url, model, "low", false);
+            if next != current_effort {
+                current_effort = next;
+                continue;
+            }
+            mark_model_without_reasoning(base_url, model);
+            current_effort = None;
+            continue;
+        }
+        if current_effort.is_some() && is_unsupported_reasoning_param(status, &detail) {
+            mark_model_without_reasoning(base_url, model);
+            current_effort = None;
+            continue;
+        }
         bail!(
             "Provider error ({status}): {}",
             detail.chars().take(300).collect::<String>()
         );
-    }
+    };
 
     let val: Value = serde_json::from_slice(&read_body_capped(resp).await?)?;
     parse_compaction_response(&val)
@@ -2165,8 +2266,8 @@ pub async fn run_book_scout(
         return parse_book_scout_response(&clean);
     }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let include_reasoning = supports_reasoning_effort(base_url, model);
-    let build_body = |with_reasoning: bool| -> Value {
+    let mut current_effort = resolve_effort_for_model(base_url, model, "low", false);
+    let build_body = |effort: Option<&str>| -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("model".into(), json!(model));
         obj.insert("stream".into(), json!(false));
@@ -2174,8 +2275,8 @@ pub async fn run_book_scout(
             "temperature".into(),
             json!(effective_temperature(model, 0.0)),
         );
-        if with_reasoning {
-            obj.insert("reasoning_effort".into(), json!("low"));
+        if let Some(effort) = effort {
+            obj.insert("reasoning_effort".into(), json!(effort));
         }
         obj.insert(
             "messages".into(),
@@ -2187,42 +2288,49 @@ pub async fn run_book_scout(
         Value::Object(obj)
     };
 
-    let body = build_body(include_reasoning);
-    let Ok(body_bytes) = serde_json::to_vec(&body) else {
-        return parse_book_scout_response("");
-    };
-    if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
-        return parse_book_scout_response("");
-    }
-    let Ok(mut resp) = send_completion_bytes(client, &url, api_key, body_bytes, Some(15_000)).await
-    else {
-        return parse_book_scout_response("");
-    };
-    if !resp.status().is_success() && include_reasoning {
-        let status = resp.status().as_u16();
-        let detail = error_detail(resp).await;
-        if is_unsupported_reasoning_param(status, &detail) {
-            mark_model_without_reasoning(base_url, model);
-            let retry = build_body(false);
-            let Ok(retry_bytes) = serde_json::to_vec(&retry) else {
-                return parse_book_scout_response("");
-            };
-            if retry_bytes.len() > MAX_REQUEST_BODY_BYTES {
-                return parse_book_scout_response("");
-            }
-            let Ok(r2) =
-                send_completion_bytes(client, &url, api_key, retry_bytes, Some(15_000)).await
-            else {
-                return parse_book_scout_response("");
-            };
-            resp = r2;
-        } else {
+    let resp = loop {
+        let body = build_body(current_effort);
+        let Ok(body_bytes) = serde_json::to_vec(&body) else {
+            return parse_book_scout_response("");
+        };
+        if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
             return parse_book_scout_response("");
         }
-    }
-    if !resp.status().is_success() {
+        let Ok(resp) = send_completion_bytes(client, &url, api_key, body_bytes, Some(15_000)).await
+        else {
+            return parse_book_scout_response("");
+        };
+        if resp.status().is_success() {
+            break resp;
+        }
+        let status = resp.status().as_u16();
+        let detail = error_detail(resp).await;
+        if let Some(effort) = current_effort
+            && is_unsupported_effort_value(status, &detail, effort)
+        {
+            if let Some(tier) = EffortTier::parse(effort) {
+                mark_model_effort_unsupported(base_url, model, tier);
+            }
+            let advertised = parse_supported_efforts_from_error(&detail);
+            if !advertised.is_empty() {
+                mark_model_allowed_efforts(base_url, model, &advertised);
+            }
+            let next = resolve_effort_for_model(base_url, model, "low", false);
+            if next != current_effort {
+                current_effort = next;
+                continue;
+            }
+            mark_model_without_reasoning(base_url, model);
+            current_effort = None;
+            continue;
+        }
+        if current_effort.is_some() && is_unsupported_reasoning_param(status, &detail) {
+            mark_model_without_reasoning(base_url, model);
+            current_effort = None;
+            continue;
+        }
         return parse_book_scout_response("");
-    }
+    };
     let val = match read_body_capped(resp).await {
         Ok(bytes) => bytes,
         Err(_) => return parse_book_scout_response(""),
@@ -2570,5 +2678,108 @@ mod responses_api_tests {
         task.await.unwrap();
         assert!(text.contains("Anhoch sells Lenovo laptops."));
         assert!(text.contains("[Anhoch](https://anhoch.com/laptops)"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_medium_effort_rounds_up_to_high_and_caches_for_next_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = http_client_builder().no_proxy().build().unwrap();
+
+        let make_params = || ChatRequestParams {
+            api_key: "oauth-token".into(),
+            base_url: base_url.clone(),
+            model: "luna-6-effort-fallback-test".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "hi".into(),
+                images: Vec::new(),
+                tool_call_id: None,
+                tool_calls: None,
+            }],
+            system_prompt: String::new(),
+            temperature: 0.7,
+            reasoning_effort: "medium".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(stream_chat(
+            client.clone(),
+            make_params(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        ));
+
+        // 1. First request sends `medium`; server rejects it saying only `low` and `high` are supported.
+        let (mut sock1, _, req1) = read_request(&listener).await;
+        assert_eq!(req1["reasoning"]["effort"], "medium");
+        let err = r#"{"error":{"message":"Unsupported value: 'medium' for reasoning.effort. Supported values are: 'low' and 'high'."}}"#;
+        sock1
+            .write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                    err.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock1);
+
+        // 2. Retry rounds UP from `medium` to `high` (closest higher tier).
+        let (mut sock2, _, req2) = read_request(&listener).await;
+        assert_eq!(req2["reasoning"]["effort"], "high");
+        let sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello!\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        sock2
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock2);
+
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                out.push_str(&d);
+            }
+        }
+        task.await.unwrap();
+        assert_eq!(out, "Hello!");
+
+        // 3. Subsequent request for the same model with `medium` goes straight to `high` on try 1.
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        let task2 = tokio::spawn(stream_chat(
+            client,
+            make_params(),
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        ));
+        let (mut sock3, _, req3) = read_request(&listener).await;
+        assert_eq!(req3["reasoning"]["effort"], "high");
+        sock3
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock3);
+        while rx2.recv().await.is_some() {}
+        task2.await.unwrap();
     }
 }

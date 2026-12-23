@@ -4,9 +4,13 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashCommandId {
     Book,
+    Goal,
     Compact,
     New,
     Export,
+    Switch,
+    Effort,
+    Usage,
     Theme,
     Rename,
     Stats,
@@ -34,6 +38,34 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "Book",
         trigger: "/book",
         kind: SlashCommandKind::Skill,
+    },
+    SlashCommandDef {
+        id: SlashCommandId::Goal,
+        slug: "goal",
+        name: "Goal",
+        trigger: "/goal",
+        kind: SlashCommandKind::Skill,
+    },
+    SlashCommandDef {
+        id: SlashCommandId::Switch,
+        slug: "switch",
+        name: "Switch Model",
+        trigger: "/switch",
+        kind: SlashCommandKind::Action,
+    },
+    SlashCommandDef {
+        id: SlashCommandId::Effort,
+        slug: "effort",
+        name: "Effort",
+        trigger: "/effort",
+        kind: SlashCommandKind::Action,
+    },
+    SlashCommandDef {
+        id: SlashCommandId::Usage,
+        slug: "usage",
+        name: "Usage",
+        trigger: "/usage",
+        kind: SlashCommandKind::Action,
     },
     SlashCommandDef {
         id: SlashCommandId::Compact,

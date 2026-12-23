@@ -956,6 +956,10 @@ fn test_skills_compose_system_prompt() {
     assert!(custom.contains("Custom persona"));
     assert!(!custom.contains("Default Utter"));
     assert!(!custom.contains(BOOK_SKILL_PROMPT));
+
+    let goal = compose_system_prompt("", "Default Utter", Some(SkillId::Goal), "2026-12-14");
+    assert!(goal.contains("Goal Mode"));
+    assert!(!goal.contains(BOOK_SKILL_PROMPT));
 }
 
 #[test]
@@ -992,6 +996,7 @@ fn test_compaction_pipeline() {
             id: "1".into(),
             role: Role::User,
             content: "Old question".into(),
+            created_at: None,
             error: None,
             interruption: None,
             notice: None,
@@ -1011,6 +1016,7 @@ fn test_compaction_pipeline() {
             id: "2".into(),
             role: Role::Assistant,
             content: "Old answer".into(),
+            created_at: None,
             error: None,
             interruption: None,
             notice: None,
@@ -1030,6 +1036,7 @@ fn test_compaction_pipeline() {
             id: "3".into(),
             role: Role::User,
             content: "New question".into(),
+            created_at: None,
             error: None,
             interruption: None,
             notice: None,
@@ -1183,6 +1190,7 @@ fn test_book_indexing_and_retrieval() {
         id: "m1".into(),
         role: Role::User,
         content: "Explain Chapter 2".into(),
+        created_at: None,
         error: None,
         interruption: None,
         notice: None,
@@ -1212,6 +1220,7 @@ fn test_storage_export_import() {
             id: "m1".into(),
             role: Role::User,
             content: "Hello Utter".into(),
+            created_at: None,
             error: None,
             interruption: None,
             notice: None,
@@ -2366,6 +2375,18 @@ fn test_new_slash_commands_parse_and_match() {
     assert_eq!(p.args, "My Trip");
     let p = parse_slash_command("/export").unwrap();
     assert_eq!(p.id, SlashCommandId::Export);
+    let p = parse_slash_command("/goal ship tests and verify").unwrap();
+    assert_eq!(p.id, SlashCommandId::Goal);
+    assert_eq!(p.args, "ship tests and verify");
+    let p = parse_slash_command("/switch luna-6").unwrap();
+    assert_eq!(p.id, SlashCommandId::Switch);
+    assert_eq!(p.args, "luna-6");
+    let p = parse_slash_command("/effort high").unwrap();
+    assert_eq!(p.id, SlashCommandId::Effort);
+    assert_eq!(p.args, "high");
+    let p = parse_slash_command("/usage accounts").unwrap();
+    assert_eq!(p.id, SlashCommandId::Usage);
+    assert_eq!(p.args, "accounts");
     assert!(parse_slash_command("/unknown-thing").is_none());
 
     // Menu fuzzy matching covers the new commands.
@@ -2376,6 +2397,13 @@ fn test_new_slash_commands_parse_and_match() {
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Rename));
     let (_, cmds) = match_slash_menu("/e").unwrap();
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Export));
+    assert!(cmds.iter().any(|c| c.id == SlashCommandId::Effort));
+    let (_, cmds) = match_slash_menu("/go").unwrap();
+    assert!(cmds.iter().any(|c| c.id == SlashCommandId::Goal));
+    let (_, cmds) = match_slash_menu("/sw").unwrap();
+    assert!(cmds.iter().any(|c| c.id == SlashCommandId::Switch));
+    let (_, cmds) = match_slash_menu("/us").unwrap();
+    assert!(cmds.iter().any(|c| c.id == SlashCommandId::Usage));
     // Every command has a distinct trigger.
     let mut triggers: Vec<&str> = crate::commands::SLASH_COMMANDS
         .iter()

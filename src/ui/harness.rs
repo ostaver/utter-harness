@@ -615,6 +615,7 @@ impl UtterApp {
                                         id: msg_id.clone(),
                                         role: Role::Tool,
                                         content: String::new(),
+                                        created_at: Some(chrono::Utc::now().timestamp_millis()),
                                         error: None,
                                         interruption: None,
                                         notice: None,
@@ -834,6 +835,7 @@ impl UtterApp {
                             id: tool_msg_id.clone(),
                             role: Role::Tool,
                             content: String::new(),
+                            created_at: Some(chrono::Utc::now().timestamp_millis()),
                             error: None,
                             interruption: None,
                             notice: None,
@@ -1108,7 +1110,17 @@ impl UtterApp {
                     return;
                 }
                 let used = this.harness_round_count(&chat_id);
-                if used >= this.settings.harness_max_iterations {
+                let is_goal = this
+                    .chats
+                    .iter()
+                    .find(|c| c.id == chat_id)
+                    .is_some_and(|c| c.skill == Some(crate::models::SkillId::Goal));
+                let budget = if is_goal {
+                    this.settings.harness_max_iterations.max(50)
+                } else {
+                    this.settings.harness_max_iterations
+                };
+                if used >= budget {
                     let msg = this.settings.language.toast_harness_budget();
                     this.show_toast(msg, None, cx);
                     this.run_completion(
@@ -2556,6 +2568,7 @@ pub(super) fn append_cancelled_tool_results(
             id: Uuid::new_v4().to_string(),
             role: Role::Tool,
             content: Language::English.harness_cancelled().to_string(),
+            created_at: Some(chrono::Utc::now().timestamp_millis()),
             error: Some(true),
             interruption: None,
             notice: Some(Notice::ToolCancelled),

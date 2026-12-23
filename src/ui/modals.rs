@@ -1,7 +1,7 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::SuggestionKind;
-use crate::theme::{ease_crossfade, hover_mix, mix_shadows, with_alpha};
+use crate::theme::{color_mix, ease_crossfade, hover_mix, mix_shadows, with_alpha};
 use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue};
 use crate::ui::app::{CompletionOverrides, ToastAction, UtterApp};
 use crate::ui::book_cache::{BookReadiness, IndexVersion};
@@ -1273,6 +1273,602 @@ impl UtterApp {
                                         }),
                                     )
                                     .child(formatted.primary_label),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_usage_modal(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const COL_W: f32 = 12.0;
+        const ROW_H: f32 = 14.0;
+        const DAY_LABELS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+
+        let text = self.settings.language;
+        let theme = self.theme();
+        let (p, rise) = self.popover_reveal();
+        let travel = self.settings.motion.travel(14.0, 4.0);
+        let activity = self.activity_summary();
+        let now_unix = chrono::Utc::now().timestamp();
+
+        let checked_line = if self.usage_checking {
+            text.usage_checking().to_string()
+        } else if let Some(inst) = self.usage_checked_instant {
+            let elapsed = inst.elapsed().as_millis() as u64;
+            let display_ms = if elapsed < 1_000 {
+                self.usage_quota
+                    .as_ref()
+                    .and_then(|q| q.latency_ms)
+                    .unwrap_or(elapsed)
+            } else {
+                elapsed
+            };
+            text.usage_checked_ago(&crate::usage::format_checked_ago(display_ms))
+        } else {
+            text.usage_not_checked().to_string()
+        };
+
+        let provider_label = self
+            .usage_quota
+            .as_ref()
+            .map(|q| q.provider_label.clone())
+            .unwrap_or_else(|| {
+                if self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt {
+                    "OpenAI Codex".to_string()
+                } else {
+                    self.active_provider_summary()
+                }
+            });
+        let plan_badge = self
+            .usage_quota
+            .as_ref()
+            .and_then(|q| q.plan_type.clone())
+            .map(|p| p.to_ascii_uppercase());
+        let windows = self
+            .usage_quota
+            .as_ref()
+            .map(|q| q.windows.clone())
+            .unwrap_or_default();
+        let has_windows = !windows.is_empty();
+        let usage_error = self.usage_error.clone();
+
+        let cost_str = crate::usage::format_cost_compact(activity.estimated_cost_usd);
+        let activity_meta = format!(
+            "{} · {} · {}",
+            cost_str,
+            text.usage_requests_count(activity.total_requests),
+            text.usage_last_53_weeks()
+        );
+        let total_tokens_badge = (activity.total_tokens > 0).then(|| {
+            format!(
+                "{} tok",
+                crate::usage::format_compact_tokens(activity.total_tokens)
+            )
+        });
+
+        let hovered_detail = self
+            .usage_hovered_day
+            .and_then(|idx| activity.days.get(idx).and_then(|d| d.as_ref()))
+            .map(|day| {
+                text.usage_day_detail(
+                    &day.date.format("%Y-%m-%d").to_string(),
+                    day.requests,
+                    &crate::usage::format_compact_tokens(day.tokens),
+                    &crate::usage::format_cost_compact(day.cost_usd),
+                )
+            });
+
+        let hp_close = self.hover_p("usage:close", HOVER_ICON, cx);
+        let hp_refresh = self.hover_p("usage:refresh", HOVER_CONTROL, cx);
+
+        let level_color = |level: u8| -> Hsla {
+            match level {
+                1 => color_mix(theme.accent, theme.surface_2, 0.32).into(),
+                2 => color_mix(theme.accent, theme.surface_2, 0.56).into(),
+                3 => color_mix(theme.accent, theme.surface_2, 0.78).into(),
+                _ => theme.accent.into(),
+            }
+        };
+
+        let mut month_row = div()
+            .relative()
+            .ml(px(22.0))
+            .w(px(activity.weeks as f32 * COL_W))
+            .h(px(16.0));
+        for &(col, label) in &activity.month_labels {
+            month_row = month_row.child(
+                div()
+                    .absolute()
+                    .left(px(col as f32 * COL_W))
+                    .top_0()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .child(label),
+            );
+        }
+
+        let mut day_rail = div().w(px(18.0)).flex().flex_col();
+        for label in DAY_LABELS {
+            day_rail = day_rail.child(
+                div()
+                    .h(px(ROW_H))
+                    .flex()
+                    .items_center()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .child(label),
+            );
+        }
+
+        let idle_dot = with_alpha(theme.muted, 0.42);
+        let mut grid_cols = div()
+            .id("usage-heatmap-grid")
+            .flex()
+            .items_start()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.usage_hovered_day.is_some() {
+                    this.usage_hovered_day = None;
+                    cx.notify();
+                }
+            }));
+
+        for week in 0..activity.weeks {
+            let mut col = div().w(px(COL_W)).flex().flex_col();
+            for dow in 0..7 {
+                let slot = week * 7 + dow;
+                let cell = &activity.days[slot];
+                let is_hovered = self.usage_hovered_day == Some(slot);
+                let cell_el = match cell {
+                    None => div().w(px(COL_W)).h(px(ROW_H)).into_any_element(),
+                    Some(day) => {
+                        let inner = if day.requests == 0 {
+                            div()
+                                .size(px(if is_hovered { 4.5 } else { 2.5 }))
+                                .rounded_full()
+                                .bg(if is_hovered {
+                                    theme.accent_ink.into()
+                                } else {
+                                    idle_dot
+                                })
+                        } else {
+                            div()
+                                .size(px(if is_hovered { 9.5 } else { 8.5 }))
+                                .rounded(px(2.0))
+                                .bg(level_color(day.level))
+                        };
+                        div()
+                            .id(("usage-day", slot))
+                            .w(px(COL_W))
+                            .h(px(ROW_H))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.usage_hovered_day != Some(slot) {
+                                        this.usage_hovered_day = Some(slot);
+                                        cx.notify();
+                                    }
+                                } else if this.usage_hovered_day == Some(slot) {
+                                    this.usage_hovered_day = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(inner)
+                            .into_any_element()
+                    }
+                };
+                col = col.child(cell_el);
+            }
+            grid_cols = grid_cols.child(col);
+        }
+
+        let mut quota_rows = div().flex().flex_col().gap_1p5().pl_5();
+        for w in windows {
+            let bar_w = 196.0f32;
+            let fill_w = (bar_w * w.used_fraction()).clamp(0.0, bar_w);
+            let rem_pct = w.remaining_percent();
+            let reset_str = w.format_reset(now_unix);
+            let bar_color = if w.used_percent >= 85.0 {
+                theme.accent_hover
+            } else {
+                theme.accent
+            };
+            quota_rows = quota_rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(76.0))
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(px(12.0))
+                            .text_color(theme.muted)
+                            .child(w.label),
+                    )
+                    .child(
+                        div()
+                            .w(px(bar_w))
+                            .h(px(14.0))
+                            .flex_none()
+                            .rounded(px(3.0))
+                            .bg(theme.surface_2)
+                            .overflow_hidden()
+                            .child(div().h_full().w(px(fill_w)).bg(bar_color)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .font_family(FONT_MONO)
+                            .text_size(px(12.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child(format!("{rem_pct}%")),
+                            )
+                            .when_some(reset_str, |el, reset| {
+                                el.child(div().text_color(theme.muted).child(reset))
+                            }),
+                    ),
+            );
+        }
+
+        div()
+            .id("usage-modal-backdrop")
+            .absolute()
+            .top(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .occlude()
+            .bg(modal_scrim(theme.overlay, p))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.usage_open = false;
+                    this.usage_hovered_day = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("usage-modal-card")
+                    .mt(px(rise * travel))
+                    .opacity(0.85 + 0.15 * p)
+                    .w((window.viewport_size().width - px(40.0)).min(px(748.0)))
+                    .max_h(
+                        (window.viewport_size().height
+                            - px(crate::ui::titlebar::TITLEBAR_HEIGHT + 40.0))
+                        .max(px(300.0))
+                        .min(px(520.0)),
+                    )
+                    .rounded(px(7.0))
+                    .when(theme.contrast, |el| {
+                        el.border(px(1.5)).border_color(theme.line_strong)
+                    })
+                    .bg(theme.surface)
+                    .shadow(theme.shadow_lg())
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Top header row: "Usage" + Refresh + Close
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.accent_ink)
+                                            .child(text.usage_modal_title()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.5))
+                                            .text_color(theme.muted)
+                                            .child(checked_line),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("usage-refresh-btn")
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(hover_mix(
+                                                    theme.line,
+                                                    theme.accent,
+                                                    hp_refresh,
+                                                ))
+                                            })
+                                            .bg(hover_mix(theme.bg, theme.surface_2, hp_refresh))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.set_hover("usage:refresh", *hovered, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.refresh_usage_quota(cx);
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/regenerate.svg")
+                                                    .size(px(12.0))
+                                                    .text_color(theme.accent_ink),
+                                            )
+                                            .child(text.usage_refresh()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("usage-modal-close")
+                                            .cursor_pointer()
+                                            .flex()
+                                            .size(px(28.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(6.0))
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                hp_close,
+                                            ))
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.set_hover("usage:close", *hovered, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.usage_open = false;
+                                                    this.usage_hovered_day = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/close.svg")
+                                                    .size(px(15.0))
+                                                    .text_color(hover_mix(
+                                                        theme.muted,
+                                                        theme.fg,
+                                                        hp_close,
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Provider quota block
+                    .child(
+                        div()
+                            .rounded(px(7.0))
+                            .when(theme.contrast, |el| {
+                                el.border(px(1.5)).border_color(theme.line)
+                            })
+                            .bg(theme.code_bg)
+                            .px_4()
+                            .py_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        svg()
+                                            .path(if has_windows {
+                                                "icons/check.svg"
+                                            } else {
+                                                "icons/bolt.svg"
+                                            })
+                                            .size(px(13.0))
+                                            .text_color(if has_windows {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.muted
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.fg)
+                                            .child(provider_label),
+                                    )
+                                    .when_some(plan_badge, |el, badge| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.accent_soft)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme.accent_ink)
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .when(has_windows, |el| el.child(quota_rows))
+                            .when(!has_windows, |el| {
+                                el.child(
+                                    div()
+                                        .pl_5()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.muted)
+                                        .child(usage_error.unwrap_or_else(|| {
+                                            text.usage_quota_unavailable().to_string()
+                                        })),
+                                )
+                            }),
+                    )
+                    // Activity section header + 53-week heatmap
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.accent_ink)
+                                                    .child(text.usage_activity_heading()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.muted)
+                                                    .child(activity_meta),
+                                            ),
+                                    )
+                                    .when_some(total_tokens_badge, |el, badge| {
+                                        el.child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted)
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .rounded(px(7.0))
+                                    .when(theme.contrast, |el| {
+                                        el.border(px(1.5)).border_color(theme.line)
+                                    })
+                                    .bg(theme.code_bg)
+                                    .px_4()
+                                    .py_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(month_row)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .gap_1()
+                                            .child(day_rail)
+                                            .child(grid_cols),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt_1p5()
+                                            .h(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.muted)
+                                                    .child(hovered_detail.unwrap_or_default()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.muted)
+                                                    .child(text.usage_legend_less())
+                                                    .child(
+                                                        div()
+                                                            .size(px(8.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(theme.surface_2),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .size(px(8.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(level_color(1)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .size(px(8.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(level_color(2)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .size(px(8.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(level_color(3)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .size(px(8.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(level_color(4)),
+                                                    )
+                                                    .child(text.usage_legend_more()),
+                                            ),
+                                    ),
                             ),
                     ),
             )

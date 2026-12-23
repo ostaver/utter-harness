@@ -1,5 +1,5 @@
 //! Site-specific structured scrapers, `llms.txt` discovery, and optional SPA
-//! reader fallbacks (inspired by `oh-my-pi`'s `web/scrapers/`).
+//! reader fallbacks.
 //!
 //! Every handler uses safe public HTTP endpoints (never shelling out) and falls
 //! back cleanly to the general HTML-to-Markdown extractor on any non-200 or
@@ -1170,7 +1170,7 @@ fn extract_youtube_short_description(html: &str) -> Option<String> {
 // ===== `llms.txt` discovery & optional SPA reader fallback =====
 
 /// Probes same-origin `llms.txt` for root or `/docs` pages when static HTML is
-/// thin or navigation-heavy (inspired by `oh-my-pi`'s `llms.txt` integration).
+/// thin or navigation-heavy.
 pub(super) async fn probe_llms_txt(
     final_url: &Url,
     ctx: &ToolContext,

@@ -1,5 +1,5 @@
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 const ALLOWED_EXACT_MODELS: &[&str] = &[
@@ -42,10 +42,285 @@ pub fn effective_temperature(model: &str, requested: f64) -> f64 {
 /// with different support for optional OpenAI parameters.
 static NO_REASONING_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static EFFORT_SUPPORT_CACHE: LazyLock<Mutex<HashMap<(String, String), EffortSupport>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static NO_STREAM_OPTIONS_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static NO_TEMPERATURE_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[derive(Debug, Default)]
+struct EffortSupport {
+    unsupported: HashSet<EffortTier>,
+    advertised: Option<Vec<EffortTier>>,
+}
+
+/// Ordered reasoning effort tiers from lightest to heaviest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EffortTier {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl EffortTier {
+    pub const ALL: [Self; 6] = [
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "x-high" | "x_high" | "extra_high" | "extra-high" => Some(Self::XHigh),
+            "max" | "maximum" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    fn parse_canonical(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "x-high" | "x_high" | "extra_high" | "extra-high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Choose the requested effort tier if allowed; otherwise round UP to the
+/// closest higher allowed tier, falling back downward to the closest lower
+/// allowed tier only when no higher tier is supported.
+pub fn pick_effort_with_fallback(
+    requested: EffortTier,
+    allowed: &[EffortTier],
+) -> Option<EffortTier> {
+    if allowed.contains(&requested) {
+        return Some(requested);
+    }
+    allowed
+        .iter()
+        .copied()
+        .filter(|&t| t > requested)
+        .min()
+        .or_else(|| allowed.iter().copied().filter(|&t| t < requested).max())
+}
+
+pub fn mark_model_effort_unsupported(base_url: &str, id: &str, tier: EffortTier) {
+    let key = (reasoning_endpoint(base_url), id.trim().to_ascii_lowercase());
+    if !key.1.is_empty()
+        && let Ok(mut map) = EFFORT_SUPPORT_CACHE.lock()
+    {
+        map.entry(key).or_default().unsupported.insert(tier);
+    }
+}
+
+pub fn mark_model_allowed_efforts(base_url: &str, id: &str, allowed: &[EffortTier]) {
+    if allowed.is_empty() {
+        return;
+    }
+    let key = (reasoning_endpoint(base_url), id.trim().to_ascii_lowercase());
+    if !key.1.is_empty()
+        && let Ok(mut map) = EFFORT_SUPPORT_CACHE.lock()
+    {
+        let entry = map.entry(key).or_default();
+        let mut deduped: Vec<EffortTier> = allowed.to_vec();
+        deduped.sort();
+        deduped.dedup();
+        for tier in EffortTier::ALL {
+            if !deduped.contains(&tier) {
+                entry.unsupported.insert(tier);
+            }
+        }
+        entry.advertised = Some(deduped);
+    }
+}
+
+/// Resolve the reasoning effort wire value for `(base_url, id)` given the
+/// requested effort string and API protocol. Returns `None` when reasoning is
+/// disabled, unsupported for the model, or all candidate tiers were rejected.
+pub fn resolve_effort_for_model(
+    base_url: &str,
+    id: &str,
+    requested: &str,
+    responses_api: bool,
+) -> Option<&'static str> {
+    if !supports_reasoning_effort(base_url, id) {
+        return None;
+    }
+    let parsed = EffortTier::parse(requested)?;
+    let target = if responses_api && parsed == EffortTier::Max {
+        EffortTier::XHigh
+    } else {
+        parsed
+    };
+
+    let key = (reasoning_endpoint(base_url), id.trim().to_ascii_lowercase());
+    let (unsupported, advertised) = EFFORT_SUPPORT_CACHE
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&key)
+                .map(|s| (s.unsupported.clone(), s.advertised.clone()))
+        })
+        .unwrap_or_default();
+
+    let mut candidates = match advertised {
+        Some(list) => list,
+        None => {
+            let mut ladder = if responses_api {
+                vec![
+                    EffortTier::Low,
+                    EffortTier::Medium,
+                    EffortTier::High,
+                    EffortTier::XHigh,
+                ]
+            } else {
+                vec![
+                    EffortTier::Low,
+                    EffortTier::Medium,
+                    EffortTier::High,
+                    EffortTier::Max,
+                ]
+            };
+            if !ladder.contains(&target) {
+                ladder.push(target);
+            }
+            ladder
+        }
+    };
+    candidates.retain(|t| !unsupported.contains(t));
+    pick_effort_with_fallback(target, &candidates).map(EffortTier::as_str)
+}
+
+/// Extract explicitly advertised effort tiers from a provider 400/422 error
+/// message such as `"Supported values are: 'low' and 'high'."`.
+pub fn parse_supported_efforts_from_error(detail: &str) -> Vec<EffortTier> {
+    const MARKERS: &[&str] = &[
+        "supported values",
+        "allowed values",
+        "valid values",
+        "must be one of",
+        "expected one of",
+        "one of:",
+        "one of [",
+        "supported effort",
+        "allowed effort",
+        "valid effort",
+    ];
+    let lower = detail.to_ascii_lowercase();
+    let Some((pos, marker_len)) = MARKERS
+        .iter()
+        .filter_map(|m| lower.find(m).map(|idx| (idx, m.len())))
+        .min_by_key(|&(idx, _)| idx)
+    else {
+        return Vec::new();
+    };
+    let tail = &lower[pos + marker_len..];
+    let segment = tail
+        .lines()
+        .next()
+        .unwrap_or(tail)
+        .split(". ")
+        .next()
+        .unwrap_or(tail);
+    let mut tiers = Vec::new();
+    for token in segment.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+        if let Some(tier) = EffortTier::parse_canonical(token)
+            && !tiers.contains(&tier)
+        {
+            tiers.push(tier);
+        }
+    }
+    tiers.sort();
+    tiers
+}
+
+/// True when a 400/422 error rejects the specific effort *value* rather than
+/// rejecting the `reasoning_effort` / `reasoning` parameter itself.
+pub fn is_unsupported_effort_value(status: u16, detail: &str, current_effort: &str) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    if !lower.contains("effort") && !lower.contains("reasoning") {
+        return false;
+    }
+    // Parameter-level rejections belong to `is_unsupported_reasoning_param`.
+    if lower.contains("unknown field")
+        || lower.contains("unknown parameter")
+        || lower.contains("extra_forbidden")
+        || lower.contains("extra inputs are not permitted")
+        || lower.contains("unrecognized request argument")
+        || lower.contains("unexpected keyword")
+        || lower.contains("additional properties are not allowed")
+    {
+        return false;
+    }
+    let advertised = parse_supported_efforts_from_error(detail);
+    if !advertised.is_empty() {
+        return true;
+    }
+    if lower.contains("unsupported parameter") {
+        return false;
+    }
+    let value_cue = lower.contains("unsupported value")
+        || lower.contains("invalid value")
+        || lower.contains("invalid_value")
+        || lower.contains("invalid enum")
+        || lower.contains("must be one of")
+        || lower.contains("expected one of")
+        || lower.contains("valid values")
+        || lower.contains("supported values")
+        || lower.contains("allowed values")
+        || lower.contains("not a valid")
+        || lower.contains("invalid reasoning effort")
+        || lower.contains("unsupported reasoning effort")
+        || lower.contains("invalid effort")
+        || lower.contains("unsupported effort");
+    if value_cue {
+        return true;
+    }
+    let effort_lower = current_effort.trim().to_ascii_lowercase();
+    if !effort_lower.is_empty() {
+        let mentions_value = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .any(|tok| tok == effort_lower);
+        let rejected = lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("invalid")
+            || lower.contains("not allowed")
+            || lower.contains("not valid");
+        if mentions_value && rejected {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn mark_model_without_temperature(base_url: &str, id: &str) {
     let key = (reasoning_endpoint(base_url), id.trim().to_ascii_lowercase());
@@ -293,7 +568,11 @@ pub fn fallback_picker_models(default_model: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_temperature;
+    use super::{
+        EffortTier, effective_temperature, is_unsupported_effort_value,
+        is_unsupported_reasoning_param, mark_model_allowed_efforts, mark_model_effort_unsupported,
+        parse_supported_efforts_from_error, pick_effort_with_fallback, resolve_effort_for_model,
+    };
 
     #[test]
     fn temperature_is_finite_and_bounded_for_every_provider() {
@@ -302,5 +581,121 @@ mod tests {
         assert_eq!(effective_temperature("other", -1.0), 0.0);
         assert_eq!(effective_temperature("other", 3.0), 2.0);
         assert_eq!(effective_temperature("subq-savant-large", f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn effort_fallback_rounds_up_to_closest_higher_tier_then_downward() {
+        // Medium unsupported -> rounds UP to high (closest higher tier).
+        assert_eq!(
+            pick_effort_with_fallback(EffortTier::Medium, &[EffortTier::Low, EffortTier::High]),
+            Some(EffortTier::High)
+        );
+        // Low unsupported -> rounds UP to medium.
+        assert_eq!(
+            pick_effort_with_fallback(EffortTier::Low, &[EffortTier::Medium, EffortTier::High]),
+            Some(EffortTier::Medium)
+        );
+        // Max unsupported and no higher tier -> falls back down to high.
+        assert_eq!(
+            pick_effort_with_fallback(
+                EffortTier::Max,
+                &[EffortTier::Low, EffortTier::Medium, EffortTier::High]
+            ),
+            Some(EffortTier::High)
+        );
+        // Exact match preserved.
+        assert_eq!(
+            pick_effort_with_fallback(EffortTier::Medium, &[EffortTier::Medium, EffortTier::High]),
+            Some(EffortTier::Medium)
+        );
+        assert_eq!(pick_effort_with_fallback(EffortTier::High, &[]), None);
+    }
+
+    #[test]
+    fn parses_advertised_supported_efforts_from_provider_error() {
+        let msg = "Unsupported value: 'medium' for reasoning.effort. Supported values are: 'low' and 'high'.";
+        assert_eq!(
+            parse_supported_efforts_from_error(msg),
+            vec![EffortTier::Low, EffortTier::High]
+        );
+        let msg2 = "Invalid value for reasoning_effort: must be one of [minimal, high, xhigh]";
+        assert_eq!(
+            parse_supported_efforts_from_error(msg2),
+            vec![EffortTier::Minimal, EffortTier::High, EffortTier::XHigh]
+        );
+    }
+
+    #[test]
+    fn distinguishes_effort_value_errors_from_unknown_parameter_errors() {
+        assert!(is_unsupported_effort_value(
+            400,
+            "Unsupported value: 'medium' for reasoning.effort. Supported values are: 'low' and 'high'.",
+            "medium"
+        ));
+        assert!(is_unsupported_effort_value(
+            422,
+            "reasoning.effort 'medium' is not supported for this model",
+            "medium"
+        ));
+        assert!(!is_unsupported_effort_value(
+            400,
+            "Unknown parameter: 'reasoning_effort'.",
+            "medium"
+        ));
+        assert!(is_unsupported_reasoning_param(
+            400,
+            "Unknown parameter: 'reasoning_effort'."
+        ));
+        assert!(!is_unsupported_effort_value(
+            400,
+            "Unsupported parameter: 'reasoning_effort' is not supported with this model.",
+            "medium"
+        ));
+        assert!(!is_unsupported_effort_value(
+            400,
+            "extra_forbidden: reasoning_effort",
+            "medium"
+        ));
+    }
+
+    #[test]
+    fn resolve_effort_caches_unsupported_and_advertised_tiers() {
+        let base = "https://effort-cache-unit.invalid/v1";
+        let model = "unit-model-tier-fallback";
+        assert_eq!(
+            resolve_effort_for_model(base, model, "medium", true),
+            Some("medium")
+        );
+        assert_eq!(
+            resolve_effort_for_model(base, model, "max", true),
+            Some("xhigh")
+        );
+        assert_eq!(
+            resolve_effort_for_model(base, model, "max", false),
+            Some("max")
+        );
+
+        // Rejecting medium on this model rounds medium up to high.
+        mark_model_effort_unsupported(base, model, EffortTier::Medium);
+        assert_eq!(
+            resolve_effort_for_model(base, model, "medium", true),
+            Some("high")
+        );
+
+        // Explicitly advertising only low + high clamps xhigh/max down to high,
+        // and still rounds medium up to high.
+        mark_model_allowed_efforts(base, model, &[EffortTier::Low, EffortTier::High]);
+        assert_eq!(
+            resolve_effort_for_model(base, model, "medium", true),
+            Some("high")
+        );
+        assert_eq!(
+            resolve_effort_for_model(base, model, "max", true),
+            Some("high")
+        );
+        assert_eq!(
+            resolve_effort_for_model(base, model, "low", true),
+            Some("low")
+        );
     }
 }

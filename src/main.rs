@@ -24,6 +24,7 @@ mod suggestions;
 mod theme;
 mod title;
 mod ui;
+mod usage;
 
 #[cfg(test)]
 mod tests;

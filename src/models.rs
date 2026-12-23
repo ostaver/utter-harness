@@ -45,6 +45,7 @@ fn default_tool_call_type() -> String {
 #[serde(rename_all = "lowercase")]
 pub enum SkillId {
     Book,
+    Goal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,6 +163,8 @@ pub struct Message {
     pub id: String,
     pub role: Role,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<bool>,
     /// Separate from assistant content so Continue sends only the partial answer.

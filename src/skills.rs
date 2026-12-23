@@ -28,6 +28,16 @@ When a book is attached, you receive a `<book_study_context>` block containing:
 5. **Language**:
    - Respond in the language used by the user while preserving original quotes/terms from the book (translating or glossing them smoothly when helpful)."#;
 
+pub const GOAL_SKILL_PROMPT: &str = r#"## Active Skill: Goal Mode (/goal)
+
+You are operating in **Goal Mode** — an autonomous, verification-driven execution mode.
+
+### Core Execution Principles
+1. **End-to-End Ownership**: Treat the user's objective as a complete deliverable. Plan the work clearly, execute every needed step thoroughly with available tools (web search/fetch, files, shell), and do not stop early with partial placeholders or hand-wavy TODOs.
+2. **Evidence & Verification**: Verify every factual claim, edit, build, or test result directly before concluding. When researching, cross-check primary sources and cite clickable `[Title](URL)` links. When modifying code or files, run the relevant checks and fix any reported errors.
+3. **Resilient Progress**: Batch independent read-only or web calls in parallel to move fast. If a specific path fails, diagnose the root cause and try a clean alternative; only pause and report a blocker if genuinely blocked by missing credentials, permissions, or ambiguity that requires user input.
+4. **Crisp Final Summary**: Finish with a self-contained summary of what was accomplished, key findings or changed files, checks run, and any remaining unverified step."#;
+
 pub const FILE_OUTPUT_PROMPT: &str = "When a code block is a complete file the user may save (HTML page, script, shader, config, text document), put a filename after the language in the fence, e.g. ```html index.html or ```glsl shader.frag. The chat shows a Download button using that name. HTML/SVG blocks also get a Preview button that writes a temporary local file and opens it with the operating system's default handler; this is not a sandboxed frame, and active content runs with that handler's normal privileges. Only preview files you trust.";
 
 pub fn compose_system_prompt(
@@ -48,6 +58,8 @@ pub fn compose_system_prompt(
     }
     if matches!(skill, Some(SkillId::Book)) {
         parts.push(BOOK_SKILL_PROMPT.to_string());
+    } else if matches!(skill, Some(SkillId::Goal)) {
+        parts.push(GOAL_SKILL_PROMPT.to_string());
     }
     parts.push(FILE_OUTPUT_PROMPT.to_string());
     parts.push(format!("Current date: {today}."));

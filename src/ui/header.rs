@@ -396,22 +396,34 @@ impl UtterApp {
         let reasoning = text
             .reasoning_effort_label(&self.effective_reasoning_effort())
             .to_string();
-        let start_ctx = if self.active_chat().and_then(|c| c.skill) == Some(SkillId::Book) {
-            text.book_skill_context().to_string()
-        } else if !self.settings.system_prompt.trim().is_empty() {
-            text.custom_context(self.settings.system_prompt.chars().count())
-        } else if !self.env.default_system_prompt.trim().is_empty() {
-            text.default_utter().to_string()
-        } else {
-            text.none_system_prompt().to_string()
+        let start_ctx = match self.active_chat().and_then(|c| c.skill) {
+            Some(SkillId::Book) => text.book_skill_context().to_string(),
+            Some(SkillId::Goal) => text.goal_skill_context().to_string(),
+            None if !self.settings.system_prompt.trim().is_empty() => {
+                text.custom_context(self.settings.system_prompt.chars().count())
+            }
+            None if !self.env.default_system_prompt.trim().is_empty() => {
+                text.default_utter().to_string()
+            }
+            None => text.none_system_prompt().to_string(),
         };
+        let workspace_tokens = self.workspace_reported_tokens();
+        let provider_summary = self.active_provider_summary();
         panel
+            .child(detail_row(theme, text.provider_label(), provider_summary))
             .child(detail_row(theme, text.messages(), msg_count.to_string()))
             .child(detail_row_mono(
                 theme,
                 text.session_tokens(),
                 token_count(usage.reported_tokens),
             ))
+            .when_some(workspace_tokens, |el, total| {
+                el.child(detail_row_mono(
+                    theme,
+                    text.workspace_tokens(),
+                    total.to_string(),
+                ))
+            })
             .child(detail_row_mono(
                 theme,
                 text.cached_input(),
@@ -454,7 +466,15 @@ impl UtterApp {
         let theme = self.theme();
         let (p, rise) = self.popover_reveal_exit(PopoverExit::Details);
         let travel = self.settings.motion.travel(10.0, 3.0);
-        let model = self.effective_model().to_owned();
+        let model = if self.session_model_override.is_some() {
+            format!(
+                "{} ({})",
+                self.effective_model(),
+                text.session_override_badge()
+            )
+        } else {
+            self.effective_model().to_owned()
+        };
         let ctx_win = self.effective_context_window();
         let used_tokens = self.estimate_chat_tokens();
         let msg_count = self.active_chat().map(|c| c.messages.len()).unwrap_or(0);
@@ -644,6 +664,47 @@ impl UtterApp {
                     ),
             )
             .map(|panel| self.session_rows(panel, msg_count))
+            .child({
+                let hp_usage = self.hover_p("det:usage", HOVER_CONTROL, cx);
+                div()
+                    .id("details-usage-btn")
+                    .cursor_pointer()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .when(theme.contrast, |el| {
+                        el.border(px(1.5)).border_color(hover_mix(
+                            theme.line,
+                            theme.accent,
+                            hp_usage,
+                        ))
+                    })
+                    .bg(hover_mix(theme.bg, theme.accent_soft, hp_usage))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.accent_ink)
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.set_hover("det:usage", *hovered, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_usage_modal(cx);
+                        }),
+                    )
+                    .child(text.usage_open_dashboard())
+                    .child(
+                        svg()
+                            .path("icons/chevron-right.svg")
+                            .size(px(12.0))
+                            .text_color(theme.accent_ink),
+                    )
+            })
             // Powered by OSTAVER compact vector wordmark
             .child(
                 div()

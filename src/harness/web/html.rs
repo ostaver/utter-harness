@@ -1,7 +1,7 @@
 //! HTML-to-Markdown, readability scoring, JSON-LD, RSS/Atom, link extraction,
 //! challenge/SPA classification, and query-focused web content extraction.
 //!
-//! Inspired by `oh-my-pi`'s reader/scraper pipeline: prunes redundant metadata,
+//! Reader and scraper pipeline: prunes redundant metadata,
 //! surfaces schema.org JSON-LD (products, prices, articles, FAQs) and price meta
 //! tags, strips scripts/nav/boilerplate, preserves code block languages and
 //! tables, detects anti-bot/JS-challenge pages cleanly, resolves relative links,

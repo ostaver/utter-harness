@@ -1,0 +1,967 @@
+//! Usage quota tracking (ChatGPT/Codex WHAM + HTTP rate-limit headers) and
+//! 53-week local activity aggregation for the `/usage` dashboard.
+
+use crate::api::{MAX_RESPONSE_BODY_BYTES, read_body_capped};
+use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, refresh_tokens};
+use crate::models::{Conversation, Role, Usage};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
+use reqwest::header::HeaderMap;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub const ACTIVITY_WEEKS: usize = 53;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaSource {
+    WhamEndpoint,
+    ResponseHeaders,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaWindow {
+    pub label: String,
+    /// Percentage of the quota window already consumed (`0.0..=100.0`).
+    pub used_percent: f32,
+    pub reset_at_unix: Option<i64>,
+    pub window_secs: Option<u64>,
+}
+
+impl QuotaWindow {
+    /// Percentage of the quota window still available (`0..=100`).
+    pub fn remaining_percent(&self) -> u8 {
+        (100.0 - self.used_percent).clamp(0.0, 100.0).round() as u8
+    }
+
+    /// Consumed fraction (`0.0..=1.0`) for the filled portion of the bar.
+    pub fn used_fraction(&self) -> f32 {
+        (self.used_percent / 100.0).clamp(0.0, 1.0)
+    }
+
+    /// Compact reset countdown matching `2h10m` / `3d13h` / `45m`.
+    pub fn format_reset(&self, now_unix: i64) -> Option<String> {
+        let reset_at = self.reset_at_unix?;
+        let secs = reset_at.saturating_sub(now_unix).max(0) as u64;
+        Some(format_countdown_secs(secs))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderQuotaSnapshot {
+    pub provider_label: String,
+    pub plan_type: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+    pub checked_at_unix_ms: i64,
+    pub latency_ms: Option<u64>,
+    pub source: QuotaSource,
+}
+
+pub fn format_countdown_secs(secs: u64) -> String {
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3_600;
+        format!("{days}d{hours}h")
+    } else if secs >= 3_600 {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        format!("{hours}h{mins}m")
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else if secs > 0 {
+        format!("{secs}s")
+    } else {
+        "now".to_string()
+    }
+}
+
+pub fn format_window_label(secs: u64) -> String {
+    if secs >= 86_400 && secs.is_multiple_of(86_400) {
+        let d = secs / 86_400;
+        if d == 1 {
+            "1 day".to_string()
+        } else {
+            format!("{d} days")
+        }
+    } else if secs >= 3_600 && secs.is_multiple_of(3_600) {
+        let h = secs / 3_600;
+        if h == 1 {
+            "1 hour".to_string()
+        } else {
+            format!("{h} hours")
+        }
+    } else if secs >= 60 {
+        let m = secs / 60;
+        if m == 1 {
+            "1 min".to_string()
+        } else {
+            format!("{m} mins")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub fn format_checked_ago(elapsed_ms: u64) -> String {
+    if elapsed_ms < 1_000 {
+        format!("{elapsed_ms}ms ago")
+    } else if elapsed_ms < 60_000 {
+        format!("{}s ago", elapsed_ms / 1_000)
+    } else if elapsed_ms < 3_600_000 {
+        format!("{}m ago", elapsed_ms / 60_000)
+    } else {
+        format!("{}h ago", elapsed_ms / 3_600_000)
+    }
+}
+
+fn parse_reset_timestamp(val: &Value, now_unix: i64) -> Option<i64> {
+    if let Some(secs) = val.as_i64() {
+        return Some(if secs > 10_000_000_000 {
+            secs / 1_000
+        } else {
+            secs
+        });
+    }
+    if let Some(secs) = val.as_f64() {
+        let secs = secs.round() as i64;
+        return Some(if secs > 10_000_000_000 {
+            secs / 1_000
+        } else {
+            secs
+        });
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(secs) = trimmed.parse::<i64>() {
+            return Some(if secs > 10_000_000_000 {
+                secs / 1_000
+            } else {
+                secs
+            });
+        }
+        if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.timestamp());
+        }
+        if let Some(rel) = parse_duration_string_secs(trimmed) {
+            return Some(now_unix.saturating_add(rel as i64));
+        }
+    }
+    None
+}
+
+fn parse_duration_string_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<f64>() {
+        return Some(n.max(0.0).round() as u64);
+    }
+    let mut total_secs = 0.0f64;
+    let mut matched = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let num_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if num_start == i {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult = match unit {
+            "d" | "day" | "days" => 86_400.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0,
+            "m" | "min" | "mins" => 60.0,
+            "s" | "sec" | "secs" | "" => 1.0,
+            "ms" => 0.001,
+            _ => return None,
+        };
+        total_secs += val * mult;
+        matched = true;
+    }
+    matched.then(|| total_secs.max(0.0).ceil() as u64)
+}
+
+fn parse_wham_window(obj: &Value, default_window_secs: u64, now_unix: i64) -> Option<QuotaWindow> {
+    let used_percent = obj
+        .get("used_percent")
+        .or_else(|| obj.get("usedPercent"))
+        .and_then(Value::as_f64)
+        .map(|v| v.clamp(0.0, 100.0) as f32)
+        .or_else(|| {
+            obj.get("remaining_percent")
+                .or_else(|| obj.get("remainingPercent"))
+                .and_then(Value::as_f64)
+                .map(|rem| (100.0 - rem).clamp(0.0, 100.0) as f32)
+        })?;
+    let window_secs = obj
+        .get("limit_window_seconds")
+        .or_else(|| obj.get("limitWindowSeconds"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            obj.get("window_minutes")
+                .or_else(|| obj.get("windowMinutes"))
+                .and_then(Value::as_u64)
+                .map(|m| m.saturating_mul(60))
+        })
+        .unwrap_or(default_window_secs);
+    let reset_at_unix = obj
+        .get("reset_at")
+        .or_else(|| obj.get("resetAt"))
+        .and_then(|v| parse_reset_timestamp(v, now_unix))
+        .or_else(|| {
+            obj.get("reset_after_seconds")
+                .or_else(|| obj.get("resetAfterSeconds"))
+                .and_then(Value::as_i64)
+                .map(|after| now_unix.saturating_add(after.max(0)))
+        });
+    Some(QuotaWindow {
+        label: format_window_label(window_secs),
+        used_percent,
+        reset_at_unix,
+        window_secs: Some(window_secs),
+    })
+}
+
+/// Parse OpenAI/ChatGPT WHAM quota JSON (`rate_limit`, `wham.usage`, or top-level windows).
+pub fn parse_wham_usage_json(
+    val: &Value,
+    provider_label: &str,
+    now_unix_ms: i64,
+    latency_ms: Option<u64>,
+) -> Option<ProviderQuotaSnapshot> {
+    let now_unix = now_unix_ms / 1_000;
+    let container = val
+        .get("rate_limit")
+        .or_else(|| val.get("rateLimit"))
+        .or_else(|| val.get("wham").and_then(|w| w.get("usage")))
+        .or_else(|| val.get("usage"))
+        .unwrap_or(val);
+
+    let mut windows = Vec::new();
+    if let Some(primary) = container
+        .get("primary_window")
+        .or_else(|| container.get("primaryWindow"))
+        && let Some(w) = parse_wham_window(primary, 5 * 3_600, now_unix)
+    {
+        windows.push(w);
+    }
+    if let Some(secondary) = container
+        .get("secondary_window")
+        .or_else(|| container.get("secondaryWindow"))
+        && let Some(w) = parse_wham_window(secondary, 7 * 86_400, now_unix)
+    {
+        windows.push(w);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let plan_type = val
+        .get("plan_type")
+        .or_else(|| val.get("planType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ProviderQuotaSnapshot {
+        provider_label: provider_label.to_string(),
+        plan_type,
+        windows,
+        checked_at_unix_ms: now_unix_ms,
+        latency_ms,
+        source: QuotaSource::WhamEndpoint,
+    })
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_codex_header_window(
+    headers: &HeaderMap,
+    prefix: &str,
+    default_window_mins: u64,
+    now_unix: i64,
+) -> Option<QuotaWindow> {
+    let used_str = header_str(headers, &format!("x-codex-{prefix}-used-percent"))?;
+    let used_percent = used_str.parse::<f64>().ok()?.clamp(0.0, 100.0) as f32;
+    let window_mins = header_str(headers, &format!("x-codex-{prefix}-window-minutes"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&m| m > 0)
+        .unwrap_or(default_window_mins);
+    let window_secs = window_mins.saturating_mul(60);
+    let reset_at_unix = header_str(headers, &format!("x-codex-{prefix}-reset-at"))
+        .and_then(|s| parse_reset_timestamp(&Value::String(s.to_owned()), now_unix))
+        .or_else(|| {
+            header_str(headers, &format!("x-codex-{prefix}-reset-after-seconds"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|after| now_unix.saturating_add(after.max(0)))
+        });
+    Some(QuotaWindow {
+        label: format_window_label(window_secs),
+        used_percent,
+        reset_at_unix,
+        window_secs: Some(window_secs),
+    })
+}
+
+/// Extract quota windows from OpenAI Codex (`x-codex-*`) or standard API
+/// (`x-ratelimit-*`) HTTP response headers.
+pub fn parse_rate_limit_headers(
+    headers: &HeaderMap,
+    provider_label: &str,
+    now_unix_ms: i64,
+) -> Option<ProviderQuotaSnapshot> {
+    let now_unix = now_unix_ms / 1_000;
+    let mut windows = Vec::new();
+
+    if let Some(w) = parse_codex_header_window(headers, "primary", 300, now_unix) {
+        windows.push(w);
+    }
+    if let Some(w) = parse_codex_header_window(headers, "secondary", 10_080, now_unix) {
+        windows.push(w);
+    }
+    let plan_type = header_str(headers, "x-codex-plan-type").map(str::to_owned);
+
+    if windows.is_empty() {
+        // Fallback to standard OpenAI-compatible `x-ratelimit-*` headers.
+        if let (Some(limit), Some(rem)) = (
+            header_str(headers, "x-ratelimit-limit-requests")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&n| n > 0.0),
+            header_str(headers, "x-ratelimit-remaining-requests")
+                .and_then(|s| s.parse::<f64>().ok()),
+        ) {
+            let used_pct = (((limit - rem) / limit) * 100.0).clamp(0.0, 100.0) as f32;
+            let reset_at = header_str(headers, "x-ratelimit-reset-requests")
+                .and_then(parse_duration_string_secs)
+                .map(|secs| now_unix.saturating_add(secs as i64));
+            windows.push(QuotaWindow {
+                label: "Requests".to_string(),
+                used_percent: used_pct,
+                reset_at_unix: reset_at,
+                window_secs: None,
+            });
+        }
+        if let (Some(limit), Some(rem)) = (
+            header_str(headers, "x-ratelimit-limit-tokens")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&n| n > 0.0),
+            header_str(headers, "x-ratelimit-remaining-tokens").and_then(|s| s.parse::<f64>().ok()),
+        ) {
+            let used_pct = (((limit - rem) / limit) * 100.0).clamp(0.0, 100.0) as f32;
+            let reset_at = header_str(headers, "x-ratelimit-reset-tokens")
+                .and_then(parse_duration_string_secs)
+                .map(|secs| now_unix.saturating_add(secs as i64));
+            windows.push(QuotaWindow {
+                label: "Tokens".to_string(),
+                used_percent: used_pct,
+                reset_at_unix: reset_at,
+                window_secs: None,
+            });
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    Some(ProviderQuotaSnapshot {
+        provider_label: provider_label.to_string(),
+        plan_type,
+        windows,
+        checked_at_unix_ms: now_unix_ms,
+        latency_ms: None,
+        source: QuotaSource::ResponseHeaders,
+    })
+}
+
+/// Actively fetch ChatGPT/Codex quota windows from `wham/usage` using the
+/// signed-in OAuth session. Never logs tokens or contacts untrusted hosts.
+pub async fn fetch_chatgpt_usage_quota(
+    client: &reqwest::Client,
+    auth: &ChatGptAuth,
+    endpoint_override: Option<&str>,
+) -> Result<(ProviderQuotaSnapshot, Option<ChatGptAuth>), String> {
+    let mut active_auth = auth.clone();
+    let mut refreshed_auth: Option<ChatGptAuth> = None;
+
+    if active_auth.needs_refresh(Utc::now().timestamp())
+        && active_auth.can_refresh()
+        && let Ok(refreshed) =
+            refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await
+    {
+        active_auth = refreshed.clone();
+        refreshed_auth = Some(refreshed);
+    }
+
+    if active_auth.access_token.trim().is_empty() {
+        return Err("Sign in with ChatGPT to check live quota.".to_string());
+    }
+
+    let url = endpoint_override.unwrap_or(CHATGPT_USAGE_URL);
+    let started = Instant::now();
+    let mut auth_retried = false;
+
+    let bytes = loop {
+        let resp = client
+            .get(url)
+            .bearer_auth(&active_auth.access_token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| format!("Usage check failed: {e}"))?;
+
+        let status = resp.status();
+        if status.as_u16() == 401 && !auth_retried && active_auth.can_refresh() {
+            auth_retried = true;
+            if let Ok(refreshed) =
+                refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await
+            {
+                active_auth = refreshed.clone();
+                refreshed_auth = Some(refreshed);
+                continue;
+            }
+        }
+        if !status.is_success() {
+            return Err(format!("Quota endpoint returned HTTP {}", status.as_u16()));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n as usize > MAX_RESPONSE_BODY_BYTES)
+        {
+            return Err("Quota response exceeded size limit.".to_string());
+        }
+        break read_body_capped(resp)
+            .await
+            .map_err(|e| format!("Could not read quota response: {e}"))?;
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "Quota response was not valid JSON.".to_string())?;
+    let now_unix_ms = Utc::now().timestamp_millis();
+    let snapshot = parse_wham_usage_json(&val, "OpenAI Codex", now_unix_ms, Some(latency_ms))
+        .ok_or_else(|| "Quota response contained no active limit windows.".to_string())?;
+    Ok((snapshot, refreshed_auth))
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityDay {
+    pub date: NaiveDate,
+    pub requests: u32,
+    pub tokens: u64,
+    pub cost_usd: f64,
+    /// Visual intensity bucket `0..=4`.
+    pub level: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivitySummary {
+    pub weeks: usize,
+    pub total_requests: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    /// `(week_column_index, "Jan" | ...)` positioned above the heatmap.
+    pub month_labels: Vec<(usize, &'static str)>,
+    /// `weeks * 7` cells indexed by `week * 7 + weekday_from_monday`.
+    /// `None` marks future days after `today` in the final column.
+    pub days: Vec<Option<ActivityDay>>,
+}
+
+const MONTH_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Approximate USD per 1M `(input, cached_input, output)` tokens for cost rollups.
+fn model_pricing_per_million(model: Option<&str>) -> (f64, f64, f64) {
+    let m = model.unwrap_or("").trim().to_ascii_lowercase();
+    if m.contains("luna-6") || m.contains("gpt-4.1") || m.contains("gpt-4o") {
+        (2.50, 0.625, 10.00)
+    } else if m.contains("o4-mini") || m.contains("o3-mini") || m.contains("mini") {
+        (1.10, 0.275, 4.40)
+    } else if m.contains("o3") || m.contains("o1") {
+        (10.00, 2.50, 40.00)
+    } else if m.contains("claude") && m.contains("opus") {
+        (15.00, 1.50, 75.00)
+    } else if m.contains("claude") && m.contains("haiku") {
+        (0.80, 0.08, 4.00)
+    } else if m.contains("claude") {
+        (3.00, 0.30, 15.00)
+    } else if m.contains("gemini") && m.contains("flash") {
+        (0.15, 0.0375, 0.60)
+    } else if m.contains("gemini") {
+        (1.25, 0.31, 10.00)
+    } else if m.contains("deepseek") {
+        (0.27, 0.07, 1.10)
+    } else if m.contains("glm") {
+        (0.50, 0.125, 2.00)
+    } else if m.contains("codestral") || m.contains("mistral") {
+        (0.30, 0.075, 0.90)
+    } else {
+        (1.00, 0.25, 4.00)
+    }
+}
+
+pub fn estimate_usage_cost_usd(model: Option<&str>, usage: &Usage) -> f64 {
+    let (in_rate, cache_rate, out_rate) = model_pricing_per_million(model);
+    let prompt = usage.prompt_tokens.unwrap_or(0);
+    let cached = usage.cached_tokens.unwrap_or(0).min(prompt);
+    let uncached = prompt.saturating_sub(cached);
+    let completion = usage
+        .completion_tokens
+        .unwrap_or_else(|| usage.total_tokens.unwrap_or(0).saturating_sub(prompt));
+    (uncached as f64 * in_rate + cached as f64 * cache_rate + completion as f64 * out_rate)
+        / 1_000_000.0
+}
+
+pub fn format_cost_compact(usd: f64) -> String {
+    if !usd.is_finite() || usd <= 0.0 {
+        "$0".to_string()
+    } else if usd < 0.01 {
+        "<$0.01".to_string()
+    } else if usd < 1.0 {
+        format!("${usd:.2}")
+    } else {
+        format!("${}", usd.round() as u64)
+    }
+}
+
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn timestamp_ms_to_local_date(ts_ms: i64) -> Option<NaiveDate> {
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.date_naive())
+        .or_else(|| {
+            Utc.timestamp_millis_opt(ts_ms)
+                .single()
+                .map(|dt| dt.date_naive())
+        })
+}
+
+fn usage_total_tokens(usage: &Usage) -> u64 {
+    usage.total_tokens.unwrap_or_else(|| {
+        usage
+            .prompt_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.completion_tokens.unwrap_or(0))
+    })
+}
+
+/// Aggregate local conversations into a Monday-aligned 53-week activity heatmap
+/// ending on `today`.
+pub fn build_activity_summary(chats: &[Arc<Conversation>], today: NaiveDate) -> ActivitySummary {
+    let dow_today = today.weekday().num_days_from_monday() as i64;
+    let current_week_monday = today - Duration::days(dow_today);
+    let start_monday = current_week_monday - Duration::weeks((ACTIVITY_WEEKS - 1) as i64);
+    let total_slots = ACTIVITY_WEEKS * 7;
+
+    let mut days: Vec<Option<ActivityDay>> = (0..total_slots)
+        .map(|slot| {
+            let date = start_monday + Duration::days(slot as i64);
+            (date <= today).then_some(ActivityDay {
+                date,
+                requests: 0,
+                tokens: 0,
+                cost_usd: 0.0,
+                level: 0,
+            })
+        })
+        .collect();
+
+    let mut record = |date: NaiveDate, requests: u32, tokens: u64, cost_usd: f64| {
+        let offset = (date - start_monday).num_days();
+        if offset >= 0
+            && (offset as usize) < total_slots
+            && let Some(cell) = days[offset as usize].as_mut()
+        {
+            cell.requests = cell.requests.saturating_add(requests);
+            cell.tokens = cell.tokens.saturating_add(tokens);
+            cell.cost_usd += cost_usd;
+        }
+    };
+
+    for chat in chats {
+        let assistant_indices: Vec<usize> = chat
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == Role::Assistant && !m.error.unwrap_or(false))
+            .map(|(i, _)| i)
+            .collect();
+        let n_assistant = assistant_indices.len();
+        let span_start = chat.created_at.min(chat.updated_at);
+        let span_end = chat.created_at.max(chat.updated_at);
+
+        for (rank, &idx) in assistant_indices.iter().enumerate() {
+            let msg = &chat.messages[idx];
+            let ts = msg.created_at.unwrap_or_else(|| {
+                if n_assistant <= 1 || span_end <= span_start {
+                    span_end
+                } else {
+                    let frac = rank as f64 / (n_assistant - 1) as f64;
+                    span_start + ((span_end - span_start) as f64 * frac).round() as i64
+                }
+            });
+            let Some(date) = timestamp_ms_to_local_date(ts) else {
+                continue;
+            };
+            let (tokens, cost) = match &msg.usage {
+                Some(u) => (
+                    usage_total_tokens(u),
+                    estimate_usage_cost_usd(msg.model.as_deref(), u),
+                ),
+                None => (0, 0.0),
+            };
+            record(date, 1, tokens, cost);
+        }
+
+        // Include side-turn prediction usage on the conversation's update date.
+        if !chat.prediction_usage.is_empty()
+            && let Some(date) = timestamp_ms_to_local_date(chat.updated_at)
+        {
+            for pred in &chat.prediction_usage {
+                let Some(u) = pred.usage.as_ref() else {
+                    continue;
+                };
+                let model = (!pred.model.trim().is_empty()).then_some(pred.model.as_str());
+                record(
+                    date,
+                    1,
+                    usage_total_tokens(u),
+                    estimate_usage_cost_usd(model, u),
+                );
+            }
+        }
+    }
+
+    let mut total_requests = 0u64;
+    let mut total_tokens = 0u64;
+    let mut estimated_cost_usd = 0.0f64;
+    let mut max_daily_requests = 0u32;
+
+    for cell in days.iter().flatten() {
+        total_requests = total_requests.saturating_add(u64::from(cell.requests));
+        total_tokens = total_tokens.saturating_add(cell.tokens);
+        estimated_cost_usd += cell.cost_usd;
+        max_daily_requests = max_daily_requests.max(cell.requests);
+    }
+
+    if max_daily_requests > 0 {
+        for cell in days.iter_mut().flatten() {
+            cell.level = if cell.requests == 0 {
+                0
+            } else {
+                let ratio = cell.requests as f32 / max_daily_requests as f32;
+                if ratio <= 0.25 {
+                    1
+                } else if ratio <= 0.50 {
+                    2
+                } else if ratio <= 0.75 {
+                    3
+                } else {
+                    4
+                }
+            };
+        }
+    }
+
+    // Build month labels aligned to the week column where each month begins.
+    let mut month_labels: Vec<(usize, &'static str)> = Vec::new();
+    let mut last_month: Option<u32> = None;
+    let mut last_col: Option<usize> = None;
+    for week in 0..ACTIVITY_WEEKS {
+        let week_start = start_monday + Duration::weeks(week as i64);
+        let week_end = (week_start + Duration::days(6)).min(today);
+        let month_for_col = if week == 0 {
+            week_start.month()
+        } else if week_start.month() != week_end.month() {
+            week_end.month()
+        } else {
+            week_start.month()
+        };
+        if Some(month_for_col) != last_month {
+            let far_enough = last_col.is_none_or(|prev| week >= prev + 2);
+            if far_enough {
+                let idx = (month_for_col.saturating_sub(1) as usize).min(11);
+                month_labels.push((week, MONTH_ABBR[idx]));
+                last_col = Some(week);
+            }
+            last_month = Some(month_for_col);
+        }
+    }
+
+    ActivitySummary {
+        weeks: ACTIVITY_WEEKS,
+        total_requests,
+        total_tokens,
+        estimated_cost_usd,
+        month_labels,
+        days,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Message;
+    use reqwest::header::{HeaderName, HeaderValue};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_wham_usage_primary_and_secondary_windows() {
+        let now_ms = 1_798_000_000_000i64;
+        let now_s = now_ms / 1_000;
+        let payload = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 23.0,
+                    "limit_window_seconds": 18000,
+                    "reset_at": now_s + 2 * 3600 + 10 * 60
+                },
+                "secondary_window": {
+                    "used_percent": 69.0,
+                    "limit_window_seconds": 604800,
+                    "reset_at": now_s + 3 * 86400 + 13 * 3600
+                }
+            }
+        });
+        let snap = parse_wham_usage_json(&payload, "OpenAI Codex", now_ms, Some(480)).unwrap();
+        assert_eq!(snap.plan_type.as_deref(), Some("plus"));
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].label, "5 hours");
+        assert_eq!(snap.windows[0].remaining_percent(), 77);
+        assert_eq!(
+            snap.windows[0].format_reset(now_s).as_deref(),
+            Some("2h10m")
+        );
+        assert_eq!(snap.windows[1].label, "7 days");
+        assert_eq!(snap.windows[1].remaining_percent(), 31);
+        assert_eq!(
+            snap.windows[1].format_reset(now_s).as_deref(),
+            Some("3d13h")
+        );
+    }
+
+    #[test]
+    fn parses_codex_and_standard_rate_limit_headers() {
+        let now_ms = 1_798_000_000_000i64;
+        let now_s = now_ms / 1_000;
+        let mut codex = HeaderMap::new();
+        codex.insert(
+            HeaderName::from_static("x-codex-primary-used-percent"),
+            HeaderValue::from_static("23"),
+        );
+        codex.insert(
+            HeaderName::from_static("x-codex-primary-window-minutes"),
+            HeaderValue::from_static("300"),
+        );
+        codex.insert(
+            HeaderName::from_static("x-codex-primary-reset-after-seconds"),
+            HeaderValue::from_static("7800"),
+        );
+        codex.insert(
+            HeaderName::from_static("x-codex-secondary-used-percent"),
+            HeaderValue::from_static("69"),
+        );
+        codex.insert(
+            HeaderName::from_static("x-codex-secondary-window-minutes"),
+            HeaderValue::from_static("10080"),
+        );
+        codex.insert(
+            HeaderName::from_static("x-codex-plan-type"),
+            HeaderValue::from_static("pro"),
+        );
+        let snap = parse_rate_limit_headers(&codex, "OpenAI Codex", now_ms).unwrap();
+        assert_eq!(snap.plan_type.as_deref(), Some("pro"));
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].label, "5 hours");
+        assert_eq!(snap.windows[0].remaining_percent(), 77);
+        assert_eq!(
+            snap.windows[0].format_reset(now_s).as_deref(),
+            Some("2h10m")
+        );
+        assert_eq!(snap.windows[1].label, "7 days");
+        assert_eq!(snap.windows[1].remaining_percent(), 31);
+
+        let mut std_hdrs = HeaderMap::new();
+        std_hdrs.insert(
+            HeaderName::from_static("x-ratelimit-limit-requests"),
+            HeaderValue::from_static("100"),
+        );
+        std_hdrs.insert(
+            HeaderName::from_static("x-ratelimit-remaining-requests"),
+            HeaderValue::from_static("80"),
+        );
+        std_hdrs.insert(
+            HeaderName::from_static("x-ratelimit-reset-requests"),
+            HeaderValue::from_static("12m30s"),
+        );
+        let std_snap = parse_rate_limit_headers(&std_hdrs, "OpenAI", now_ms).unwrap();
+        assert_eq!(std_snap.windows.len(), 1);
+        assert_eq!(std_snap.windows[0].label, "Requests");
+        assert_eq!(std_snap.windows[0].remaining_percent(), 80);
+        assert_eq!(
+            std_snap.windows[0].format_reset(now_s).as_deref(),
+            Some("12m")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetches_wham_usage_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/wham/usage", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let auth = ChatGptAuth {
+            access_token: "test-token".into(),
+            ..Default::default()
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.contains("authorization: bearer test-token"));
+            let body = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":23,"limit_window_seconds":18000,"reset_after_seconds":7800},"secondary_window":{"used_percent":69,"limit_window_seconds":604800,"reset_after_seconds":306000}}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let (snap, refreshed) = fetch_chatgpt_usage_quota(&client, &auth, Some(&url))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(refreshed.is_none());
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].remaining_percent(), 77);
+        assert_eq!(snap.windows[1].remaining_percent(), 31);
+    }
+
+    #[test]
+    fn builds_53_week_activity_heatmap_and_masks_future_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(); // Wednesday
+        let tuesday_ts = Local
+            .with_ymd_and_hms(2026, 12, 22, 14, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let wednesday_ts = Local
+            .with_ymd_and_hms(2026, 12, 23, 10, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+
+        let chat = Arc::new(Conversation {
+            id: "c1".into(),
+            title: "Test".into(),
+            created_at: tuesday_ts,
+            updated_at: wednesday_ts,
+            skill: None,
+            compaction: None,
+            prediction_usage: Vec::new(),
+            messages: vec![
+                Message {
+                    id: "m1".into(),
+                    role: Role::Assistant,
+                    content: "ok".into(),
+                    created_at: Some(tuesday_ts),
+                    error: None,
+                    interruption: None,
+                    notice: None,
+                    thinking: None,
+                    thought_ms: None,
+                    work_ms: None,
+                    model: Some("luna-6".into()),
+                    usage: Some(Usage {
+                        prompt_tokens: Some(100_000),
+                        cached_tokens: Some(50_000),
+                        completion_tokens: Some(10_000),
+                        total_tokens: Some(110_000),
+                        completion_tokens_details: None,
+                    }),
+                    tokens_per_second: None,
+                    attachments: Vec::new(),
+                    suggestion: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    tool_info: None,
+                },
+                Message {
+                    id: "m2".into(),
+                    role: Role::Assistant,
+                    content: "ok 2".into(),
+                    created_at: Some(wednesday_ts),
+                    error: None,
+                    interruption: None,
+                    notice: None,
+                    thinking: None,
+                    thought_ms: None,
+                    work_ms: None,
+                    model: Some("luna-6".into()),
+                    usage: Some(Usage {
+                        prompt_tokens: Some(200_000),
+                        cached_tokens: None,
+                        completion_tokens: Some(20_000),
+                        total_tokens: Some(220_000),
+                        completion_tokens_details: None,
+                    }),
+                    tokens_per_second: None,
+                    attachments: Vec::new(),
+                    suggestion: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    tool_info: None,
+                },
+            ],
+        });
+
+        let summary = build_activity_summary(&[chat], today);
+        assert_eq!(summary.weeks, 53);
+        assert_eq!(summary.days.len(), 53 * 7);
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.total_tokens, 330_000);
+        assert!(summary.estimated_cost_usd > 0.5);
+
+        // Final week (col 52): Mon=0, Tue=1 (1 req), Wed=2 (1 req), Thu=3..Sun=6 are None (future).
+        let base = 52 * 7;
+        assert_eq!(summary.days[base].as_ref().unwrap().requests, 0);
+        assert_eq!(summary.days[base + 1].as_ref().unwrap().requests, 1);
+        assert_eq!(summary.days[base + 1].as_ref().unwrap().level, 4);
+        assert_eq!(summary.days[base + 2].as_ref().unwrap().requests, 1);
+        assert!(summary.days[base + 3].is_none());
+        assert!(summary.days[base + 6].is_none());
+        assert!(summary.month_labels.len() >= 12);
+    }
+}

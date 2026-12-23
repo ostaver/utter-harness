@@ -1,4 +1,4 @@
-//! Multi-provider web search engine inspired by `oh-my-pi`'s `web/search/providers/`.
+//! Multi-provider web search engine.
 //!
 //! Supports 15 search backends under one unified `web_search` contract:
 //! - Dedicated Search APIs: Tavily, Exa, Brave, Perplexity, Kagi, Firecrawl,

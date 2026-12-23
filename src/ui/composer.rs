@@ -590,6 +590,7 @@ impl UtterApp {
             0.0
         };
         let book_mode = self.is_book_mode();
+        let goal_mode = self.is_goal_mode();
         let book_readiness = self.book_readiness(cx);
         let books = book_readiness.books();
         let deep_think = self.settings.reasoning_effort == "max";
@@ -866,6 +867,10 @@ impl UtterApp {
                                                 );
                                                 let (icon, desc) = match cmd.id {
                                                     SlashCommandId::Book => (Icon::Book, text.command_book_desc()),
+                                                    SlashCommandId::Goal => (Icon::Bolt, text.command_goal_desc()),
+                                                    SlashCommandId::Switch => (Icon::Settings, text.command_switch_desc()),
+                                                    SlashCommandId::Effort => (Icon::Atom, text.command_effort_desc()),
+                                                    SlashCommandId::Usage => (Icon::Chat, text.command_usage_desc()),
                                                     SlashCommandId::Compact => (Icon::Compact, text.command_compact_desc()),
                                                     SlashCommandId::New => (Icon::New, text.command_new_desc()),
                                                     SlashCommandId::Export => (Icon::Export, text.command_export_desc()),
@@ -1365,6 +1370,117 @@ impl UtterApp {
                                                         )
                                                         .child(Icon::Close.render(px(13.0), hover_mix(theme.muted, theme.fg, hp_bx), hp_bx))
                                                 }),
+                                        ),
+                                )
+                            })
+                            // Active Skill Banner (`/goal`)
+                            .when(goal_mode, |el| {
+                                let hp_gx = self.hover_p("cmp:goal-exit", HOVER_ICON, cx);
+                                el.child(
+                                    div()
+                                        .relative()
+                                        .overflow_hidden()
+                                        .rounded(px(6.0))
+                                        .when(theme.contrast, |el| {
+                                            el.border(px(1.5))
+                                                .border_color(theme.accent_soft_border())
+                                        })
+                                        .bg(theme.skill_banner_bg())
+                                        .px_2p5()
+                                        .py_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(4.5))
+                                                .top(px(6.0))
+                                                .bottom(px(6.0))
+                                                .w(px(3.0))
+                                                .rounded_full()
+                                                .bg(theme.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .pl_1()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .size(px(28.0))
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(6.0))
+                                                        .when(theme.contrast, |el| {
+                                                            el.border(px(1.5))
+                                                                .border_color(theme.violet)
+                                                        })
+                                                        .bg(theme.accent)
+                                                        .child(Icon::Bolt.render(
+                                                            px(14.0),
+                                                            theme.cloud,
+                                                            0.0,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(theme.fg)
+                                                                .child(text.goal_mode_title()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.muted)
+                                                                .child(text.goal_mode_subtitle()),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("goal-exit-btn")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .size(px(24.0))
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(6.0))
+                                                .bg(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.surface_2,
+                                                    hp_gx,
+                                                ))
+                                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                    this.set_hover("cmp:goal-exit", *hovered, cx);
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.exit_goal_mode(cx);
+                                                    }),
+                                                )
+                                                .child(Icon::Close.render(
+                                                    px(13.0),
+                                                    hover_mix(theme.muted, theme.fg, hp_gx),
+                                                    hp_gx,
+                                                )),
                                         ),
                                 )
                             })
@@ -2041,12 +2157,12 @@ mod motion_tests {
         let now = Instant::now();
         let full = MotionMode::Full;
         let mut palette = SlashPalette::default();
-        palette.set_matches(0b111111, full, now);
+        palette.set_matches(super::ALL_SLASH_ROWS, full, now);
         // Settle the opening cascade so steady rows are at 1.0.
         let settled = now + *super::stagger::DURATION;
         assert!(!palette.advance(settled, full));
 
-        // Search "/c" -> only Compact (index 1) matches immediately.
+        // Search "/c" -> only Compact matches immediately.
         let compact_idx = SLASH_COMMANDS
             .iter()
             .position(|c| c.slug == "compact")
@@ -2056,7 +2172,7 @@ mod motion_tests {
         assert!(palette.is_open());
         // Filtered-out rows stay in mask while animating out, but cannot be selected.
         assert!(!palette.select_row((compact_idx + 1) % SLASH_COMMANDS.len()));
-        assert_eq!(palette.mask(), 0b111111);
+        assert_eq!(palette.mask(), super::ALL_SLASH_ROWS);
 
         let mid_filter = settled + Duration::from_millis(80);
         let other = (compact_idx + 1) % SLASH_COMMANDS.len();
@@ -2075,7 +2191,7 @@ mod motion_tests {
 
         // MotionMode::Full while cascade is still running: typing cancels cascade so match is instant.
         let mut early = SlashPalette::default();
-        early.set_matches(0b111111, full, now);
+        early.set_matches(super::ALL_SLASH_ROWS, full, now);
         let quick = now + Duration::from_millis(40);
         early.set_matches(1 << compact_idx, full, quick);
         assert!(early.cascade.is_none());

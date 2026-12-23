@@ -1,5 +1,5 @@
-//! Web search and browsing subsystem (`web_search` and `web_fetch`), inspired
-//! by `oh-my-pi`'s `web/` architecture and tailored for native Rust/Tokio.
+//! Web search and browsing subsystem (`web_search` and `web_fetch`), tailored
+//! for native Rust/Tokio.
 //!
 //! Modules:
 //! - [`providers`]: 15-provider search registry (`auto` chain, custom order,
@@ -116,8 +116,8 @@ pub fn is_web_tool(name: &str) -> bool {
 }
 
 /// Validates and normalizes an external HTTP(S) URL (including auto-upgrading
-/// bare `www.` URLs to `https://www.` like `oh-my-pi`). Rejects non-HTTP(S)
-/// schemes, control characters, and embedded credentials.
+/// bare `www.` URLs to `https://www.`). Rejects non-HTTP(S) schemes, control
+/// characters, and embedded credentials.
 pub fn normalize_web_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -1028,7 +1028,7 @@ async fn fetch_url_impl(req: FetchRequest<'_>, ctx: &ToolContext) -> anyhow::Res
                     }
                 }
 
-                // Probe same-origin `llms.txt` on thin root/docs pages (`oh-my-pi` pattern).
+                // Probe same-origin `llms.txt` on thin root/docs pages.
                 if source_tag.is_none()
                     && formatted.body_text_len < 500
                     && let Some((llms_url, llms_md)) =

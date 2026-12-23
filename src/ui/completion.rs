@@ -64,7 +64,7 @@ impl UtterApp {
 
         let route = overrides
             .route
-            .unwrap_or_else(|| Route::resolve(&self.env, &self.settings, overrides.abliterated));
+            .unwrap_or_else(|| self.resolve_route(overrides.abliterated));
         let Route {
             model,
             api_key,
@@ -79,6 +79,7 @@ impl UtterApp {
             id: assistant_id.clone(),
             role: Role::Assistant,
             content: String::new(),
+            created_at: Some(chrono::Utc::now().timestamp_millis()),
             error: None,
             interruption: None,
             notice: None,
@@ -419,6 +420,10 @@ impl UtterApp {
                                     if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
                                         msg.usage = Some(u);
                                     }
+                                }
+                                StreamEvent::Quota(quota) => {
+                                    this.usage_quota = Some(*quota);
+                                    this.usage_checked_instant = Some(std::time::Instant::now());
                                 }
                                 StreamEvent::ToolCall(call) => {
                                     calls.push(call);

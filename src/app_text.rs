@@ -164,6 +164,10 @@ labels! {
     tab_new_chat => "tab.new_chat", "New chat";
     command_new_desc => "command.new_desc", "Start a fresh chat in a new tab";
     command_export_desc => "command.export_desc", "Save this chat as a Markdown file";
+    command_goal_desc => "command.goal_desc", "Autonomous goal mode with expanded tool budget: /goal [objective|off]";
+    command_switch_desc => "command.switch_desc", "Switch model for this session only: /switch [model|reset]";
+    command_effort_desc => "command.effort_desc", "Set reasoning effort: auto, low, medium, high, max";
+    command_usage_desc => "command.usage_desc", "Show session, workspace and provider usage";
     command_theme_desc => "command.theme_desc", "Switch theme: light, dark, midnight, auto";
     command_rename_desc => "command.rename_desc", "Rename this chat: /rename <title>";
     command_stats_desc => "command.stats_desc", "Show chat and prediction usage";
@@ -225,6 +229,25 @@ labels! {
     book_index_retry => "book.index_retry", "Retry indexing";
     book_skill_attach => "book.skill_attach", "Attach book";
     book_skill_context => "book.skill_context", "Book Mode (Full-Book Study)";
+    goal_skill_context => "goal.skill_context", "Goal Mode (Autonomous Execution)";
+    goal_mode_title => "goal.mode_title", "Goal Mode";
+    goal_mode_subtitle => "goal.mode_subtitle", "Autonomous execution · expanded tool budget";
+    toast_goal_activated => "toast.goal_activated", "Goal Mode active — thorough autonomous execution with an expanded tool budget.";
+    toast_goal_deactivated => "toast.goal_deactivated", "Goal Mode turned off.";
+    workspace_tokens => "usage.workspace_tokens", "All chats tokens";
+    provider_label => "usage.provider", "Provider";
+    usage_modal_title => "usage.modal_title", "Usage";
+    usage_checking => "usage.checking", "checking…";
+    usage_not_checked => "usage.not_checked", "not checked yet";
+    usage_refresh => "usage.refresh", "Refresh";
+    usage_activity_heading => "usage.activity_heading", "Activity";
+    usage_last_53_weeks => "usage.last_53_weeks", "last 53 weeks";
+    usage_quota_unavailable => "usage.quota_unavailable", "Live quota windows appear once ChatGPT quota is reachable or a turn reports rate limits.";
+    usage_open_dashboard => "usage.open_dashboard", "Usage & activity";
+    usage_legend_less => "usage.legend_less", "Less";
+    usage_legend_more => "usage.legend_more", "More";
+    usage_no_requests_day => "usage.no_requests_day", "No requests";
+    session_override_badge => "switch.session_badge", "session";
     book_index_btn => "book.index_btn", "Book Index";
     book_index_search_placeholder => "book.index_search_placeholder", "Filter chapters, pages, or topics…";
     book_index_full_context => "book.index_full_context", "Full book in context";
@@ -596,6 +619,67 @@ impl Language {
 
     pub fn toast_theme(self, name: &str) -> String {
         phrase!(self, "theme.changed", "Theme: {name}", name)
+    }
+
+    pub fn toast_effort(self, level: &str) -> String {
+        phrase!(self, "effort.changed", "Reasoning effort: {level}", level)
+    }
+
+    pub fn toast_switch_model(self, model: &str) -> String {
+        phrase!(
+            self,
+            "switch.changed",
+            "Session model: {model} (not saved to Settings)",
+            model
+        )
+    }
+
+    pub fn toast_switch_reset(self, model: &str) -> String {
+        phrase!(
+            self,
+            "switch.reset",
+            "Restored default model: {model}",
+            model
+        )
+    }
+
+    pub fn toast_switch_blocked(self, model: &str) -> String {
+        phrase!(
+            self,
+            "switch.blocked",
+            "Model '{model}' is not available.",
+            model
+        )
+    }
+
+    pub fn usage_checked_ago(self, ago: &str) -> String {
+        phrase!(self, "usage.checked_ago", "checked {ago}", ago)
+    }
+
+    pub fn usage_requests_count(self, count: u64) -> String {
+        if count == 1 {
+            phrase!(self, "usage.request_singular", "{count} request", count)
+        } else {
+            phrase!(self, "usage.request_plural", "{count} requests", count)
+        }
+    }
+
+    pub fn usage_day_detail(self, date: &str, requests: u32, tokens: &str, cost: &str) -> String {
+        if requests == 0 {
+            let none = self.usage_no_requests_day();
+            phrase!(self, "usage.day_empty", "{date} · {none}", date, none)
+        } else {
+            let reqs = self.usage_requests_count(u64::from(requests));
+            phrase!(
+                self,
+                "usage.day_detail",
+                "{date} · {reqs} · {tokens} tok · ~{cost}",
+                date,
+                reqs,
+                tokens,
+                cost
+            )
+        }
     }
 
     pub fn import_conflict_description(self, conflicts: usize) -> String {

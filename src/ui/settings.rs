@@ -1067,6 +1067,7 @@ impl UtterApp {
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.settings.model = val_clone.clone();
+                                                    this.session_model_override = None;
                                                     this.model_dropdown_open = false;
                                                     this.persist();
                                                     cx.notify();

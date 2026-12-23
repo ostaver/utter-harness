@@ -557,6 +557,8 @@ pub struct UtterApp {
     pub pending_attachments: Vec<AttachmentFile>,
     composer_session: ComposerSession,
     pub pending_skill: Option<SkillId>,
+    /// Session-only model override set via `/switch` (never persisted to Settings).
+    pub session_model_override: Option<String>,
     pub editing_message_id: Option<String>,
 
     // Sidebar search & rename
@@ -575,6 +577,14 @@ pub struct UtterApp {
     pub model_dropdown_open: bool,
     pub details_open: bool,
     pub book_index_open: bool,
+    pub usage_open: bool,
+    pub usage_quota: Option<crate::usage::ProviderQuotaSnapshot>,
+    pub usage_checking: bool,
+    pub usage_checked_instant: Option<Instant>,
+    pub usage_error: Option<String>,
+    pub usage_fetch_gen: u64,
+    pub usage_hovered_day: Option<usize>,
+    pub usage_activity_cache: Option<(u64, chrono::NaiveDate, Arc<crate::usage::ActivitySummary>)>,
     pub book_search_input: Entity<TextInput>,
     pub book_search_query: String,
     pub suggestion_modal: Option<(String, ResponseSuggestion)>,
@@ -1228,6 +1238,7 @@ impl UtterApp {
             pending_attachments: Vec::new(),
             composer_session: ComposerSession::default(),
             pending_skill: None,
+            session_model_override: None,
             editing_message_id: None,
             search_open: false,
             search_input,
@@ -1242,6 +1253,14 @@ impl UtterApp {
             model_dropdown_open: false,
             details_open: false,
             book_index_open: false,
+            usage_open: false,
+            usage_quota: None,
+            usage_checking: false,
+            usage_checked_instant: None,
+            usage_error: None,
+            usage_fetch_gen: 0,
+            usage_hovered_day: None,
+            usage_activity_cache: None,
             book_search_input,
             book_search_query: String::new(),
             suggestion_modal: None,
@@ -1421,6 +1440,7 @@ impl UtterApp {
             || ((self.details_open || self.settings_open)
                 && self.header_popover_progress(now) < 1.0);
         let popover_animating = (self.book_index_open
+            || self.usage_open
             || self.suggestion_modal.is_some()
             || self.pending_import.is_some())
             && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0;
@@ -1917,6 +1937,66 @@ impl UtterApp {
             == Some(SkillId::Book)
     }
 
+    pub fn is_goal_mode(&self) -> bool {
+        self.active_chat()
+            .and_then(|c| c.skill)
+            .or(self.pending_skill)
+            == Some(SkillId::Goal)
+    }
+
+    pub fn resolve_route(&self, override_abl: Option<bool>) -> crate::provider::Route {
+        if let Some(session_model) = self
+            .session_model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !crate::model_filter::is_removed_gpt5_model(s))
+        {
+            let mut temp = self.settings.clone();
+            temp.model = session_model.to_string();
+            return crate::provider::Route::resolve(&self.env, &temp, override_abl);
+        }
+        crate::provider::Route::resolve(&self.env, &self.settings, override_abl)
+    }
+
+    pub fn workspace_reported_tokens(&self) -> Option<u64> {
+        let mut total = 0u64;
+        let mut any = false;
+        for chat in &self.chats {
+            if let Some(t) = chat.session_usage().reported_tokens {
+                total = total.saturating_add(t);
+                any = true;
+            }
+        }
+        any.then_some(total)
+    }
+
+    pub fn active_provider_summary(&self) -> String {
+        let model = self.effective_model();
+        let mode_label = match self.effective_provider_mode() {
+            crate::models::ProviderMode::ChatGpt => {
+                if let Some(email) = self
+                    .settings
+                    .chatgpt_auth
+                    .email
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    format!("ChatGPT ({email})")
+                } else {
+                    "ChatGPT".to_string()
+                }
+            }
+            crate::models::ProviderMode::ApiKey => {
+                let base = self.env.effective_api_base_url(&self.settings);
+                reqwest::Url::parse(base)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| "API Key".to_string())
+            }
+        };
+        format!("{mode_label} · {model}")
+    }
+
     pub fn effective_provider_mode(&self) -> crate::models::ProviderMode {
         self.settings.effective_provider_mode(&self.env)
     }
@@ -1950,6 +2030,14 @@ impl UtterApp {
     pub fn effective_model(&self) -> &str {
         if self.settings.abliterated && self.env.abliterated_enabled(&self.settings) {
             return self.env.effective_abl_model(&self.settings);
+        }
+        if let Some(session_model) = self
+            .session_model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !crate::model_filter::is_removed_gpt5_model(s))
+        {
+            return session_model;
         }
         let saved = self.settings.model.trim();
         if !saved.is_empty() && !crate::model_filter::is_removed_gpt5_model(saved) {
@@ -2029,6 +2117,7 @@ impl UtterApp {
         }
         self.settings.provider_mode = Some(mode);
         self.settings.model.clear();
+        self.session_model_override = None;
         if mode == crate::models::ProviderMode::ChatGpt
             && self.settings.reasoning_effort.trim().is_empty()
         {
@@ -2046,6 +2135,7 @@ impl UtterApp {
         self.settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
         self.settings.api_base_url = base_url.to_string();
         self.settings.model.clear();
+        self.session_model_override = None;
         if crate::model_filter::is_openai_base_url(base_url)
             && self.settings.reasoning_effort.trim().is_empty()
         {
@@ -2182,6 +2272,7 @@ impl UtterApp {
                             this.settings.provider_mode =
                                 Some(crate::models::ProviderMode::ChatGpt);
                             this.settings.model.clear();
+                            this.session_model_override = None;
                             if this.settings.reasoning_effort.trim().is_empty() {
                                 this.settings.reasoning_effort =
                                     crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT
@@ -2415,6 +2506,7 @@ impl UtterApp {
         self.system_prompt_input.update(cx, |ti, cx| ti.clear(cx));
         self.searxng_endpoint_input
             .update(cx, |ti, cx| ti.clear(cx));
+        self.session_model_override = None;
         self.permission_engine.clear_session_rules();
         self.sync_engine_from_settings();
         self.settings_ui.cancel_reset();
@@ -2955,6 +3047,120 @@ impl UtterApp {
                     self.submit_prompt(args.trim().to_string(), CompletionOverrides::default(), cx);
                 }
             }
+            SlashCommandId::Goal => {
+                if args.trim().eq_ignore_ascii_case("off") && self.is_goal_mode() {
+                    self.exit_goal_mode(cx);
+                    return;
+                }
+                if let Some(chat) = self.active_chat_mut() {
+                    chat.skill = Some(SkillId::Goal);
+                } else {
+                    self.pending_skill = Some(SkillId::Goal);
+                }
+                self.persist();
+                let msg = self.settings.language.toast_goal_activated();
+                self.show_toast(msg, None, cx);
+                if !args.trim().is_empty() {
+                    self.submit_prompt(args.trim().to_string(), CompletionOverrides::default(), cx);
+                }
+            }
+            SlashCommandId::Switch => {
+                let query = args.trim();
+                let lang = self.settings.language;
+                if query.is_empty() {
+                    self.details_open = false;
+                    self.settings_ui
+                        .select_tab(super::settings::SettingsTab::Model);
+                    self.settings_open = true;
+                    self.model_dropdown_open = true;
+                    self.start_header_popover(PopoverExit::Settings);
+                    cx.notify();
+                    return;
+                }
+                let lower = query.to_ascii_lowercase();
+                if matches!(lower.as_str(), "reset" | "off" | "default") {
+                    self.session_model_override = None;
+                    self.cancel_prediction();
+                    let restored = self.effective_model().to_string();
+                    let msg = lang.toast_switch_reset(&restored);
+                    self.show_toast(msg, None, cx);
+                    cx.notify();
+                    return;
+                }
+                let matched = self
+                    .models
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(query))
+                    .or_else(|| {
+                        self.models
+                            .iter()
+                            .find(|m| m.id.to_ascii_lowercase().starts_with(&lower))
+                    })
+                    .or_else(|| {
+                        self.models
+                            .iter()
+                            .find(|m| m.id.to_ascii_lowercase().contains(&lower))
+                    })
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| query.to_string());
+                if crate::model_filter::is_removed_gpt5_model(&matched) {
+                    let msg = lang.toast_switch_blocked(&matched);
+                    self.show_toast(msg, None, cx);
+                    return;
+                }
+                self.session_model_override = Some(matched.clone());
+                self.cancel_prediction();
+                let msg = lang.toast_switch_model(&matched);
+                self.show_toast(msg, None, cx);
+                cx.notify();
+            }
+            SlashCommandId::Effort => {
+                let lang = self.settings.language;
+                let arg = args.trim().to_ascii_lowercase();
+                let next = match arg.as_str() {
+                    "" => match self.settings.reasoning_effort.trim() {
+                        "" => "low",
+                        "low" => "medium",
+                        "medium" => "high",
+                        "high" => "max",
+                        _ => "",
+                    },
+                    "auto" | "default" => "",
+                    "low" | "minimal" => "low",
+                    "medium" | "med" => "medium",
+                    "high" => "high",
+                    "max" | "xhigh" => "max",
+                    _ => {
+                        let msg = lang.command_effort_desc().to_string();
+                        self.show_toast(msg, None, cx);
+                        return;
+                    }
+                };
+                self.settings.reasoning_effort = next.to_string();
+                self.cancel_prediction();
+                self.persist();
+                let label = lang.reasoning_effort_label(&self.effective_reasoning_effort());
+                let msg = lang.toast_effort(label);
+                self.show_toast(msg, None, cx);
+                cx.notify();
+            }
+            SlashCommandId::Usage => {
+                let arg = args.trim().to_ascii_lowercase();
+                if matches!(
+                    arg.as_str(),
+                    "account" | "accounts" | "provider" | "providers"
+                ) {
+                    self.details_open = false;
+                    self.usage_open = false;
+                    self.settings_ui
+                        .select_tab(super::settings::SettingsTab::Providers);
+                    self.settings_open = true;
+                    self.start_header_popover(PopoverExit::Settings);
+                    cx.notify();
+                    return;
+                }
+                self.open_usage_modal(cx);
+            }
             SlashCommandId::Compact => {
                 let focus = if args.trim().is_empty() {
                     None
@@ -3041,6 +3247,16 @@ impl UtterApp {
         self.pending_skill = None;
         self.persist();
         let msg = self.settings.language.toast_book_deactivated();
+        self.show_toast(msg, None, cx);
+    }
+
+    pub fn exit_goal_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.skill = None;
+        }
+        self.pending_skill = None;
+        self.persist();
+        let msg = self.settings.language.toast_goal_deactivated();
         self.show_toast(msg, None, cx);
     }
 
@@ -3245,9 +3461,9 @@ impl UtterApp {
         cx: &mut Context<Self>,
     ) {
         if !self.guard_submit(cx)
-            || (matches!(id, SlashCommandId::Book)
+            || (matches!(id, SlashCommandId::Book | SlashCommandId::Goal)
                 && !args.trim().is_empty()
-                && !self.draft_fits(true, cx))
+                && !self.draft_fits(matches!(id, SlashCommandId::Book), cx))
         {
             return;
         }
@@ -3400,6 +3616,7 @@ impl UtterApp {
             id: Uuid::new_v4().to_string(),
             role: Role::User,
             content: prompt,
+            created_at: Some(Utc::now().timestamp_millis()),
             error: None,
             interruption: None,
             notice: None,
@@ -3566,6 +3783,78 @@ impl UtterApp {
         cx.notify();
     }
 
+    pub fn activity_summary(&mut self) -> Arc<crate::usage::ActivitySummary> {
+        let today = chrono::Local::now().date_naive();
+        if let Some((rev, cached_day, summary)) = &self.usage_activity_cache
+            && *rev == self.chats_rev
+            && *cached_day == today
+        {
+            return Arc::clone(summary);
+        }
+        let summary = Arc::new(crate::usage::build_activity_summary(&self.chats, today));
+        self.usage_activity_cache = Some((self.chats_rev, today, Arc::clone(&summary)));
+        summary
+    }
+
+    pub fn open_usage_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_settings();
+        self.details_open = false;
+        self.model_dropdown_open = false;
+        self.usage_open = true;
+        self.usage_hovered_day = None;
+        self.popover_opened_at = Instant::now();
+        self.refresh_usage_quota(cx);
+        cx.notify();
+    }
+
+    pub fn refresh_usage_quota(&mut self, cx: &mut Context<Self>) {
+        self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
+        let fetch_gen = self.usage_fetch_gen;
+        if !self.settings.chatgpt_auth.is_signed_in() {
+            self.usage_checking = false;
+            self.usage_error = None;
+            cx.notify();
+            return;
+        }
+        self.usage_checking = true;
+        self.usage_error = None;
+        let client = self.http.clone();
+        let auth = self.settings.chatgpt_auth.clone();
+        let task = self.rt.spawn(async move {
+            crate::usage::fetch_chatgpt_usage_quota(&client, &auth, None).await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task
+                .await
+                .unwrap_or_else(|e| Err(format!("Usage check interrupted: {e}")));
+            let _ = this.update(cx, |this, cx| {
+                if this.usage_fetch_gen != fetch_gen {
+                    return;
+                }
+                this.usage_checking = false;
+                match outcome {
+                    Ok((snapshot, refreshed_auth)) => {
+                        if let Some(refreshed) = refreshed_auth {
+                            this.settings.chatgpt_auth = refreshed;
+                            this.persist();
+                        }
+                        this.usage_quota = Some(snapshot);
+                        this.usage_checked_instant = Some(Instant::now());
+                        this.usage_error = None;
+                    }
+                    Err(err) => {
+                        if this.usage_quota.is_none() {
+                            this.usage_error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn close_top_overlay(&mut self, cx: &mut Context<Self>) {
         if self.pending_restore.is_some() {
             self.cancel_restore(cx);
@@ -3577,6 +3866,9 @@ impl UtterApp {
             self.pending_import = None;
         } else if self.suggestion_modal.is_some() {
             self.suggestion_modal = None;
+        } else if self.usage_open {
+            self.usage_open = false;
+            self.usage_hovered_day = None;
         } else if self.book_index_open {
             self.book_index_open = false;
             self.book_search_query.clear();
@@ -3637,6 +3929,7 @@ impl UtterApp {
             || self.pending_approval.is_some()
             || self.pending_import.is_some()
             || self.suggestion_modal.is_some()
+            || self.usage_open
             || self.book_index_open
             || self.settings_open
             || self.intro.is_some()
@@ -3709,6 +4002,7 @@ impl UtterApp {
             && self.pending_approval.is_none()
             && self.pending_import.is_none()
             && self.suggestion_modal.is_none()
+            && !self.usage_open
             && !self.book_index_open
         {
             let norm_key = normalize_shortcut_key(ks.key.as_str());
@@ -3957,7 +4251,10 @@ impl Render for UtterApp {
                         self.settings_open || self.popover_exit_is(PopoverExit::Settings),
                         |el| el.child(self.render_settings_popover(window, cx)),
                     )
-                    // Modals (Book Index & Suggestion Modal)
+                    // Modals (Usage, Book Index & Suggestion Modal)
+                    .when(self.usage_open, |el| {
+                        el.child(self.render_usage_modal(window, cx))
+                    })
                     .when(self.book_index_open, |el| {
                         el.child(self.render_book_index_modal(window, cx))
                     })
