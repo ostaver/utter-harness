@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing git tag to publish (e.g. v0.3.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading updated assets."
+          else
+            gh release create "$TAG" \
+              --title "Utter Harness ${TAG}" \
+              --generate-notes
+          fi
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build release binary
+        run: cargo +stable build --release --locked
+
+      - name: Package .zip and checksums
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 `
+            -Exe target/release/utter-harness.exe `
+            -Out dist
+
+      - name: Upload Windows release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $files = Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName }
+          gh release upload $env:TAG @files --clobber
+
+      - name: Upload Windows workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: utter-harness-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    needs: prepare
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Verify Xcode and Metal toolchain
+        run: |
+          sw_vers
+          uname -m
+          rustc +stable -vV
+          xcodebuild -version
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --sdk macosx metal --version
+          fi
+          xcrun --sdk macosx --find metallib
+
+      - name: Build universal release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          cargo +stable build --release --locked --target aarch64-apple-darwin
+          cargo +stable build --release --locked --target x86_64-apple-darwin
+
+      - name: Package .app, .dmg, and .zip
+        run: |
+          bash scripts/package-macos.sh \
+            --arm64 target/aarch64-apple-darwin/release/utter-harness \
+            --x86_64 target/x86_64-apple-darwin/release/utter-harness \
+            --out dist
+
+      - name: Upload macOS release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/* --clobber
+
+      - name: Upload macOS workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: utter-harness-macos-universal
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libx11-xcb-dev \
+            libvulkan-dev \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build release binary
+        run: cargo +stable build --release --locked
+
+      - name: Package .tar.gz and checksums
+        run: |
+          bash scripts/package-linux.sh \
+            --bin target/release/utter-harness \
+            --out dist \
+            --arch x86_64
+
+      - name: Upload Linux release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/* --clobber
+
+      - name: Upload Linux workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: utter-harness-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30

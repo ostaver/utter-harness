@@ -1,6 +1,6 @@
 [package]
 name = "utter-harness"
-version = "3.0.0"
+version = "0.3.0"
 edition = "2024"
 description = "Utter Harness — standalone native AI chat & agent-harness desktop app in Rust with GPUI"
 license = "MIT"
