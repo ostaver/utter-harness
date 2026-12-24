@@ -405,8 +405,10 @@ fn apply_message_edit(
 }
 
 /// Start at the most recent measured turn and estimate only the unreported
-/// suffix. A compacted prefix no longer occupies its original context.
-fn context_tokens(chat: &Conversation, skip: Option<&str>, replace: Option<&str>) -> usize {
+/// suffix. Returns `(tokens, has_measured_usage)`: when `has_measured_usage` is
+/// false, callers add the current baseline system prompt + tool schema estimate
+/// so fresh chats do not display a misleading `0%`.
+fn context_tokens(chat: &Conversation, skip: Option<&str>, replace: Option<&str>) -> (usize, bool) {
     let mut chars = 0usize;
     for msg in chat.messages.iter().rev() {
         if let Some(summary) = &chat.compaction
@@ -433,11 +435,17 @@ fn context_tokens(chat: &Conversation, skip: Option<&str>, replace: Option<&str>
             }) {
                 // Provider reasoning tokens are not re-sent in subsequent prompts.
                 let effective = total.saturating_sub(reasoning);
-                return (effective as usize).saturating_add(estimate_tokens(chars));
+                return (
+                    (effective as usize).saturating_add(estimate_tokens(chars)),
+                    true,
+                );
             }
             if let Some(input) = usage.prompt_tokens {
-                return (input as usize)
-                    .saturating_add(estimate_tokens(chars + msg.content.chars().count()));
+                return (
+                    (input as usize)
+                        .saturating_add(estimate_tokens(chars + msg.content.chars().count())),
+                    true,
+                );
             }
         }
         chars += msg.content.chars().count();
@@ -447,7 +455,7 @@ fn context_tokens(chat: &Conversation, skip: Option<&str>, replace: Option<&str>
             }
         }
     }
-    estimate_tokens(chars)
+    (estimate_tokens(chars), false)
 }
 
 pub struct UtterApp {
@@ -462,7 +470,8 @@ pub struct UtterApp {
     pub chats: Vec<Arc<Conversation>>,
     /// Bumped on every change to `chats`; keys the sidebar search cache.
     pub chats_rev: u64,
-    context_estimate: Option<(u64, usize, usize)>,
+    context_estimate: Option<(u64, usize, usize, usize)>,
+    baseline_context_estimate: Option<(u64, usize)>,
     pub sidebar_search: crate::ui::sidebar::SidebarSearch,
     pub active_id: Option<String>,
     pub settings: Settings,
@@ -1175,6 +1184,7 @@ impl UtterApp {
             chats,
             chats_rev: 0,
             context_estimate: None,
+            baseline_context_estimate: None,
             sidebar_search: Default::default(),
             active_id,
             settings: persisted.settings,
@@ -2081,12 +2091,95 @@ impl UtterApp {
             .filter(|&window| window > 0)
     }
 
+    /// Estimates the baseline system prompt + `<session_context>` + exposed wire
+    /// tool schema tokens that will be sent on turn 1. Cached by a lightweight
+    /// fingerprint so normal GPUI frames do zero formatting or JSON serialization.
+    fn estimate_baseline_system_tokens(&mut self, skill: Option<SkillId>) -> usize {
+        use std::hash::{Hash, Hasher};
+
+        let protocol = self.resolve_route(None).protocol;
+        let mcp_snapshot = self.mcp_manager.status_snapshot();
+        let roots = self.permission_engine.roots();
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.settings.system_prompt.hash(&mut hasher);
+        self.env.default_system_prompt.hash(&mut hasher);
+        std::mem::discriminant(&skill).hash(&mut hasher);
+        if let Some(s) = skill {
+            std::mem::discriminant(&s).hash(&mut hasher);
+        }
+        self.settings.harness_enabled.hash(&mut hasher);
+        self.settings.harness_auto_approve.hash(&mut hasher);
+        roots.hash(&mut hasher);
+        std::mem::discriminant(&protocol).hash(&mut hasher);
+        mcp_snapshot.config_exists.hash(&mut hasher);
+        mcp_snapshot.config_error.is_some().hash(&mut hasher);
+        for srv in &mcp_snapshot.servers {
+            srv.name.hash(&mut hasher);
+            srv.enabled.hash(&mut hasher);
+            std::mem::discriminant(&srv.lifecycle).hash(&mut hasher);
+            if let crate::harness::McpServerLifecycle::ToolsVerified { tools } = &srv.lifecycle {
+                tools.len().hash(&mut hasher);
+                for t in tools {
+                    t.wire_name.hash(&mut hasher);
+                }
+            }
+            srv.instructions.as_deref().map(str::len).hash(&mut hasher);
+        }
+        let fingerprint = hasher.finish();
+
+        if let Some((cached_fp, tokens)) = self.baseline_context_estimate
+            && cached_fp == fingerprint
+        {
+            return tokens;
+        }
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let mut system_chars = crate::skills::compose_system_prompt(
+            &self.settings.system_prompt,
+            &self.env.default_system_prompt,
+            skill,
+            &today,
+        )
+        .chars()
+        .count();
+
+        let harness_tools = self.tool_schemas_for_protocol(protocol);
+        let manifest = crate::harness::SessionCapabilityManifest::from_runtime(
+            harness_tools.as_deref(),
+            self.settings.harness_enabled,
+            self.settings.harness_auto_approve,
+            roots,
+            mcp_snapshot,
+        );
+        system_chars += manifest.render_prompt_block().chars().count();
+        if let Some(schemas) = harness_tools.as_deref() {
+            // Account for the tool-use guidance suffix + serialized wire tool schemas.
+            system_chars += 700;
+            if let Ok(json) = serde_json::to_string(schemas) {
+                system_chars += json.chars().count();
+            }
+        }
+
+        let tokens = estimate_tokens(system_chars);
+        self.baseline_context_estimate = Some((fingerprint, tokens));
+        tokens
+    }
+
     pub fn estimate_chat_tokens(&mut self) -> usize {
+        let active_skill = self
+            .active_id
+            .as_deref()
+            .and_then(|id| self.chats.iter().find(|c| c.id == id))
+            .and_then(|c| c.skill)
+            .or(self.pending_skill);
+        let baseline = self.estimate_baseline_system_tokens(active_skill);
+
         let Some(id) = self.active_id.as_ref() else {
-            return 0;
+            return baseline;
         };
         let Some(slot) = self.chats.iter().position(|chat| &chat.id == id) else {
-            return 0;
+            return baseline;
         };
         let chat = &self.chats[slot];
         // Stream deltas change the revision every batch but not the request prefix.
@@ -2094,19 +2187,31 @@ impl UtterApp {
             && !run.in_tools
             && let Some(assistant) = run.assistant_id.as_deref()
         {
-            let base = run
-                .context_base
-                .get_or_init(|| context_tokens(chat, Some(assistant), run.replace_id.as_deref()));
+            let base = run.context_base.get_or_init(|| {
+                let (tokens, measured) =
+                    context_tokens(chat, Some(assistant), run.replace_id.as_deref());
+                if measured {
+                    tokens
+                } else {
+                    tokens.saturating_add(baseline)
+                }
+            });
             return base.saturating_add(estimate_tokens(run.chars));
         }
-        if let Some((rev, index, tokens)) = self.context_estimate
+        if let Some((rev, index, cached_baseline, tokens)) = self.context_estimate
             && rev == self.chats_rev
             && index == slot
+            && cached_baseline == baseline
         {
             return tokens;
         }
-        let tokens = context_tokens(chat, None, None);
-        self.context_estimate = Some((self.chats_rev, slot, tokens));
+        let (raw_tokens, measured) = context_tokens(chat, None, None);
+        let tokens = if measured {
+            raw_tokens
+        } else {
+            raw_tokens.saturating_add(baseline)
+        };
+        self.context_estimate = Some((self.chats_rev, slot, baseline, tokens));
         tokens
     }
 
@@ -4365,8 +4470,9 @@ mod selection_tests {
             ]
         }))
         .unwrap();
-        let used = super::context_tokens(&chat, None, None);
+        let (used, measured) = super::context_tokens(&chat, None, None);
         assert_eq!(used, 109073);
+        assert!(measured);
         let text = crate::app_text::Language::English;
         assert_eq!(text.context_readout(used, Some(272000)), "40.1%/272K");
         assert_eq!(text.context_readout(used, None), "109073 tokens");
@@ -4378,7 +4484,12 @@ mod selection_tests {
             saved_tokens: 109000,
             focus: None,
         });
-        assert!(super::context_tokens(&chat, None, None) < 100);
+        let (post_compact, post_measured) = super::context_tokens(&chat, None, None);
+        assert!(post_compact < 100);
+        assert!(!post_measured);
+
+        let empty = self::chat("empty");
+        assert_eq!(super::context_tokens(&empty, None, None), (0, false));
     }
 
     #[test]
