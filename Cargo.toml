@@ -4,6 +4,10 @@ version = "0.3.0"
 edition = "2024"
 description = "Utter Harness — standalone native AI chat & agent-harness desktop app in Rust with GPUI"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ostaver/utter-harness"
+keywords = ["ai", "chat", "agent", "gpui", "desktop"]
+categories = ["gui"]
 
 [build-dependencies]
 winresource = "0.1"

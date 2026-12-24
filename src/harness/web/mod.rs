@@ -34,8 +34,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str =
-    "Mozilla/5.0 (compatible; UtterHarness/0.2; +https://github.com/utter-harness)";
+const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (compatible; UtterHarness/",
+    env!("CARGO_PKG_VERSION"),
+    "; +https://github.com/ostaver/utter-harness)"
+);
 const MAX_REDIRECTS: usize = 5;
 const MAX_DOWNLOAD_BYTES: usize = 3 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;

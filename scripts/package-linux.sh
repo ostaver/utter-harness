@@ -66,6 +66,8 @@ cp "$BIN_PATH" "$STAGE_DIR/utter-harness"
 chmod 755 "$STAGE_DIR/utter-harness"
 cp "$REPO_ROOT/assets/apple-touch-icon.png" "$STAGE_DIR/utter-harness.png"
 cp "$REPO_ROOT/LICENSE" "$STAGE_DIR/LICENSE"
+cp "$REPO_ROOT/assets/fonts/OFL-Inter.txt" "$STAGE_DIR/OFL-Inter.txt"
+cp "$REPO_ROOT/assets/fonts/OFL-JetBrainsMono.txt" "$STAGE_DIR/OFL-JetBrainsMono.txt"
 
 cat > "$STAGE_DIR/utter-harness.desktop" <<'EOF'
 [Desktop Entry]
@@ -91,6 +93,9 @@ DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 install -Dm755 "$DIR/utter-harness" "$BIN_DIR/utter-harness"
 install -Dm644 "$DIR/utter-harness.png" "$DATA_DIR/icons/hicolor/256x256/apps/utter-harness.png"
 install -Dm644 "$DIR/utter-harness.desktop" "$DATA_DIR/applications/utter-harness.desktop"
+install -Dm644 "$DIR/LICENSE" "$DATA_DIR/licenses/utter-harness/LICENSE"
+install -Dm644 "$DIR/OFL-Inter.txt" "$DATA_DIR/licenses/utter-harness/OFL-Inter.txt"
+install -Dm644 "$DIR/OFL-JetBrainsMono.txt" "$DATA_DIR/licenses/utter-harness/OFL-JetBrainsMono.txt"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$DATA_DIR/applications" || true

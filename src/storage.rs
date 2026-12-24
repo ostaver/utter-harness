@@ -1269,7 +1269,7 @@ fn write_bundle(
     }
     let bundle = Export {
         version: 1,
-        exported_at: Utc::now().to_rfc3339(),
+        exported_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         conversations,
     };
     let mut writer = BufWriter::new(ExportWriter {

@@ -7,7 +7,7 @@ Utter is a native Rust desktop binary. GPUI owns the window and interaction stat
 | Task | Required guide |
 |---|---|
 | Cross-module work or unfamiliar control flow | [Architecture](docs/ARCHITECTURE.md) |
-| `src/ui/`, `main.rs`, `theme.rs` or `assets.rs` | [Frontend](docs/FRONTEND.md) |
+| `src/ui/`, `main.rs`, `theme.rs` or `assets.rs` | [Frontend](docs/FRONTEND.md) (and [official GPUI docs](https://gpui.rs/docs/) / [docs.rs](https://docs.rs/gpui/)) |
 | Any layout, type, color, icon or motion change | [Identity](IDENTITY.md) **and** Frontend |
 | Providers, SSE, context, documents or persistence | [Backend](docs/BACKEND.md) |
 | Tools, approvals, commands on disk or restores | [Harness](docs/HARNESS.md) |

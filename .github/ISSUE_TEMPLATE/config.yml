@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/ostaver/utter-harness/security/advisories/new
+    about: Report credentials, SSRF, path-escape, or privacy vulnerabilities privately instead of opening a public issue.
+  - name: Read the documentation
+    url: https://github.com/ostaver/utter-harness/tree/main/docs
+    about: Check the architecture, build, provider, harness, and security guides before opening an issue.

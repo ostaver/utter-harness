@@ -89,7 +89,7 @@ fi
 chmod +x "$TARGET_BIN"
 file "$TARGET_BIN"
 
-# 2. Generate AppIcon.icns from assets/apple-touch-icon.png.
+# 2. Generate AppIcon.icns from assets/apple-touch-icon.png and copy license notices.
 ICON_SRC="$REPO_ROOT/assets/apple-touch-icon.png"
 ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
@@ -99,6 +99,11 @@ for sz in 16 32 128 256 512; do
     sips -z "$double" "$double" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+
+mkdir -p "$RESOURCES_DIR/licenses"
+cp "$REPO_ROOT/LICENSE" "$RESOURCES_DIR/licenses/LICENSE"
+cp "$REPO_ROOT/assets/fonts/OFL-Inter.txt" "$RESOURCES_DIR/licenses/OFL-Inter.txt"
+cp "$REPO_ROOT/assets/fonts/OFL-JetBrainsMono.txt" "$RESOURCES_DIR/licenses/OFL-JetBrainsMono.txt"
 
 # 3. Write Info.plist.
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
@@ -177,8 +182,9 @@ Utter Harness — First-Time Install on macOS
 
 After that, Utter Harness opens normally every time.
 
-Inside the app, open Settings (Cmd+,) -> Provider & API Keys to set
-your provider URL and API key.
+On first launch, click "Sign in with ChatGPT" to use your ChatGPT Plus/Pro
+plan directly, or switch to "API Key" (Settings via Cmd+, -> Providers) for
+OpenAI, Mistral, OpenRouter, Ollama, or any OpenAI-compatible endpoint.
 EOF
 fi
 

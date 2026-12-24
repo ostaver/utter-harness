@@ -2,7 +2,11 @@
 
 A native desktop app for chatting with AI models, studying documents and running local tools with your approval. Conversations live on your machine. **Inference runs at the provider you configure** — there's no separate Utter server or database to install.
 
-## First chat on Windows
+## Getting started
+
+**Download a pre-built binary** from [GitHub Releases](https://github.com/ostaver/utter-harness/releases) (Windows `x86_64` `.zip`, macOS Universal `.dmg`/`.zip`, Linux `x86_64` `.tar.gz`, each with SHA-256 checksums). Release builds are not code-signed or notarized yet: on Windows click **More info → Run anyway** in SmartScreen; on macOS allow the app in **System Settings → Privacy & Security → Open Anyway**; on Linux run inside a Wayland or X11 session with Vulkan drivers.
+
+**Or build from source** (Windows):
 
 1. Install stable Rust (MSVC toolchain), Visual Studio C++ Build Tools and the Windows SDK. From the repository root, run:
 
@@ -15,7 +19,7 @@ A native desktop app for chatting with AI models, studying documents and running
 
 Prefer a file? Copy [`.env.example`](.env.example) to `%LOCALAPPDATA%\Utter-Harness\.env`, fill in `API_KEY`, then restart. See [provider configuration](docs/BACKEND.md#configuration) for ChatGPT OAuth, API-key overrides, custom endpoints, SubQ Savant and Abliterated.
 
-Windows is the [CI target](.github/workflows/check.yml). See [build notes](docs/DEVELOPMENT.md) for troubleshooting and the status of macOS and Linux.
+Windows, macOS and Linux are built and tested in [CI](.github/workflows/check.yml). See [build notes](docs/DEVELOPMENT.md) for prerequisites, troubleshooting and native desktop verification status.
 
 ## Working with chats
 
@@ -61,6 +65,14 @@ Prompts, selected document content, images and tool results can reach the provid
 | [Storage](docs/SECURITY.md) | Local JSON files; Windows DPAPI for saved provider keys |
 
 [Architecture](docs/ARCHITECTURE.md) · [Build, test and measure](docs/DEVELOPMENT.md) · [Agent instructions](AGENTS.md)
+
+## Contributing and security
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for issue and pull request rules, isolated test commands, and UI/copy guidelines. Community participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+- **Report a bug or request a feature:** use the [GitHub issue templates](.github/ISSUE_TEMPLATE/).
+- **Report a security vulnerability:** follow [SECURITY.md](SECURITY.md) to report privately via GitHub Security Advisories — never open a public issue.
+- **Release history:** see [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

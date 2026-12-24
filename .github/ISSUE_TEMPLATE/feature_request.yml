@@ -1,0 +1,67 @@
+name: Feature request
+description: Propose a new capability, workflow improvement, or visual refinement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Utter Harness is designed to stay fast, local-first, and visually quiet.
+        Before proposing a large feature, please check [Architecture](https://github.com/ostaver/utter-harness/blob/main/docs/ARCHITECTURE.md) and [Identity](https://github.com/ostaver/utter-harness/blob/main/IDENTITY.md) to see how it fits.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission check
+      options:
+        - label: I searched existing issues to confirm this has not already been requested.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - UI & Experience
+        - Providers & Models
+        - Agent Harness & Tools
+        - Documents & Book Mode
+        - Platform Support (Windows / macOS / Linux)
+        - Documentation & Localization
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow is missing, slow, or frustrating today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Are there workarounds or alternative designs you considered?
+    validations:
+      required: false
+
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Implementation interest
+      options:
+        - Yes, I would like to submit a PR once aligned
+        - Maybe, with some guidance
+        - No, just proposing the idea
+    validations:
+      required: true

@@ -1,15 +1,26 @@
 # Frontend
 
+For official framework guides and patterns (layout, text, lists, custom elements, focus, actions, animations, accessibility, testing and performance), consult the [official GPUI documentation](https://gpui.rs/docs/) and the [GPUI API reference on docs.rs](https://docs.rs/gpui/) (crate version pinned in [Cargo.toml](../Cargo.toml)).
+
 [main.rs](../src/main.rs) starts `gpui_platform::application()` with `UtterAssets`, registers fonts, native app/window menus, macOS lifecycle shortcuts (`Cmd+Q`/`Cmd+H`/`Cmd+M`/`Ctrl+Cmd+F`) and Dock `on_reopen` handling before opening the window. [app.rs](../src/ui/app.rs) owns the `UtterApp` entity, root render, shortcuts and frame loop. Most [UI files](../src/ui/) are sibling `impl UtterApp` blocks, not independent views. Native file/folder pickers use `rfd::AsyncFileDialog` from GPUI's foreground executor so macOS AppKit sheets run on the main thread while file I/O stays off-thread.
 
 `conversations.rs` manages chat selection and tab lifetime; `tabs.rs` draws the strip; `settings.rs` renders the tabbed Settings popover (`Ctrl+,`) and holds its ephemeral tab and reset-confirmation state. `completion.rs` consumes streams, `generation.rs` tracks cancellation per chat, `book_cache.rs` shares indexing jobs and `harness.rs` handles tool rounds and permissions. A background chat can still produce events. Route updates by chat and generation, not current selection.
+
+## Window, platform and assets
+
+- **Window setup and bounds**: `open_main_window` in [main.rs](../src/main.rs) opens a frameless window (`appears_transparent: true`, `window_min_size: 820×600`, macOS `traffic_light_position`). Persisted `WindowBounds` are checked for overlap against `cx.displays()` so the window never restores off-screen or from Windows minimized coordinates (`-32000, -32000`). `cx.observe_window_bounds` debounces updates through `smol::Timer` and `WindowBoundsWriter`, preserving the last windowed rect while maximized or fullscreen.
+- **Window observers**: [app.rs](../src/ui/app.rs) registers `window.observe_window_appearance` (re-syncing `Auto` theme crossfades and native titlebar chrome), `cx.observe_window_activation`, and `cx.observe_window_visibility` (pausing ambient animation when hidden/minimized and clearing toast hover when inactive). Retain observer subscriptions on `UtterApp` or `.detach()` them explicitly.
+- **Actions vs. in-app shortcuts**: OS/menu lifecycle commands (`Quit`, `Hide`, `HideOthers`, `ShowAll`, `Minimize`, `Zoom`, `ToggleFullScreen`) use `actions!(utter, [...])`, `cx.on_action`, `cx.set_menus`, and macOS `cx.bind_keys` in [main.rs](../src/main.rs). In-app shortcuts go through `UtterApp`'s key handler (`normalize_shortcut_key`).
+- **Native helpers and clipboard**: Call `theme::open_external_url` in [theme.rs](../src/theme.rs) rather than `cx.open_url` directly—on Windows it spawns a dedicated STA thread (`CoInitializeEx` + `ShellExecuteW`) because GPUI's threadpool worker lacks STA COM initialization for default-browser handlers; non-Windows delegates to `cx.open_url`. Windows also uses `raw_window_handle` in [theme.rs](../src/theme.rs) for `sync_native_titlebar_theme` (DWM dark/caption/text attributes) and `apply_window_icons` (DPI-scaled `WM_SETICON`). Clipboard reads/writes use `cx.read_from_clipboard()` and `cx.write_to_clipboard(ClipboardItem::new_string(...))`.
+- **Assets and fonts**: [UtterAssets](../src/assets.rs) implements `AssetSource` for embedded SVGs (`utter-swirl.svg`, `ostaver-black-hole.svg`) and synthesized paths (`icons/<name>.svg`, `ostaver-wordmark*.svg`, `ostaver-letter-<n>.svg`). `register_bundled_fonts` loads bundled Inter and JetBrains Mono weights into `cx.text_system()`.
 
 ## Add a control
 
 1. Put it in the owning surface, e.g. [composer.rs](../src/ui/composer.rs). Use [identity tokens](../IDENTITY.md) and follow [Interface copy](#interface-copy) for labels, hints and tooltips.
 2. Set a stable `.id(...)` before `.on_click(cx.listener(...))`. Pair `hover_p` during render with `set_hover` on hover changes using the same key, not instant `.hover()`. Unmounted rows never send `on_hover(false)`; `HoverSet` releases keys untouched for more than three ticks.
-3. Mutate in the listener and call `cx.notify()`. Inline [TextInput](../src/ui/text_input.rs) and `HoverSet` updates don't dirty the parent automatically. Register each in `UtterApp::new` with `cx.observe` and retain or detach the subscription. Include new inputs in focus tracking for caret redraws.
-4. For shortcuts use `normalize_shortcut_key` and exclude Alt from Ctrl chords so AltGr still types (on macOS, allow Option-composed `key_char` input and follow Cmd line/doc navigation plus Option word navigation). Respect `has_blocking_modal()` (including in `can_submit()`) and wire dismissal into `close_top_overlay`. `Ctrl+1`–`Ctrl+9` / `Cmd+1`–`Cmd+9` jumps to open tabs, `Ctrl+Tab` / `Cmd+Shift+[` / `Cmd+Shift+]` cycles tabs, and `Ctrl+F` / `Cmd+F` focuses and selects the query even when Find is already open.
+3. For keyboard and assistive support, set `.role(Role::Button)` and `.tab_index(0)` (or `.tab_stop(true)` on `FocusHandle`s) where keyboard-reachable, and use `ControlHint` ([tooltip.rs](../src/ui/tooltip.rs)) to attach `.aria_label(...)` together with a bounds-anchored `.tooltip(...)` via `anchored()`.
+4. Mutate in the listener and call `cx.notify()`. Inline [TextInput](../src/ui/text_input.rs) (`Focusable`, `EventEmitter<TextInputEvent>`, `Render`, custom `TextInputTextElement` `Element`, `.on_key_down`) and `HoverSet` updates don't dirty the parent automatically. Register each in `UtterApp::new` with `cx.observe` and retain or detach the subscription. Include new inputs in focus tracking for caret redraws.
+5. For shortcuts use `normalize_shortcut_key` and exclude Alt from Ctrl chords so AltGr still types (on macOS, allow Option-composed `key_char` input and follow Cmd line/doc navigation plus Option word navigation). Respect `has_blocking_modal()` (including in `can_submit()`) and wire dismissal into `close_top_overlay`. `Ctrl+1`–`Ctrl+9` / `Cmd+1`–`Cmd+9` jumps to open tabs, `Ctrl+Tab` / `Cmd+Shift+[` / `Cmd+Shift+]` cycles tabs, and `Ctrl+F` / `Cmd+F` focuses and selects the query even when Find is already open.
 
 ## Interface copy
 
@@ -61,8 +72,10 @@ The housekeeping timer handles focused caret updates, pending saves and real dea
 
 `cx.spawn` runs on the foreground executor. Keep HTTP and blocking work on `UtterApp.rt`; drain bounded channels on the UI side. Store or detach tasks. Across awaits keep weak handles, tolerate closed views and use the inner `cx` in updates. Never read or update the same entity from inside its update.
 
-## Paint pitfalls
+## GPUI and paint pitfalls
 
 - `canvas` is a leaf: layer it absolutely in a relative `div`. For drags register window capture during paint; end on loss of the pressed left button even outside bounds.
 - For an accent bar on a card, inset an absolute rounded bar inside a clipped relative card; escape tooltip clipping with `deferred(...).with_priority(1)`.
 - Scale fixed-size SVGs via transforms (`Icon::render_scaled`) to avoid atlas churn. Blink carets by overlay or alpha, never by changing layout text.
+- Frame pacing uses `window.on_next_frame` in [animations.rs](../src/ui/animations.rs), re-arming until the next deadline rather than unconditionally notifying on every display tick.
+- `use gpui::*;` exports a `test` macro that shadows Rust's `#[test]`. In files that glob-import `gpui`, use explicit imports inside `#[cfg(test)]` modules instead of `use super::*;`.

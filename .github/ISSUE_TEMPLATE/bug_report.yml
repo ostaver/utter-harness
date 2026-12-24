@@ -1,0 +1,109 @@
+name: Bug report
+description: Report a crash, visual glitch, provider bug, or unexpected behavior.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+        - **Security issue?** Do **not** post it here — use [GitHub Security Advisories](https://github.com/ostaver/utter-harness/security/advisories/new) instead.
+        - **Protect your privacy:** Never paste API keys, OAuth tokens, `.env` files, or private conversations.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I searched existing issues to make sure this is not a duplicate.
+          required: true
+        - label: I verified that no API keys, OAuth tokens, or sensitive personal data are included in this report.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Utter Harness is affected?
+      options:
+        - UI & Rendering
+        - Providers & Streaming
+        - Sign in with ChatGPT (OAuth)
+        - Agent Harness & Tools
+        - Web Search & Fetch
+        - Documents & Book Mode
+        - Storage, Import & Export
+        - Build & Packaging
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Release tag (e.g. `v0.3.0`) or git commit SHA if built from source.
+      placeholder: v0.3.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system & architecture
+      options:
+        - Windows (x86_64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux (Wayland)
+        - Linux (X11)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider mode
+      options:
+        - Sign in with ChatGPT
+        - API Key (OpenAI / Mistral / OpenRouter / Custom)
+        - Local (Ollama / loopback)
+        - Not applicable
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and concisely.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give the minimal steps needed to reproduce the issue.
+      placeholder: |
+        1. Open Utter Harness with...
+        2. Run / click...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Screenshots, error messages, or logs (optional)
+      description: Paste sanitized error text or attach screenshots. Mention display scaling, theme, or Contrast/Motion settings for UI bugs.
+    validations:
+      required: false
