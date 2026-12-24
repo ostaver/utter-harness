@@ -193,14 +193,20 @@ impl UtterApp {
             self.tool_schemas_for_protocol(protocol)
         };
         let mcp_snapshot = self.mcp_manager.status_snapshot();
+        let active_roots = self.permission_engine.roots().to_vec();
+        let local_harness_enabled = self.settings.harness_enabled;
         let session_manifest = crate::harness::SessionCapabilityManifest::from_runtime(
             harness_tools.as_deref(),
-            self.settings.harness_enabled,
+            local_harness_enabled,
             self.settings.harness_auto_approve,
-            self.permission_engine.roots(),
+            &active_roots,
             mcp_snapshot.clone(),
         );
         let shell_available = session_manifest.shell_available;
+        let read_skill_available = session_manifest
+            .exposed_tools
+            .iter()
+            .any(|t| t == "read_skill");
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&session_manifest.render_prompt_block());
         if harness_tools.is_some() {
@@ -213,9 +219,9 @@ impl UtterApp {
         let cache_key = self.settings.composer.predictions.then(|| chat_id.clone());
 
         rt.spawn(async move {
-            // Pull on-demand tool context (e.g. Aside CLI guide + live local probe)
-            // only when the user mentions it — assuming nothing about installed
-            // tools on unrelated turns and running any local probe off the UI thread.
+            // Progressive-disclosure skill metadata + on-demand context
+            // (matched SKILL.md bodies and live Aside CLI/MCP probe), run off
+            // the UI thread so GPUI stays responsive.
             let mut recent_user_texts: Vec<String> = chat_snapshot
                 .messages
                 .iter()
@@ -227,16 +233,21 @@ impl UtterApp {
             if !raw_user_query.trim().is_empty() {
                 recent_user_texts.push(raw_user_query.clone());
             }
-            if recent_user_texts
-                .iter()
-                .any(|t| crate::harness::on_demand::mentions_aside(t))
+            if local_harness_enabled
+                || recent_user_texts
+                    .iter()
+                    .any(|t| crate::harness::on_demand::mentions_aside(t))
             {
                 let mcp_for_probe = mcp_snapshot.clone();
+                let roots_for_probe = active_roots.clone();
                 if let Ok(Some(extra)) = tokio::task::spawn_blocking(move || {
                     let refs: Vec<&str> = recent_user_texts.iter().map(String::as_str).collect();
-                    crate::harness::on_demand::build_on_demand_context(
+                    crate::harness::on_demand::build_turn_dynamic_context(
                         &refs,
+                        local_harness_enabled,
                         shell_available,
+                        read_skill_available,
+                        &roots_for_probe,
                         &mcp_for_probe,
                     )
                 })

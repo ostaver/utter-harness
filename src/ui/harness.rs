@@ -2847,7 +2847,7 @@ where
 fn is_parallel_safe_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "web_search" | "web_fetch" | "read_file" | "list_dir" | "glob" | "grep"
+        "web_search" | "web_fetch" | "read_file" | "list_dir" | "glob" | "grep" | "read_skill"
     )
 }
 
@@ -3006,6 +3006,7 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
     let root = || Language::English.root_label().to_string();
     match tool {
         "read_file" => get("path").unwrap_or_default(),
+        "read_skill" => get("name").unwrap_or_else(|| "list".to_string()),
         "list_dir" => get("path").unwrap_or_else(root),
         "glob" => format!(
             "{} in {}",

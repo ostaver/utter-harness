@@ -9,6 +9,7 @@ pub mod permission;
 pub mod registry;
 pub mod runtime_context;
 pub mod shell;
+pub mod skills_discovery;
 pub mod web;
 
 #[allow(unused_imports)]

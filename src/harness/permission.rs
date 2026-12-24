@@ -978,6 +978,15 @@ impl PermissionEngine {
         if crate::harness::mcp::is_mcp_tool(tool) {
             return Some(tool.to_string());
         }
+        if tool == "read_skill" {
+            let name = match args.get("name") {
+                None | Some(serde_json::Value::Null) => "*".to_string(),
+                Some(serde_json::Value::String(s)) if s.trim().is_empty() => "*".to_string(),
+                Some(serde_json::Value::String(s)) if !s.contains('\0') => s.trim().to_string(),
+                Some(_) => return None,
+            };
+            return Some(name);
+        }
         if let Some(c) = canonical {
             return Some(c.to_string());
         }
@@ -1034,6 +1043,22 @@ impl PermissionEngine {
                 return true;
             }
             if crate::harness::mcp::is_mcp_tool(tool) {
+                return true;
+            }
+            if tool == "read_skill" {
+                match obj.get("name").cloned() {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(s)) if s.trim().is_empty() => {
+                        obj.remove("name");
+                    }
+                    Some(serde_json::Value::String(s)) if !s.contains('\0') => {
+                        obj.insert(
+                            "name".into(),
+                            serde_json::Value::String(s.trim().to_string()),
+                        );
+                    }
+                    Some(_) => return false,
+                }
                 return true;
             }
             if tool == "bash" {
@@ -1830,4 +1855,24 @@ fn mcp_tools_skip_local_path_escape_checks_and_honor_deny_ask_yolo() {
     assert_eq!(engine.decide("mcp__aside__read", &args), Decision::Allow);
     engine.add_session_rule(Rule::new("mcp__aside__read", "*", Effect::Deny));
     assert_eq!(engine.decide("mcp__aside__read", &args), Decision::Deny);
+}
+
+#[cfg(test)]
+#[test]
+fn read_skill_canonicalizes_and_honors_deny_ask_yolo() {
+    let mut engine = PermissionEngine::new(Vec::new(), Vec::new());
+    let mut args = serde_json::json!({"name": "  aside-browser  "});
+    assert!(engine.canonicalize_args("read_skill", &mut args));
+    assert_eq!(args["name"], "aside-browser");
+    assert!(engine.has_required_primary_arg("read_skill", &args));
+    assert_eq!(engine.decide("read_skill", &args), Decision::Ask);
+    engine.set_auto_approve(true);
+    assert_eq!(engine.decide("read_skill", &args), Decision::Allow);
+    engine.add_session_rule(Rule::new("read_skill", "aside*", Effect::Deny));
+    assert_eq!(engine.decide("read_skill", &args), Decision::Deny);
+
+    let mut list_args = serde_json::json!({});
+    assert!(engine.canonicalize_args("read_skill", &mut list_args));
+    assert!(engine.has_required_primary_arg("read_skill", &list_args));
+    assert_eq!(engine.decide("read_skill", &list_args), Decision::Allow);
 }

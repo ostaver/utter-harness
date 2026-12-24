@@ -233,6 +233,7 @@ pub fn default_registry() -> Registry {
     reg.register(Box::new(crate::harness::fs_write::EditTool));
     reg.register(Box::new(crate::harness::fs_write::WriteFileTool));
     reg.register(Box::new(crate::harness::shell::BashTool));
+    reg.register(Box::new(crate::harness::skills_discovery::ReadSkillTool));
     reg.register(Box::new(crate::harness::web::WebSearchTool));
     reg.register(Box::new(crate::harness::web::WebFetchTool));
     reg

@@ -129,8 +129,74 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Builds progressive-disclosure skill metadata and any on-demand context
+/// blocks triggered by the user's message(s). Returns `None` when no skills
+/// exist and no optional integration was mentioned (zero overhead).
+pub fn build_turn_dynamic_context(
+    user_texts: &[&str],
+    local_harness_enabled: bool,
+    shell_available: bool,
+    read_skill_available: bool,
+    active_roots: &[PathBuf],
+    mcp: &McpStatusSnapshot,
+) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+
+    let discovered_skills = if local_harness_enabled {
+        crate::harness::skills_discovery::discover_skills(active_roots)
+    } else {
+        Vec::new()
+    };
+
+    // 1. Lightweight skill metadata index (name + 1-line description), oh-my-pi style.
+    if read_skill_available && !discovered_skills.is_empty() {
+        let mut idx = String::from("<available_skills>\n");
+        idx.push_str("Discovered local SKILL.md packs (call `read_skill` with `name` to load full instructions on demand):\n");
+        for s in &discovered_skills {
+            if s.description.is_empty() {
+                idx.push_str(&format!("- {} [{}]\n", s.name, s.source));
+            } else {
+                idx.push_str(&format!("- {} [{}]: {}\n", s.name, s.source, s.description));
+            }
+        }
+        idx.push_str("</available_skills>");
+        sections.push(idx);
+    }
+
+    // 2. Pull full SKILL.md body on demand for any skill explicitly mentioned by the user (cap 2).
+    if !discovered_skills.is_empty() {
+        for skill in
+            crate::harness::skills_discovery::match_mentioned_skills(&discovered_skills, user_texts)
+                .into_iter()
+                .take(2)
+        {
+            if let Ok(body) = crate::harness::skills_discovery::load_skill_body(skill) {
+                sections.push(format!(
+                    "<on_demand_context topic=\"skill:{}\" path=\"{}\">\n{}\n</on_demand_context>",
+                    skill.name,
+                    skill.path.display(),
+                    body
+                ));
+            }
+        }
+    }
+
+    // 3. Live Aside CLI/app/MCP probe when the user explicitly mentions Aside.
+    if user_texts.iter().any(|t| mentions_aside(t)) {
+        let probe = probe_aside(shell_available, mcp);
+        sections.push(render_aside_context(&probe, shell_available));
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
 /// Builds any on-demand context blocks triggered by the user's message(s).
 /// Returns `None` when no optional integration was mentioned (zero overhead).
+#[cfg(test)]
 pub fn build_on_demand_context(
     user_texts: &[&str],
     shell_available: bool,
