@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 const GUIDE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_GUIDE_CHARS: usize = 3_000;
+const MAX_PROJECT_FILE_BYTES: usize = 16 * 1024;
+const MAX_PROJECT_FILE_CHARS: usize = 8_000;
+const MAX_PROJECT_CONTEXT_CHARS: usize = 16_000;
 
 /// Verified local probe result for the Aside CLI, desktop browser, and MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +145,14 @@ pub fn build_turn_dynamic_context(
 ) -> Option<String> {
     let mut sections: Vec<String> = Vec::new();
 
+    // 0. Workspace project context files (AGENTS.md / CLAUDE.md / RULES.md) from active trusted roots.
+    if local_harness_enabled
+        && !active_roots.is_empty()
+        && let Some(project_ctx) = load_workspace_project_context(active_roots)
+    {
+        sections.push(project_ctx);
+    }
+
     let discovered_skills = if local_harness_enabled {
         crate::harness::skills_discovery::discover_skills(active_roots)
     } else {
@@ -209,6 +220,72 @@ pub fn build_on_demand_context(
 
     let probe = probe_aside(shell_available, mcp);
     Some(render_aside_context(&probe, shell_available))
+}
+
+/// Loads bounded project instruction files (`AGENTS.md`, fallback `CLAUDE.md`,
+/// and `RULES.md`) from active trusted workspace roots, staying strictly inside
+/// verified roots.
+pub fn load_workspace_project_context(active_roots: &[PathBuf]) -> Option<String> {
+    use std::io::Read;
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+
+    for root in active_roots.iter().take(4) {
+        // Prefer AGENTS.md over CLAUDE.md within the same root to avoid duplicate instructions.
+        let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
+        let agents_md = root.join("AGENTS.md");
+        let claude_md = root.join("CLAUDE.md");
+        if agents_md.is_file() {
+            candidates.push(("project-instructions", agents_md));
+        } else if claude_md.is_file() {
+            candidates.push(("project-instructions", claude_md));
+        }
+        let rules_md = root.join("RULES.md");
+        if rules_md.is_file() {
+            candidates.push(("sticky-rules", rules_md));
+        }
+
+        for (kind, path) in candidates {
+            if total_chars >= MAX_PROJECT_CONTEXT_CHARS {
+                break;
+            }
+            let Ok(verified) =
+                crate::harness::permission::verify_existing_path_within_roots(&path, active_roots)
+            else {
+                continue;
+            };
+            let Ok(file) = std::fs::File::open(&verified) else {
+                continue;
+            };
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_PROJECT_FILE_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let remaining = MAX_PROJECT_CONTEXT_CHARS.saturating_sub(total_chars);
+            let cap = remaining.min(MAX_PROJECT_FILE_CHARS);
+            let content = truncate_output(trimmed, cap);
+            total_chars += content.chars().count();
+            blocks.push(format!("### {} ({kind})\n{}", verified.display(), content));
+        }
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<project_context>\nWorkspace instruction files discovered in active trusted folder(s):\n\n{}\n</project_context>",
+        blocks.join("\n\n")
+    ))
 }
 
 /// Probes the local host for the Aside CLI, desktop browser, and MCP status.
@@ -521,5 +598,32 @@ mod tests {
         assert!(rendered.contains("not found on PATH or standard install locations"));
         assert!(rendered.contains("Settings → Developers"));
         assert!(rendered.contains("do NOT silently launch the raw Aside browser executable"));
+    }
+
+    #[test]
+    fn load_workspace_project_context_prefers_agents_over_claude_and_includes_rules() {
+        let base = std::env::temp_dir().join(format!(
+            "utter-project-ctx-test-{}",
+            crate::harness::test_unique_id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let canonical = dunce::canonicalize(&base).unwrap();
+        std::fs::write(
+            canonical.join("AGENTS.md"),
+            "# Agents\nFollow workspace rules.",
+        )
+        .unwrap();
+        std::fs::write(canonical.join("CLAUDE.md"), "# Claude\nShould be skipped.").unwrap();
+        std::fs::write(canonical.join("RULES.md"), "Always run cargo test.").unwrap();
+
+        let rendered = load_workspace_project_context(std::slice::from_ref(&canonical))
+            .expect("project context");
+        assert!(rendered.contains("<project_context>"));
+        assert!(rendered.contains("Follow workspace rules."));
+        assert!(!rendered.contains("Should be skipped."));
+        assert!(rendered.contains("Always run cargo test."));
+        assert!(rendered.contains("(sticky-rules)"));
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }
