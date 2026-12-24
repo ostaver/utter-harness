@@ -318,6 +318,14 @@ impl SessionCapabilityManifest {
                     McpServerLifecycle::Error { message, .. } => format!("error: {message}"),
                 };
                 out.push_str(&format!("  - {}: {state}\n", srv.name));
+                if matches!(srv.lifecycle, McpServerLifecycle::ToolsVerified { .. })
+                    && let Some(ref instr) = srv.instructions
+                {
+                    let compact = instr.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                    if !compact.is_empty() {
+                        out.push_str(&format!("    instructions: {compact}\n"));
+                    }
+                }
             }
         }
 
@@ -542,6 +550,7 @@ mod tests {
                     lifecycle: McpServerLifecycle::ConfiguredNotStarted {
                         reason: "Agent Harness is off".into(),
                     },
+                    instructions: None,
                 },
                 McpServerStatus {
                     name: "beta".into(),
@@ -549,6 +558,7 @@ mod tests {
                     args: vec![],
                     enabled: true,
                     lifecycle: McpServerLifecycle::StartedUnverified,
+                    instructions: None,
                 },
                 McpServerStatus {
                     name: "aside".into(),
@@ -564,6 +574,9 @@ mod tests {
                             input_schema: json!({"type": "object"}),
                         }],
                     },
+                    instructions: Some(
+                        "Use mcp__aside__search for signed-in browser lookups.".into(),
+                    ),
                 },
                 McpServerStatus {
                     name: "broken".into(),
@@ -574,6 +587,7 @@ mod tests {
                         kind: McpErrorKind::MissingExecutable,
                         message: "executable not found: /missing/bin".into(),
                     },
+                    instructions: None,
                 },
             ],
         };
@@ -603,6 +617,10 @@ mod tests {
         assert!(rendered.contains("alpha: configured, not started (Agent Harness is off)"));
         assert!(rendered.contains("beta: started (tools not yet verified)"));
         assert!(rendered.contains("aside: started, tools verified: mcp__aside__search"));
+        assert!(
+            rendered
+                .contains("instructions: Use mcp__aside__search for signed-in browser lookups.")
+        );
         assert!(rendered.contains("broken: error: executable not found: /missing/bin"));
         assert!(rendered.contains(
             "Treat MCP states (`requested`, `configured`, `started`, `tools verified`) separately"

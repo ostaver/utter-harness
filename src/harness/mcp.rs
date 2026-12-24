@@ -28,11 +28,24 @@ const MAX_STDERR_BYTES: usize = 32 * 1024;
 const MAX_TOOL_OUTPUT_CHARS: usize = 24_000;
 const MAX_LIST_PAGES: usize = 20;
 const MAX_TOOLS_PER_SERVER: usize = 256;
+const MAX_SERVER_INSTRUCTIONS_CHARS: usize = 2_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Returns true for wire-format MCP tool names (`mcp__<server>__<tool>`).
 pub fn is_mcp_tool(name: &str) -> bool {
     name.starts_with("mcp__")
+}
+
+/// Extracts and bounds the optional `instructions` string from an MCP `initialize` result.
+pub fn extract_server_instructions(init_result: &Value) -> Option<String> {
+    let raw = init_result
+        .get("instructions")
+        .and_then(Value::as_str)?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(truncate_output(raw, MAX_SERVER_INSTRUCTIONS_CHARS))
 }
 
 /// Top-level `mcp.json` document matching the standard MCP host schema.
@@ -64,10 +77,21 @@ pub struct McpServerConfig {
     pub cwd: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Whether to inject the server's `initialize.instructions` into `<session_context>` (default `true`).
+    #[serde(
+        default = "default_enabled",
+        rename = "instructions",
+        skip_serializing_if = "is_true"
+    )]
+    pub include_instructions: bool,
 }
 
 fn default_enabled() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 impl fmt::Debug for McpServerConfig {
@@ -84,6 +108,7 @@ impl fmt::Debug for McpServerConfig {
             .field("env", &redacted_env)
             .field("cwd", &self.cwd)
             .field("enabled", &self.enabled)
+            .field("include_instructions", &self.include_instructions)
             .finish()
     }
 }
@@ -147,6 +172,8 @@ pub struct McpServerStatus {
     pub args: Vec<String>,
     pub enabled: bool,
     pub lifecycle: McpServerLifecycle,
+    /// Optional server-provided usage instructions from MCP `initialize` (truncated).
+    pub instructions: Option<String>,
 }
 
 impl McpServerStatus {
@@ -845,6 +872,7 @@ impl McpManager {
                                 args: srv.args,
                                 enabled: srv.enabled,
                                 lifecycle: McpServerLifecycle::ConfiguredNotStarted { reason },
+                                instructions: None,
                             },
                         );
                     }
@@ -896,6 +924,7 @@ impl McpManager {
                                     lifecycle: McpServerLifecycle::ConfiguredNotStarted {
                                         reason: "disabled in mcp.json".to_string(),
                                     },
+                                    instructions: None,
                                 },
                             );
                         } else {
@@ -907,6 +936,7 @@ impl McpManager {
                                     args: srv.args.clone(),
                                     enabled: true,
                                     lifecycle: McpServerLifecycle::Starting,
+                                    instructions: None,
                                 },
                             );
                             list.push((name, srv));
@@ -940,62 +970,71 @@ impl McpManager {
                 }
             };
 
+            let include_instructions = cfg.include_instructions;
             let srv_init = server.clone();
             let init_join = tokio::task::spawn_blocking(move || {
                 let mut client = srv_init.client.lock().unwrap_or_else(|e| e.into_inner());
                 client.initialize()
             });
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, init_join).await {
-                Ok(Ok(Ok(_))) => {
-                    self.set_server_lifecycle(
-                        reload_gen,
-                        &name,
-                        McpServerLifecycle::StartedUnverified,
-                    );
-                }
-                Ok(Ok(Err(e))) => {
-                    let detail =
-                        append_stderr(format!("initialize failed: {e}"), &server.stderr_snippet());
-                    server.kill_now();
-                    self.set_server_lifecycle(
-                        reload_gen,
-                        &name,
-                        McpServerLifecycle::Error {
-                            kind: McpErrorKind::StartupFailed,
-                            message: detail,
-                        },
-                    );
-                    continue;
-                }
-                Ok(Err(_)) => {
-                    server.kill_now();
-                    self.set_server_lifecycle(
-                        reload_gen,
-                        &name,
-                        McpServerLifecycle::Error {
-                            kind: McpErrorKind::StartupFailed,
-                            message: "initialize worker panicked".to_string(),
-                        },
-                    );
-                    continue;
-                }
-                Err(_) => {
-                    let detail = append_stderr(
-                        "initialize timed out after 15s".to_string(),
-                        &server.stderr_snippet(),
-                    );
-                    server.kill_now();
-                    self.set_server_lifecycle(
-                        reload_gen,
-                        &name,
-                        McpServerLifecycle::Error {
-                            kind: McpErrorKind::StartupFailed,
-                            message: detail,
-                        },
-                    );
-                    continue;
-                }
-            }
+            let init_instructions: Option<String> =
+                match tokio::time::timeout(HANDSHAKE_TIMEOUT, init_join).await {
+                    Ok(Ok(Ok(init_result))) => {
+                        self.set_server_lifecycle(
+                            reload_gen,
+                            &name,
+                            McpServerLifecycle::StartedUnverified,
+                        );
+                        if include_instructions {
+                            extract_server_instructions(&init_result)
+                        } else {
+                            None
+                        }
+                    }
+                    Ok(Ok(Err(e))) => {
+                        let detail = append_stderr(
+                            format!("initialize failed: {e}"),
+                            &server.stderr_snippet(),
+                        );
+                        server.kill_now();
+                        self.set_server_lifecycle(
+                            reload_gen,
+                            &name,
+                            McpServerLifecycle::Error {
+                                kind: McpErrorKind::StartupFailed,
+                                message: detail,
+                            },
+                        );
+                        continue;
+                    }
+                    Ok(Err(_)) => {
+                        server.kill_now();
+                        self.set_server_lifecycle(
+                            reload_gen,
+                            &name,
+                            McpServerLifecycle::Error {
+                                kind: McpErrorKind::StartupFailed,
+                                message: "initialize worker panicked".to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        let detail = append_stderr(
+                            "initialize timed out after 15s".to_string(),
+                            &server.stderr_snippet(),
+                        );
+                        server.kill_now();
+                        self.set_server_lifecycle(
+                            reload_gen,
+                            &name,
+                            McpServerLifecycle::Error {
+                                kind: McpErrorKind::StartupFailed,
+                                message: detail,
+                            },
+                        );
+                        continue;
+                    }
+                };
 
             let srv_list = server.clone();
             let name_for_list = name.clone();
@@ -1022,6 +1061,7 @@ impl McpManager {
                     inner.running.insert(name.clone(), server);
                     if let Some(st) = inner.servers.get_mut(&name) {
                         st.lifecycle = McpServerLifecycle::ToolsVerified { tools };
+                        st.instructions = init_instructions;
                     }
                 }
                 Ok(Ok((Err(e), _))) => {
@@ -1276,6 +1316,7 @@ mod tests {
             env: BTreeMap::new(),
             cwd: None,
             enabled: true,
+            include_instructions: true,
         };
         upsert_mcp_server_config(&path, "other", existing.clone()).unwrap();
 
@@ -1285,6 +1326,7 @@ mod tests {
             env: BTreeMap::new(),
             cwd: None,
             enabled: true,
+            include_instructions: true,
         };
         upsert_mcp_server_config(&path, "aside", aside.clone()).unwrap();
 
@@ -1313,6 +1355,7 @@ mod tests {
             env,
             cwd: None,
             enabled: true,
+            include_instructions: true,
         };
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains("ASIDE_TOKEN"));
@@ -1354,7 +1397,7 @@ mod tests {
         let server_stdout = concat!(
             "aside mcp starting on stdio...\n",
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\"}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"instructions\":\"Use aside search before creating duplicate notes.\"}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\",\"description\":\"Search saved notes\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}}],\"nextCursor\":\"p2\"}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"save\",\"description\":\"Save a note\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}}]}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Found 1 note\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"aside://note/1\",\"text\":\"Hello\"}}],\"isError\":false}}\n",
@@ -1366,6 +1409,10 @@ mod tests {
 
         let init = client.initialize().unwrap();
         assert_eq!(init["protocolVersion"], "2024-11-05");
+        assert_eq!(
+            extract_server_instructions(&init).as_deref(),
+            Some("Use aside search before creating duplicate notes.")
+        );
 
         let mut used = HashSet::new();
         let tools = client.list_tools("aside", &mut used).unwrap();
@@ -1417,6 +1464,7 @@ mod tests {
                 env: BTreeMap::new(),
                 cwd: None,
                 enabled: true,
+                include_instructions: true,
             },
         )
         .unwrap();
