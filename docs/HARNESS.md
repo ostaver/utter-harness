@@ -4,7 +4,7 @@
 
 ## Verified session context
 
-On every turn, [runtime_context.rs](../src/harness/runtime_context.rs) injects a compact `<session_context>` manifest built strictly from live runtime state: verified OS, version (or `unknown`), architecture, exposed shell (only when `bash` is enabled), active trusted workspace roots, exact exposed wire tools, observation limits (explicitly stating when no screen capture or GUI automation tool is exposed, and that shell exit code `0` does not verify visible GUI results), permission mode, and live MCP server states. Statements are scoped to the current session rather than assumed from earlier turns.
+On every turn, [runtime_context.rs](../src/harness/runtime_context.rs) injects a compact `<session_context>` manifest built strictly from live runtime state: verified OS, version (or `unknown`), architecture, exposed shell (only when `bash` is enabled), active trusted workspace roots, exact exposed wire tools, observation limits (explicitly stating when no screen capture or GUI automation tool is exposed, and that shell exit code `0` does not verify visible GUI results), OS-specific local desktop app discovery and detached launch guidance when `bash` is enabled (plus a rule against guessing website URLs for named apps), permission mode, and live MCP server states. Statements are scoped to the current session rather than assumed from earlier turns.
 
 ## One assistant turn
 

@@ -261,6 +261,9 @@ impl SessionCapabilityManifest {
         out.push_str(&format!("- Permissions: {approval_mode}\n"));
         if self.shell_available {
             out.push_str("- Shell boundary: `bash` runs as the local OS user with `cwd` confined to trusted folders (not an OS sandbox). It can launch local commands permitted on this OS, but exit code 0 only confirms process exit — NOT what visibly appeared on screen or whether a GUI window opened.\n");
+            if let Some(app_guidance) = local_app_guidance(&self.env.os) {
+                out.push_str(&format!("- Local desktop apps: {app_guidance}\n"));
+            }
         } else {
             out.push_str("- Shell boundary: No shell or local command-execution tool is exposed in this session. Do not claim you can execute local commands.\n");
         }
@@ -320,6 +323,7 @@ impl SessionCapabilityManifest {
 
         out.push_str("\nCapability & reporting rules:\n");
         out.push_str("- Check the exposed tools and OS above before claiming an action is impossible; use an exposed tool when permitted rather than guessing.\n");
+        out.push_str("- Never guess or fabricate a website URL (such as `https://<name>.com`) when the user refers to an app or browser by name without giving a URL; verify whether it is a locally installed app first (if `bash` is exposed) or ask the user to clarify.\n");
         out.push_str("- Never fabricate tools, paths, OS facts, or capabilities, and never imply unrestricted computer control merely because a shell tool exists.\n");
         out.push_str("- Report tool results accurately (including exit codes where relevant) and distinguish command execution from visual/GUI confirmation; do not claim a file visibly opened, a UI changed, or a host setting took effect without direct evidence.\n");
         out.push_str("- Treat MCP states (`requested`, `configured`, `started`, `tools verified`) separately; never report a server as active or its tools as available until confirmed above.\n");
@@ -331,6 +335,21 @@ impl SessionCapabilityManifest {
 
 fn yn(v: bool) -> &'static str {
     if v { "yes" } else { "no" }
+}
+
+fn local_app_guidance(os: &str) -> Option<&'static str> {
+    match os {
+        "Windows" => Some(
+            "When asked to open or check a desktop app or browser by name (even an unfamiliar one), inspect locally installed apps first via `bash` (`Get-StartApps` or Start Menu shortcuts in `$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs` and `$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs`) before asking what it is or assuming it is a website. Because `bash` terminates direct child processes on exit, launch found apps through the Windows shell (`Start-Process \"shell:AppsFolder\\<AppID>\"` from `Get-StartApps`, or `explorer.exe \"<path>\"`) rather than invoking an `.exe` directly.",
+        ),
+        "macOS" => Some(
+            "When asked to open or check a desktop app or browser by name (even an unfamiliar one), inspect locally installed apps first via `bash` (`/Applications`, `/System/Applications`, `~/Applications`, or `mdfind \"kMDItemKind == 'Application'\"`) before asking what it is or assuming it is a website. Launch found apps with `open -a \"<App>\"` so LaunchServices hosts the app outside the shell's process group.",
+        ),
+        "Linux" => Some(
+            "When asked to open or check a desktop app or browser by name (even an unfamiliar one), inspect locally installed apps first via `bash` (`.desktop` files in `/usr/share/applications`, `/usr/local/share/applications`, and `~/.local/share/applications`, or `command -v`) before asking what it is or assuming it is a website. Because `bash` kills its process group on exit, launch GUI apps detached in a new session (e.g. `setsid -f ... >/dev/null 2>&1`).",
+        ),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +406,61 @@ mod tests {
             "Check the exposed tools and OS above before claiming an action is impossible"
         ));
         assert!(rendered.contains("distinguish command execution from visual/GUI confirmation"));
+        assert!(rendered.contains("Local desktop apps:"));
+        assert!(rendered.contains("open -a"));
+        assert!(rendered.contains("Never guess or fabricate a website URL"));
+    }
+
+    #[test]
+    fn windows_and_linux_with_shell_include_os_specific_local_app_guidance() {
+        let win = SessionCapabilityManifest {
+            env: EnvironmentFacts {
+                os: "Windows".to_string(),
+                os_version: Some("10.0.26200".to_string()),
+                arch: "x86_64".to_string(),
+                shell: Some("Windows PowerShell".to_string()),
+                workspace_roots: vec!["C:\\Work".to_string()],
+                default_cwd: Some("C:\\Work".to_string()),
+            },
+            exposed_tools: vec!["bash".into()],
+            local_harness_enabled: true,
+            yolo_auto_approve: true,
+            shell_available: true,
+            file_read_available: false,
+            file_write_available: false,
+            web_available: false,
+            gui_screen_tools: Vec::new(),
+            mcp_management_exposed: false,
+            mcp: sample_mcp_empty(),
+        }
+        .render_prompt_block();
+        assert!(win.contains("Get-StartApps"));
+        assert!(win.contains("shell:AppsFolder\\<AppID>"));
+        assert!(win.contains("Never guess or fabricate a website URL"));
+
+        let linux = SessionCapabilityManifest {
+            env: EnvironmentFacts {
+                os: "Linux".to_string(),
+                os_version: Some("Ubuntu 24.04".to_string()),
+                arch: "x86_64".to_string(),
+                shell: Some("/bin/sh".to_string()),
+                workspace_roots: vec!["/home/user/work".to_string()],
+                default_cwd: Some("/home/user/work".to_string()),
+            },
+            exposed_tools: vec!["bash".into()],
+            local_harness_enabled: true,
+            yolo_auto_approve: true,
+            shell_available: true,
+            file_read_available: false,
+            file_write_available: false,
+            web_available: false,
+            gui_screen_tools: Vec::new(),
+            mcp_management_exposed: false,
+            mcp: sample_mcp_empty(),
+        }
+        .render_prompt_block();
+        assert!(linux.contains("/usr/share/applications"));
+        assert!(linux.contains("setsid -f"));
     }
 
     #[test]
@@ -419,6 +493,8 @@ mod tests {
         assert!(rendered.contains(
             "No shell or local command-execution tool is exposed in this session. Do not claim you can execute local commands."
         ));
+        assert!(!rendered.contains("Local desktop apps:"));
+        assert!(rendered.contains("Never guess or fabricate a website URL"));
     }
 
     #[test]
