@@ -607,6 +607,7 @@ pub struct UtterApp {
 
     // Harness (agent tools) state
     pub permission_engine: crate::harness::PermissionEngine,
+    pub mcp_manager: Arc<crate::harness::McpManager>,
     pub pending_approval: Option<PendingApproval>,
     pub last_focused_approval_id: Option<String>,
 
@@ -1147,6 +1148,14 @@ impl UtterApp {
         .detach();
 
         let permission_engine = persisted.settings.permission_engine();
+        let mcp_manager = Arc::new(crate::harness::McpManager::new(
+            crate::storage::mcp_config_path(),
+        ));
+        mcp_manager.load_config_only(if persisted.settings.harness_enabled {
+            "starting…"
+        } else {
+            "Agent Harness is off"
+        });
         let sidebar_anim = if persisted.sidebar_collapsed {
             0.0
         } else {
@@ -1278,6 +1287,7 @@ impl UtterApp {
             expanded_compaction: HashSet::new(),
             expanded_tools: HashSet::new(),
             permission_engine,
+            mcp_manager,
             pending_approval: None,
             last_focused_approval_id: None,
             messages_scroll: ListState::new(0, ListAlignment::Top, px(400.0)),
@@ -1306,6 +1316,9 @@ impl UtterApp {
         }
         app.restore_prediction();
         app.refresh_models(cx);
+        if app.settings.harness_enabled {
+            app.reload_mcp_servers(cx);
+        }
         app
     }
 
@@ -4300,6 +4313,7 @@ impl Drop for UtterApp {
         self.cancel_prediction();
         self.composer_session.cancel_batch();
         self.cancel_all_runs();
+        self.mcp_manager.shutdown_all();
         super::markdown::cleanup_previews();
         self.shutdown_reporter.set_language(self.settings.language);
         // Always flush synchronously on exit so no in-flight async save is lost.

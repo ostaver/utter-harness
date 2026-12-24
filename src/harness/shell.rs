@@ -501,11 +501,44 @@ fn unix_shell_path() -> &'static str {
     }
 }
 
+/// Environment variables stripped from spawned child processes (shell commands
+/// and stdio MCP servers) so Utter provider/search credentials never leak.
+pub(crate) const STRIPPED_CHILD_ENV_VARS: &[&str] = &[
+    "API_KEY",
+    "ABL_API_KEY",
+    "SUBQ_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "TAVILY_API_KEY",
+    "BRAVE_API_KEY",
+    "EXA_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "KAGI_API_KEY",
+    "JINA_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "OLLAMA_API_KEY",
+    "UTTER_ENV_FILE",
+];
+
+/// Verified shell executable description for the current OS runtime.
+pub(crate) fn current_shell_description() -> String {
+    #[cfg(windows)]
+    {
+        format!("Windows PowerShell ({})", powershell_path())
+    }
+    #[cfg(not(windows))]
+    {
+        unix_shell_path().to_string()
+    }
+}
+
 /// Appends standard macOS developer tool directories that are absent when a
 /// `.app` bundle launches from Finder/Spotlight (`/usr/bin:/bin:/usr/sbin:/sbin`),
 /// preserving existing entries and never prepending ahead of system directories.
 #[cfg(any(target_os = "macos", test))]
-fn augment_macos_path(
+pub(crate) fn augment_macos_path(
     current: Option<&std::ffi::OsStr>,
     home: Option<&std::path::Path>,
     dir_exists: impl Fn(&std::path::Path) -> bool,
@@ -540,24 +573,7 @@ fn augment_macos_path(
 
 fn isolated_command(command: &str) -> std::process::Command {
     let mut child = build_command(command);
-    for key in [
-        "API_KEY",
-        "ABL_API_KEY",
-        "SUBQ_API_KEY",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "TAVILY_API_KEY",
-        "BRAVE_API_KEY",
-        "EXA_API_KEY",
-        "PERPLEXITY_API_KEY",
-        "KAGI_API_KEY",
-        "JINA_API_KEY",
-        "FIRECRAWL_API_KEY",
-        "OLLAMA_API_KEY",
-        "UTTER_ENV_FILE",
-    ] {
+    for key in STRIPPED_CHILD_ENV_VARS {
         child.env_remove(key);
     }
     #[cfg(target_os = "macos")]

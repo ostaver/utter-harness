@@ -312,6 +312,15 @@ labels! {
     toast_folder_added => "toast.folder_added", "Trusted folder added";
     toast_folder_removed => "toast.folder_removed", "Trusted folder removed";
     settings_saved_rules => "settings.saved_rules", "Saved tool rules";
+    settings_mcp_servers => "settings.mcp.servers", "MCP servers";
+    settings_mcp_hint => "settings.mcp.hint", "Configure stdio MCP servers under \"mcpServers\" in mcp.json, then reload. Servers run only while agent tools are enabled.";
+    settings_mcp_open_config => "settings.mcp.open_config", "Open mcp.json";
+    settings_mcp_reload => "settings.mcp.reload", "Reload";
+    settings_mcp_empty => "settings.mcp.empty", "No MCP servers configured.";
+    mcp_status_not_started => "mcp.status.not_started", "Not started";
+    mcp_status_starting => "mcp.status.starting", "Starting…";
+    mcp_status_started => "mcp.status.started", "Started";
+    mcp_status_error => "mcp.status.error", "Error";
     harness_cancelled => "harness.cancelled", "cancelled";
     harness_revert => "harness.revert", "Revert";
     harness_restored => "harness.restored", "Restored";
@@ -1045,6 +1054,19 @@ impl Language {
             "Could not restore backup: {reason}",
             reason
         )
+    }
+
+    pub fn toast_mcp_config_open_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.mcp_config_open_failed",
+            "Could not open mcp.json: {reason}",
+            reason
+        )
+    }
+
+    pub fn mcp_status_verified(self, count: usize) -> String {
+        phrase!(self, "mcp.status.verified", "Verified ({count})", count)
     }
 
     pub fn toast_backup_restored(self, name: &str) -> String {

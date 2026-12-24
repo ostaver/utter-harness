@@ -66,7 +66,55 @@ impl UtterApp {
     pub fn toggle_harness(&mut self, cx: &mut Context<Self>) {
         self.settings.harness_enabled = !self.settings.harness_enabled;
         self.schedule_persist();
+        self.reload_mcp_servers(cx);
         cx.notify();
+    }
+
+    /// Reloads `<data_dir>/mcp.json` and starts enabled stdio MCP servers off-thread
+    /// when Agent Harness is enabled (or stops running servers when disabled).
+    pub fn reload_mcp_servers(&mut self, cx: &mut Context<Self>) {
+        let mcp = self.mcp_manager.clone();
+        let start_enabled = self.settings.harness_enabled;
+        let rt = self.rt.clone();
+        let (tx, rx) = flume::bounded(1);
+        rt.spawn(async move {
+            mcp.reload_and_start(start_enabled).await;
+            let _ = tx.send(());
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = rx.recv_async().await;
+            let _ = this.update(cx, |_this, cx| {
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ensures `<data_dir>/mcp.json` exists (without overwriting any existing file)
+    /// and opens it in the OS default editor.
+    pub fn open_mcp_config(&mut self, cx: &mut Context<Self>) {
+        let path = self.mcp_manager.config_path();
+        if let Err(err) = crate::harness::mcp::ensure_starter_mcp_config(&path) {
+            let msg = self
+                .settings
+                .language
+                .toast_mcp_config_open_failed(&err.to_string());
+            self.show_toast(msg, None, cx);
+            return;
+        }
+        if let Err(err) = open::that_detached(&path) {
+            let msg = self
+                .settings
+                .language
+                .toast_mcp_config_open_failed(&err.to_string());
+            self.show_toast(msg, None, cx);
+        } else {
+            // Refresh config_exists flag without disrupting running servers if untouched.
+            if !self.settings.harness_enabled {
+                self.mcp_manager.load_config_only("Agent Harness is off");
+                cx.notify();
+            }
+        }
     }
 
     pub fn harness_add_folder(&mut self, cx: &mut Context<Self>) {
@@ -449,6 +497,9 @@ impl UtterApp {
                 local
             }
         });
+        if local {
+            schemas.extend(self.mcp_manager.verified_tool_schemas());
+        }
         if native_search {
             schemas.push(json!({ "type": "web_search" }));
         }
@@ -560,6 +611,13 @@ impl UtterApp {
                 }
             }
             let registry = shared_default_registry().clone();
+            let mcp_manager = this
+                .update(cx, |this, _| this.mcp_manager.clone())
+                .unwrap_or_else(|_| {
+                    std::sync::Arc::new(crate::harness::McpManager::new(
+                        crate::storage::mcp_config_path(),
+                    ))
+                });
             let mut idx = 0usize;
             while idx < calls.len() {
                 // Fast path: execute contiguous auto-allowed read-only / web calls
@@ -770,7 +828,9 @@ impl UtterApp {
                 if !alive {
                     return;
                 }
-                let tool_exists = registry.get(&call.name).is_some();
+                let is_mcp_call = crate::harness::is_mcp_tool(&call.name);
+                let tool_exists = registry.get(&call.name).is_some()
+                    || (is_mcp_call && mcp_manager.resolve_tool(&call.name).is_some());
                 let parse_res = serde_json::from_str::<Value>(&call.arguments);
                 let (parsed, json_invalid) = match parse_res {
                     Ok(v) if v.is_object() => (v, false),
@@ -1050,19 +1110,36 @@ impl UtterApp {
                             };
                             let tool_name = call.name.clone();
                             let args_run = revalidated_args.1;
-                            let registry = registry.clone();
-                            let handle = rt.spawn_blocking(move || match registry.get(&tool_name) {
-                                Some(tool) => tool.execute(&args_run, &ctx),
-                                None => Ok(crate::harness::ToolResult::err(format!(
-                                    "unknown tool: {tool_name}"
-                                ))),
-                            });
-                            match handle.await {
-                                Ok(Ok(res)) => res,
-                                Ok(Err(e)) => {
-                                    crate::harness::ToolResult::err(format!("tool failed: {e}"))
+                            if is_mcp_call {
+                                let mcp = mcp_manager.clone();
+                                let cancel_mcp = cancel.clone();
+                                let deadline_mcp = ctx.deadline;
+                                let (tx, rx) = flume::bounded(1);
+                                rt.spawn(async move {
+                                    let res = mcp
+                                        .call_tool(&tool_name, args_run, cancel_mcp, deadline_mcp)
+                                        .await;
+                                    let _ = tx.send(res);
+                                });
+                                rx.recv_async()
+                                    .await
+                                    .unwrap_or_else(|_| crate::harness::ToolResult::err("MCP tool task ended unexpectedly"))
+                            } else {
+                                let registry = registry.clone();
+                                let handle =
+                                    rt.spawn_blocking(move || match registry.get(&tool_name) {
+                                        Some(tool) => tool.execute(&args_run, &ctx),
+                                        None => Ok(crate::harness::ToolResult::err(format!(
+                                            "unknown tool: {tool_name}"
+                                        ))),
+                                    });
+                                match handle.await {
+                                    Ok(Ok(res)) => res,
+                                    Ok(Err(e)) => {
+                                        crate::harness::ToolResult::err(format!("tool failed: {e}"))
+                                    }
+                                    Err(_) => crate::harness::ToolResult::err("tool task panicked"),
                                 }
-                                Err(_) => crate::harness::ToolResult::err("tool task panicked"),
                             }
                         }
                     }
@@ -2477,6 +2554,245 @@ impl UtterApp {
             }
         }
 
+        // MCP servers (always visible so users can locate mcp.json and verify status).
+        let mcp_snapshot = self.mcp_manager.status_snapshot();
+        let hp_mcp_open = self.hover_p("set:mcp-open", HOVER_CONTROL, cx);
+        let hp_mcp_reload = self.hover_p("set:mcp-reload", HOVER_CONTROL, cx);
+        let mcp_path_str = mcp_snapshot.config_path.to_string_lossy().into_owned();
+
+        let mut mcp_box = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted)
+                            .child(text.settings_mcp_servers().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("mcp-open-config")
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .when(theme.contrast, |el| {
+                                        el.border(px(1.5)).border_color(hover_mix(
+                                            theme.line,
+                                            theme.accent,
+                                            hp_mcp_open * 0.5,
+                                        ))
+                                    })
+                                    .bg(hover_mix(theme.bg, theme.surface_2, hp_mcp_open))
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("set:mcp-open", *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_mcp_config(cx);
+                                        }),
+                                    )
+                                    .child(text.settings_mcp_open_config().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("mcp-reload-servers")
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent_ink)
+                                    .when(theme.contrast, |el| {
+                                        el.border(px(1.5)).border_color(hover_mix(
+                                            theme.line,
+                                            theme.accent,
+                                            hp_mcp_reload * 0.7,
+                                        ))
+                                    })
+                                    .bg(hover_mix(theme.bg, theme.accent_soft, hp_mcp_reload))
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("set:mcp-reload", *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.reload_mcp_servers(cx);
+                                        }),
+                                    )
+                                    .child(text.settings_mcp_reload().to_string()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(text.settings_mcp_hint().to_string()),
+            )
+            .child(
+                div()
+                    .rounded(px(6.0))
+                    .bg(theme.code_bg)
+                    .px_2()
+                    .py_1()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(mcp_path_str),
+            );
+
+        if let Some(ref cfg_err) = mcp_snapshot.config_error {
+            mcp_box = mcp_box.child(
+                div()
+                    .rounded(px(6.0))
+                    .bg(with_alpha(theme.danger, 0.1))
+                    .px_2p5()
+                    .py_1p5()
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .child(cfg_err.message.clone()),
+            );
+        } else if mcp_snapshot.servers.is_empty() {
+            mcp_box = mcp_box.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(text.settings_mcp_empty().to_string()),
+            );
+        } else {
+            let mut srv_list = div().flex().flex_col().gap_1();
+            for srv in &mcp_snapshot.servers {
+                let (badge_label, badge_bg, badge_fg, detail): (
+                    String,
+                    Rgba,
+                    Rgba,
+                    Option<String>,
+                ) = match &srv.lifecycle {
+                    crate::harness::McpServerLifecycle::ToolsVerified { tools } => (
+                        text.mcp_status_verified(tools.len()),
+                        theme.accent_soft,
+                        theme.accent_ink,
+                        None,
+                    ),
+                    crate::harness::McpServerLifecycle::StartedUnverified => (
+                        text.mcp_status_started().to_string(),
+                        theme.surface_2,
+                        theme.fg,
+                        None,
+                    ),
+                    crate::harness::McpServerLifecycle::Starting => (
+                        text.mcp_status_starting().to_string(),
+                        theme.surface_2,
+                        theme.muted,
+                        None,
+                    ),
+                    crate::harness::McpServerLifecycle::ConfiguredNotStarted { reason } => (
+                        text.mcp_status_not_started().to_string(),
+                        theme.surface_2,
+                        theme.muted,
+                        Some(reason.clone()),
+                    ),
+                    crate::harness::McpServerLifecycle::Error { message, .. } => (
+                        text.mcp_status_error().to_string(),
+                        with_alpha(theme.danger, 0.14).into(),
+                        theme.danger,
+                        Some(message.clone()),
+                    ),
+                };
+                let cmd_summary = if srv.args.is_empty() {
+                    srv.command.clone()
+                } else {
+                    format!("{} {}", srv.command, srv.args.join(" "))
+                };
+                let is_err = matches!(
+                    srv.lifecycle,
+                    crate::harness::McpServerLifecycle::Error { .. }
+                );
+                srv_list = srv_list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .rounded(px(7.0))
+                        .bg(theme.bg)
+                        .when(theme.contrast, |el| {
+                            el.border(px(1.5)).border_color(theme.line)
+                        })
+                        .px_2p5()
+                        .py_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(srv.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(badge_bg)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(badge_fg)
+                                        .child(badge_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(theme.muted)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(cmd_summary),
+                        )
+                        .when_some(detail, |el, msg| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if is_err { theme.danger } else { theme.muted })
+                                    .child(msg),
+                            )
+                        }),
+                );
+            }
+            mcp_box = mcp_box.child(srv_list);
+        }
+
+        section = section.child(mcp_box);
+
         section.into_any_element()
     }
 }
@@ -2675,6 +2991,10 @@ fn format_approval_preview(
                 out.push_str(&format!("\n[query: {q}]"));
             }
             out
+        }
+        other if crate::harness::is_mcp_tool(other) => {
+            let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+            crate::harness::executor::truncate_output(&pretty, 8_000)
         }
         _ => summarize_args(tool, args),
     }

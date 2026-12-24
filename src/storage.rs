@@ -320,6 +320,11 @@ pub fn window_bounds_path() -> PathBuf {
     data_dir().join("window.json")
 }
 
+/// Standard MCP server configuration file (`mcp.json`) inside the active profile.
+pub fn mcp_config_path() -> PathBuf {
+    data_dir().join("mcp.json")
+}
+
 pub(crate) fn sanitize_chat_id(id: &str) -> String {
     // Keep normal UUIDs stable. The reserved prefix cannot collide with a
     // literal id, even on case-insensitive filesystems.

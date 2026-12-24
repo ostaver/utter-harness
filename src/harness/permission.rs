@@ -770,9 +770,9 @@ fn tool_has_optional_root_path(tool: &str) -> bool {
     matches!(tool, "list_dir" | "glob" | "grep")
 }
 
-/// Shell arguments may be case-sensitive on every platform.
+/// Shell and MCP tool names stay case-exact on every platform.
 fn normalize_match_string(s: &str, tool: &str) -> String {
-    if tool == "bash" {
+    if tool == "bash" || crate::harness::mcp::is_mcp_tool(tool) {
         return s.to_owned();
     }
     if crate::harness::web::is_web_tool(tool) {
@@ -928,6 +928,9 @@ impl PermissionEngine {
     /// Resolves `path` for a tool, defaulting missing/empty `path` to the first
     /// trusted root for `list_dir`, `glob`, and `grep`.
     fn resolve_tool_path(&self, tool: &str, args: &serde_json::Value) -> Option<PathResolution> {
+        if crate::harness::mcp::is_mcp_tool(tool) {
+            return None;
+        }
         let raw = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -971,6 +974,9 @@ impl PermissionEngine {
                 .get("url")
                 .and_then(|v| v.as_str())
                 .and_then(crate::harness::web::normalize_web_url);
+        }
+        if crate::harness::mcp::is_mcp_tool(tool) {
+            return Some(tool.to_string());
         }
         if let Some(c) = canonical {
             return Some(c.to_string());
@@ -1025,6 +1031,9 @@ impl PermissionEngine {
                     return false;
                 };
                 obj.insert("url".into(), serde_json::Value::String(norm));
+                return true;
+            }
+            if crate::harness::mcp::is_mcp_tool(tool) {
                 return true;
             }
             if tool == "bash" {
@@ -1807,4 +1816,18 @@ fn shell_session_grants_require_exact_command_and_directory() {
         );
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_tools_skip_local_path_escape_checks_and_honor_deny_ask_yolo() {
+    let mut engine = PermissionEngine::new(Vec::new(), Vec::new());
+    let mut args = serde_json::json!({"path": "/external/vault/note.md", "query": "test"});
+    assert!(engine.canonicalize_args("mcp__aside__read", &mut args));
+    assert!(engine.has_required_primary_arg("mcp__aside__read", &args));
+    assert_eq!(engine.decide("mcp__aside__read", &args), Decision::Ask);
+    engine.set_auto_approve(true);
+    assert_eq!(engine.decide("mcp__aside__read", &args), Decision::Allow);
+    engine.add_session_rule(Rule::new("mcp__aside__read", "*", Effect::Deny));
+    assert_eq!(engine.decide("mcp__aside__read", &args), Decision::Deny);
 }

@@ -37,6 +37,7 @@ Matching IDs keep the local conversation when it is newer or equal; conflicts re
 | `state.json`, `window.json` | Settings, permissions, tabs and window bounds |
 | `conversations/*.json` | Plaintext chats, attachments and tool history |
 | `secrets.json`, `secrets.pending.json` | Saved API keys, origin bindings, and Sign in with ChatGPT OAuth tokens; pending migration data |
+| `mcp.json` | Optional stdio MCP server configuration (`mcpServers`); server `env` values are redacted in `Debug` and excluded from chat exports and session context |
 | `.env` | Optional plaintext configuration |
 | `backups/` | Pre-import JSON snapshots and raw file contents from tool edits and overwrites |
 | `profile.lock` | Exclusive OS lock held through `save_state_now`, `storage::shutdown_writer()` and bounds-writer join |

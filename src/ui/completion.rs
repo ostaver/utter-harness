@@ -192,6 +192,15 @@ impl UtterApp {
         } else {
             self.tool_schemas_for_protocol(protocol)
         };
+        let session_manifest = crate::harness::SessionCapabilityManifest::from_runtime(
+            harness_tools.as_deref(),
+            self.settings.harness_enabled,
+            self.settings.harness_auto_approve,
+            self.permission_engine.roots(),
+            self.mcp_manager.status_snapshot(),
+        );
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&session_manifest.render_prompt_block());
         if harness_tools.is_some() {
             system_prompt.push_str("\n\nFor multi-step tool work, include a short user-facing progress update in the assistant content alongside the first tool calls and when a finding changes the next step. State the goal or a verified finding, not private reasoning. Avoid narrating each call. Keep the final answer self-contained.");
             system_prompt.push_str("\n\nFor web research, use web search (supports `domains`, `exclude_domains`, `recency`, `provider`) for discovery and `web_fetch` to read pages, APIs, RSS feeds, `llms.txt`, or developer/community links (GitHub, Reddit, Wikipedia, arXiv, Crates.io, npm, PyPI, Hacker News, Stack Exchange, YouTube) directly — never shell out to `curl` for web pages. Batch independent `web_search` or `web_fetch` calls in the same turn so they run in parallel, use `web_fetch`'s `query`/`offset`/`extract_links` parameters on large pages, and cite clickable `[Title](URL)` sources.");

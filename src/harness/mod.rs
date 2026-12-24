@@ -1,19 +1,28 @@
-//! Agent harness: tool registry, permission engine, and executor.
+//! Agent harness: tool registry, permission engine, MCP host, runtime context, and executor.
 
 pub mod executor;
 pub mod fs_read;
 pub mod fs_write;
+pub mod mcp;
 pub mod permission;
 pub mod registry;
+pub mod runtime_context;
 pub mod shell;
 pub mod web;
 
+#[allow(unused_imports)]
+pub use mcp::{
+    McpConfigError, McpConfigFile, McpDiscoveredTool, McpErrorKind, McpManager, McpServerConfig,
+    McpServerLifecycle, McpServerStatus, McpStatusSnapshot, is_mcp_tool,
+};
 #[allow(unused_imports)]
 pub use permission::{Decision, Effect, PathResolution, PermissionEngine, Rule, Scope};
 #[allow(unused_imports)]
 pub use registry::{
     PermLevel, Registry, Tool, ToolContext, ToolResult, default_registry, shared_default_registry,
 };
+#[allow(unused_imports)]
+pub use runtime_context::{EnvironmentFacts, SessionCapabilityManifest};
 
 /// Monotonic id for unique test scratch dirs (never contains ':' like Instant Debug).
 #[cfg(test)]

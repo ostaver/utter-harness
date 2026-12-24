@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Verified `<session_context>` runtime capability manifest (`src/harness/runtime_context.rs`) injected per turn with live OS/version/arch, shell, trusted workspace roots, exact exposed tools, observation limits (separating shell execution from visual/GUI confirmation), and live MCP server status.
+- First-class stdio MCP host (`src/harness/mcp.rs`) reading standard `"mcpServers"` configuration from `<data_dir>/mcp.json`, with **Settings → Agent Harness → MCP servers** UI (open config, reload, distinct lifecycle badges), JSON-RPC 2.0 `initialize`/`tools/list`/`tools/call`, stripped child credentials, redacted `Debug`, and permission-engine integration.
 - Open-source community and governance documentation: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and this changelog.
 - Structured GitHub issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml`), pull request template, and Dependabot configuration for Cargo and GitHub Actions.
 - Linux (`ubuntu-24.04`) build and isolated test job in [Platform checks](.github/workflows/check.yml).

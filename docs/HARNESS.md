@@ -1,6 +1,10 @@
 # Tool harness
 
-[UI driver](../src/ui/harness.rs) → [permissions](../src/harness/permission.rs) → [registry](../src/harness/registry.rs). See [Security](SECURITY.md) for privacy and recovery.
+[UI driver](../src/ui/harness.rs) → [permissions](../src/harness/permission.rs) → [registry](../src/harness/registry.rs) · [runtime context](../src/harness/runtime_context.rs) · [stdio MCP host](../src/harness/mcp.rs). See [Security](SECURITY.md) for privacy and recovery.
+
+## Verified session context
+
+On every turn, [runtime_context.rs](../src/harness/runtime_context.rs) injects a compact `<session_context>` manifest built strictly from live runtime state: verified OS, version (or `unknown`), architecture, exposed shell (only when `bash` is enabled), active trusted workspace roots, exact exposed wire tools, observation limits (explicitly stating when no screen capture or GUI automation tool is exposed, and that shell exit code `0` does not verify visible GUI results), permission mode, and live MCP server states. Statements are scoped to the current session rather than assumed from earlier turns.
 
 ## One assistant turn
 
@@ -52,6 +56,12 @@ Readers, recursive walkers, grep files, and shell `cwd` re-resolve the target an
 [Writers](../src/harness/fs_write.rs) verify canonical identity and captured `ctx.roots` before initial reads, and recheck canonical identity and the exact approved content hash before backup and atomic rename; new-file writes also reject a target that appears meanwhile. Parent chains are verified before temp-file creation. Edits and overwrites attempt raw backups under `data_dir()/backups` (five per target, 128 files/64 MiB globally); record the post-write SHA-256 with the backup. The final check-to-rename interval remains a small OS-level race, so approval still requires reviewing the target and diff.
 
 Restore requires a target-bound backup, trusted target and no `write_file` denial. Review changed, missing or unverified targets and failed or oversized (>8 MiB) safety copies. Protect the selected backup from rotation. Bind consent to both paths and hashes; revalidate before every rename attempt.
+
+## MCP servers (stdio)
+
+[mcp.rs](../src/harness/mcp.rs) loads standard `"mcpServers"` configuration from `<data_dir>/mcp.json` (exposed in **Settings → Agent Harness → MCP servers** with **Open mcp.json** and **Reload** controls). Each server entry accepts `command`, optional `args`, optional `env` (redacted in `Debug`), optional `cwd`, and optional `enabled` (default `true`). Invalid or unreadable `mcp.json` files are never overwritten.
+
+Configured servers only spawn while **Agent Harness** is enabled, using stripped child environments (`STRIPPED_CHILD_ENV_VARS`) and macOS developer `PATH` augmentation. Lifecycle states remain strictly distinct (`configured, not started`, `starting`, `started (tools unverified)`, `tools verified`, `error`). Only tools discovered via `initialize` → `tools/list` are advertised as `mcp__<server>__<tool>` wire tools and dispatched via `tools/call` (serially under `tool_lock`, honoring `Deny`/`Ask`/YOLO permission rules). Active MCP child processes are terminated cleanly on reload, harness toggle-off, and app shutdown.
 
 ## Adding a tool
 
