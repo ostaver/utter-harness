@@ -192,13 +192,15 @@ impl UtterApp {
         } else {
             self.tool_schemas_for_protocol(protocol)
         };
+        let mcp_snapshot = self.mcp_manager.status_snapshot();
         let session_manifest = crate::harness::SessionCapabilityManifest::from_runtime(
             harness_tools.as_deref(),
             self.settings.harness_enabled,
             self.settings.harness_auto_approve,
             self.permission_engine.roots(),
-            self.mcp_manager.status_snapshot(),
+            mcp_snapshot.clone(),
         );
+        let shell_available = session_manifest.shell_available;
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&session_manifest.render_prompt_block());
         if harness_tools.is_some() {
@@ -211,6 +213,40 @@ impl UtterApp {
         let cache_key = self.settings.composer.predictions.then(|| chat_id.clone());
 
         rt.spawn(async move {
+            // Pull on-demand tool context (e.g. Aside CLI guide + live local probe)
+            // only when the user mentions it — assuming nothing about installed
+            // tools on unrelated turns and running any local probe off the UI thread.
+            let mut recent_user_texts: Vec<String> = chat_snapshot
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == Role::User)
+                .take(3)
+                .map(|m| m.content.clone())
+                .collect();
+            if !raw_user_query.trim().is_empty() {
+                recent_user_texts.push(raw_user_query.clone());
+            }
+            if recent_user_texts
+                .iter()
+                .any(|t| crate::harness::on_demand::mentions_aside(t))
+            {
+                let mcp_for_probe = mcp_snapshot.clone();
+                if let Ok(Some(extra)) = tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&str> = recent_user_texts.iter().map(String::as_str).collect();
+                    crate::harness::on_demand::build_on_demand_context(
+                        &refs,
+                        shell_available,
+                        &mcp_for_probe,
+                    )
+                })
+                .await
+                {
+                    system_prompt.push_str("\n\n");
+                    system_prompt.push_str(&extra);
+                }
+            }
+
             let mut effective_reasoning = reasoning_effort.clone();
             let outgoing = if let Some(job) = turn_books {
                 let cancel_wait = cancel.clone();

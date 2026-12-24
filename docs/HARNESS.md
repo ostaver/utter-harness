@@ -6,6 +6,8 @@
 
 On every turn, [runtime_context.rs](../src/harness/runtime_context.rs) injects a compact `<session_context>` manifest built strictly from live runtime state: verified OS, version (or `unknown`), architecture, exposed shell (only when `bash` is enabled), active trusted workspace roots, exact exposed wire tools, observation limits (explicitly stating when no screen capture or GUI automation tool is exposed, and that shell exit code `0` does not verify visible GUI results), OS-specific local desktop app discovery and detached launch guidance when `bash` is enabled (plus a rule against guessing website URLs for named apps), permission mode, and live MCP server states. Statements are scoped to the current session rather than assumed from earlier turns.
 
+Utter assumes nothing about optional external CLIs or companion apps on unrelated turns. When the user explicitly mentions a supported integration (such as **Aside**), [on_demand.rs](../src/harness/on_demand.rs) runs a bounded off-thread local probe and appends a focused `<on_demand_context>` block with verified local CLI/app/MCP status, live `aside guide` output (when installed), and `aside exec` / `aside repl` usage rules so the model drives Aside through `aside exec` rather than opening the raw browser or guessing URLs.
+
 ## One assistant turn
 
 When tools are available, Utter asks the model for brief progress updates on multi-step tasks. These appear alongside the actual operations in the [work timeline](FRONTEND.md#frames-and-tasks). Updates depend on the provider; the app does not invent commentary when the model sends only tool calls.

@@ -4,6 +4,7 @@ pub mod executor;
 pub mod fs_read;
 pub mod fs_write;
 pub mod mcp;
+pub mod on_demand;
 pub mod permission;
 pub mod registry;
 pub mod runtime_context;
