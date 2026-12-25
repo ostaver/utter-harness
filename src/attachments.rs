@@ -416,26 +416,25 @@ fn extract_docx(path: &Path) -> Result<String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"t" => in_text = true,
-                b"tab" => out.push('\t'),
-                b"br" => out.push('\n'),
+                "t" => in_text = true,
+                "tab" => out.push('\t'),
+                "br" => out.push('\n'),
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                b"tab" => out.push('\t'),
-                b"br" => out.push('\n'),
+                "tab" => out.push('\t'),
+                "br" => out.push('\n'),
                 _ => {}
             },
-            Ok(Event::GeneralRef(e)) if in_text => out.push_str(&decode_html_entities(&format!(
-                "&{};",
-                String::from_utf8_lossy(e.as_ref())
-            ))),
+            Ok(Event::GeneralRef(e)) if in_text => {
+                out.push_str(&decode_html_entities(&format!("&{};", e.as_ref())))
+            }
             Ok(Event::Text(e)) if in_text => {
-                out.push_str(&e.decode()?);
+                out.push_str(e.as_ref());
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                b"t" => in_text = false,
-                b"p" => out.push('\n'),
+                "t" => in_text = false,
+                "p" => out.push('\n'),
                 _ => {}
             },
             Ok(Event::Eof) => break,
@@ -482,16 +481,16 @@ fn extract_pptx(path: &Path, char_budget: usize) -> Result<(String, bool)> {
         let mut in_t = false;
         loop {
             match reader.read_event() {
-                Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" => in_t = true,
-                Ok(Event::GeneralRef(e)) if in_t => slide_text.push_str(&decode_html_entities(
-                    &format!("&{};", String::from_utf8_lossy(e.as_ref())),
-                )),
+                Ok(Event::Start(e)) if e.local_name().as_ref() == "t" => in_t = true,
+                Ok(Event::GeneralRef(e)) if in_t => {
+                    slide_text.push_str(&decode_html_entities(&format!("&{};", e.as_ref())))
+                }
                 Ok(Event::Text(e)) if in_t => {
-                    slide_text.push_str(&e.decode()?);
+                    slide_text.push_str(e.as_ref());
                 }
                 Ok(Event::End(e)) => match e.local_name().as_ref() {
-                    b"t" => in_t = false,
-                    b"p" => slide_text.push('\n'),
+                    "t" => in_t = false,
+                    "p" => slide_text.push('\n'),
                     _ => {}
                 },
                 Ok(Event::Eof) => break,
@@ -590,8 +589,7 @@ fn strip_html_text_impl(html: &str, strict: bool) -> Result<String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = e.local_name();
-                let lower = String::from_utf8_lossy(name.as_ref()).to_ascii_lowercase();
+                let lower = e.local_name().as_ref().to_ascii_lowercase();
                 if matches!(lower.as_str(), "script" | "style" | "head") {
                     skip_depth += 1;
                 } else if matches!(
@@ -602,27 +600,24 @@ fn strip_html_text_impl(html: &str, strict: bool) -> Result<String> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = e.local_name();
-                if name.as_ref().eq_ignore_ascii_case(b"br") {
+                if e.local_name().as_ref().eq_ignore_ascii_case("br") {
                     out.push('\n');
                 }
             }
             Ok(Event::End(e)) => {
-                let name = e.local_name();
-                let lower = String::from_utf8_lossy(name.as_ref()).to_ascii_lowercase();
+                let lower = e.local_name().as_ref().to_ascii_lowercase();
                 if matches!(lower.as_str(), "script" | "style" | "head") && skip_depth > 0 {
                     skip_depth -= 1;
                 }
             }
-            Ok(Event::GeneralRef(e)) if skip_depth == 0 => out.push_str(&decode_html_entities(
-                &format!("&{};", String::from_utf8_lossy(e.as_ref())),
-            )),
+            Ok(Event::GeneralRef(e)) if skip_depth == 0 => {
+                out.push_str(&decode_html_entities(&format!("&{};", e.as_ref())))
+            }
             Ok(Event::Text(e)) if skip_depth == 0 => {
-                let raw = String::from_utf8_lossy(e.as_ref());
-                out.push_str(&decode_html_entities(&raw));
+                out.push_str(&decode_html_entities(e.as_ref()));
             }
             Ok(Event::CData(e)) if skip_depth == 0 => {
-                out.push_str(&String::from_utf8_lossy(e.as_ref()));
+                out.push_str(e.as_ref());
             }
             Ok(Event::Eof) => break,
             Err(error) => {
@@ -710,13 +705,12 @@ fn extract_epub(path: &Path, char_budget: usize) -> Result<(String, BookMeta, bo
         loop {
             match reader.read_event() {
                 Ok(Event::Empty(e)) | Ok(Event::Start(e))
-                    if e.local_name().as_ref() == b"rootfile" =>
+                    if e.local_name().as_ref() == "rootfile" =>
                 {
                     for attr in e.attributes() {
                         let attr = attr?;
-                        if attr.key.as_ref() == b"full-path" {
-                            let decoded =
-                                decode_html_entities(&String::from_utf8_lossy(&attr.value));
+                        if attr.key.as_ref() == "full-path" {
+                            let decoded = decode_html_entities(attr.value.as_ref());
                             opf_path = percent_decode(&decoded);
                         }
                     }
@@ -749,7 +743,7 @@ fn extract_epub(path: &Path, char_budget: usize) -> Result<(String, BookMeta, bo
         loop {
             match reader.read_event() {
                 Ok(Event::Start(e)) => {
-                    let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                    let tag = e.local_name().as_ref().to_ascii_lowercase();
                     if !current_tag.is_empty() {
                         metadata_depth += 1;
                     } else if matches!(tag.as_str(), "title" | "creator") {
@@ -763,11 +757,8 @@ fn extract_epub(path: &Path, char_budget: usize) -> Result<(String, BookMeta, bo
                         for attr in e.attributes() {
                             let attr = attr?;
                             match attr.key.as_ref() {
-                                b"id" => id = String::from_utf8_lossy(&attr.value).into_owned(),
-                                b"href" => {
-                                    href =
-                                        decode_html_entities(&String::from_utf8_lossy(&attr.value))
-                                }
+                                "id" => id = attr.value.as_ref().to_owned(),
+                                "href" => href = decode_html_entities(attr.value.as_ref()),
                                 _ => {}
                             }
                         }
@@ -777,25 +768,22 @@ fn extract_epub(path: &Path, char_budget: usize) -> Result<(String, BookMeta, bo
                     } else if tag == "itemref" {
                         for attr in e.attributes() {
                             let attr = attr?;
-                            if attr.key.as_ref() == b"idref" {
-                                spine.push(String::from_utf8_lossy(&attr.value).into_owned());
+                            if attr.key.as_ref() == "idref" {
+                                spine.push(attr.value.as_ref().to_owned());
                             }
                         }
                     }
                 }
                 Ok(Event::Empty(e)) => {
-                    let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                    let tag = e.local_name().as_ref().to_ascii_lowercase();
                     if tag == "item" {
                         let mut id = String::new();
                         let mut href = String::new();
                         for attr in e.attributes() {
                             let attr = attr?;
                             match attr.key.as_ref() {
-                                b"id" => id = String::from_utf8_lossy(&attr.value).into_owned(),
-                                b"href" => {
-                                    href =
-                                        decode_html_entities(&String::from_utf8_lossy(&attr.value))
-                                }
+                                "id" => id = attr.value.as_ref().to_owned(),
+                                "href" => href = decode_html_entities(attr.value.as_ref()),
                                 _ => {}
                             }
                         }
@@ -805,23 +793,20 @@ fn extract_epub(path: &Path, char_budget: usize) -> Result<(String, BookMeta, bo
                     } else if tag == "itemref" {
                         for attr in e.attributes() {
                             let attr = attr?;
-                            if attr.key.as_ref() == b"idref" {
-                                spine.push(String::from_utf8_lossy(&attr.value).into_owned());
+                            if attr.key.as_ref() == "idref" {
+                                spine.push(attr.value.as_ref().to_owned());
                             }
                         }
                     }
                 }
                 Ok(Event::Text(e)) => {
                     if !current_tag.is_empty() {
-                        metadata_text.push_str(&e.decode()?);
+                        metadata_text.push_str(e.as_ref());
                     }
                 }
                 Ok(Event::GeneralRef(e)) => {
                     if !current_tag.is_empty() {
-                        metadata_text.push_str(&decode_html_entities(&format!(
-                            "&{};",
-                            String::from_utf8_lossy(e.as_ref())
-                        )));
+                        metadata_text.push_str(&decode_html_entities(&format!("&{};", e.as_ref())));
                     }
                 }
                 Ok(Event::End(_)) => {

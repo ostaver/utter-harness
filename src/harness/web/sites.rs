@@ -605,21 +605,18 @@ pub(crate) fn parse_arxiv_atom_xml(xml: &str, id: &str) -> Option<String> {
     let mut authors: Vec<String> = Vec::new();
     let mut cur_author = String::new();
     let mut categories: Vec<String> = Vec::new();
-    let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if name == "entry" {
                     in_entry = true;
                 } else if in_entry {
                     if name == "category" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"term" {
-                                categories.push(
-                                    String::from_utf8_lossy(attr.value.as_ref()).into_owned(),
-                                );
+                            if attr.key.as_ref() == "term" {
+                                categories.push(attr.value.as_ref().to_owned());
                             }
                         }
                     }
@@ -627,30 +624,27 @@ pub(crate) fn parse_arxiv_atom_xml(xml: &str, id: &str) -> Option<String> {
                 }
             }
             Ok(Event::Empty(e)) if in_entry => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if name == "category" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"term" {
-                            categories
-                                .push(String::from_utf8_lossy(attr.value.as_ref()).into_owned());
+                        if attr.key.as_ref() == "term" {
+                            categories.push(attr.value.as_ref().to_owned());
                         }
                     }
                 }
             }
             Ok(Event::Text(e)) if in_entry => {
-                if let Ok(t) = e.decode() {
-                    match cur_tag.as_str() {
-                        "title" => title.push_str(&t),
-                        "summary" => summary.push_str(&t),
-                        "published" if published.is_empty() => published.push_str(&t),
-                        "name" => cur_author.push_str(&t),
-                        _ => {}
-                    }
+                let t = e.as_ref();
+                match cur_tag.as_str() {
+                    "title" => title.push_str(t),
+                    "summary" => summary.push_str(t),
+                    "published" if published.is_empty() => published.push_str(t),
+                    "name" => cur_author.push_str(t),
+                    _ => {}
                 }
             }
             Ok(Event::GeneralRef(e)) if in_entry => {
-                let decoded =
-                    decode_html_entities(&format!("&{};", String::from_utf8_lossy(e.as_ref())));
+                let decoded = decode_html_entities(&format!("&{};", e.as_ref()));
                 match cur_tag.as_str() {
                     "title" => title.push_str(&decoded),
                     "summary" => summary.push_str(&decoded),
@@ -659,7 +653,7 @@ pub(crate) fn parse_arxiv_atom_xml(xml: &str, id: &str) -> Option<String> {
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if name == "name" && !cur_author.trim().is_empty() {
                     authors.push(strip_html_text(&cur_author));
                     cur_author.clear();
@@ -671,7 +665,6 @@ pub(crate) fn parse_arxiv_atom_xml(xml: &str, id: &str) -> Option<String> {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
 
     let title = strip_html_text(&title);

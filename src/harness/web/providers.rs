@@ -1651,12 +1651,11 @@ pub(crate) fn parse_bing_rss_results(xml: &str, max_results: usize) -> Vec<Searc
     let mut link = String::new();
     let mut desc = String::new();
     let mut pub_date = String::new();
-    let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if name == "item" {
                     in_item = true;
                     title.clear();
@@ -1668,18 +1667,17 @@ pub(crate) fn parse_bing_rss_results(xml: &str, max_results: usize) -> Vec<Searc
                 }
             }
             Ok(Event::Text(e)) if in_item => {
-                if let Ok(t) = e.decode() {
-                    match cur_tag.as_str() {
-                        "title" => title.push_str(&t),
-                        "link" => link.push_str(&t),
-                        "description" => desc.push_str(&t),
-                        "pubdate" => pub_date.push_str(&t),
-                        _ => {}
-                    }
+                let t = e.as_ref();
+                match cur_tag.as_str() {
+                    "title" => title.push_str(t),
+                    "link" => link.push_str(t),
+                    "description" => desc.push_str(t),
+                    "pubdate" => pub_date.push_str(t),
+                    _ => {}
                 }
             }
             Ok(Event::GeneralRef(e)) if in_item => {
-                let entity = format!("&{};", String::from_utf8_lossy(e.as_ref()));
+                let entity = format!("&{};", e.as_ref());
                 let decoded = decode_html_entities(&entity);
                 match cur_tag.as_str() {
                     "title" => title.push_str(&decoded),
@@ -1689,15 +1687,15 @@ pub(crate) fn parse_bing_rss_results(xml: &str, max_results: usize) -> Vec<Searc
                 }
             }
             Ok(Event::CData(e)) if in_item => {
-                let t = String::from_utf8_lossy(e.as_ref());
+                let t = e.as_ref();
                 match cur_tag.as_str() {
-                    "title" => title.push_str(&t),
-                    "description" => desc.push_str(&t),
+                    "title" => title.push_str(t),
+                    "description" => desc.push_str(t),
                     _ => {}
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if name == "item" && in_item {
                     in_item = false;
                     let t = strip_html_text(&title);
@@ -1722,7 +1720,6 @@ pub(crate) fn parse_bing_rss_results(xml: &str, max_results: usize) -> Vec<Searc
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     dedupe_hits(hits, max_results)
 }

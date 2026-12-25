@@ -1526,12 +1526,11 @@ pub fn feed_xml_to_markdown(xml: &str, max_items: usize) -> Option<String> {
     let mut link = String::new();
     let mut desc = String::new();
     let mut date = String::new();
-    let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if name == "item" || name == "entry" {
                     in_item = true;
                     title.clear();
@@ -1541,10 +1540,8 @@ pub fn feed_xml_to_markdown(xml: &str, max_items: usize) -> Option<String> {
                 } else if in_item {
                     if name == "link" && link.is_empty() {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"href" {
-                                link = decode_html_entities(&String::from_utf8_lossy(
-                                    attr.value.as_ref(),
-                                ));
+                            if attr.key.as_ref() == "href" {
+                                link = decode_html_entities(attr.value.as_ref());
                             }
                         }
                     }
@@ -1552,33 +1549,31 @@ pub fn feed_xml_to_markdown(xml: &str, max_items: usize) -> Option<String> {
                 }
             }
             Ok(Event::Empty(e)) if in_item => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if name == "link" && link.is_empty() {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"href" {
-                            link =
-                                decode_html_entities(&String::from_utf8_lossy(attr.value.as_ref()));
+                        if attr.key.as_ref() == "href" {
+                            link = decode_html_entities(attr.value.as_ref());
                         }
                     }
                 }
             }
             Ok(Event::Text(e)) if in_item => {
-                if let Ok(t) = e.decode() {
-                    match cur_tag.as_str() {
-                        "title" => title.push_str(&t),
-                        "link" if link.is_empty() => link.push_str(&t),
-                        "description" | "summary" | "content" if desc.len() < 600 => {
-                            desc.push_str(&t);
-                        }
-                        "pubdate" | "published" | "updated" if date.is_empty() => {
-                            date.push_str(&t);
-                        }
-                        _ => {}
+                let t = e.as_ref();
+                match cur_tag.as_str() {
+                    "title" => title.push_str(t),
+                    "link" if link.is_empty() => link.push_str(t),
+                    "description" | "summary" | "content" if desc.len() < 600 => {
+                        desc.push_str(t);
                     }
+                    "pubdate" | "published" | "updated" if date.is_empty() => {
+                        date.push_str(t);
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::GeneralRef(e)) if in_item => {
-                let entity = format!("&{};", String::from_utf8_lossy(e.as_ref()));
+                let entity = format!("&{};", e.as_ref());
                 let decoded = decode_html_entities(&entity);
                 match cur_tag.as_str() {
                     "title" => title.push_str(&decoded),
@@ -1590,17 +1585,17 @@ pub fn feed_xml_to_markdown(xml: &str, max_items: usize) -> Option<String> {
                 }
             }
             Ok(Event::CData(e)) if in_item => {
-                let t = String::from_utf8_lossy(e.as_ref());
+                let t = e.as_ref();
                 match cur_tag.as_str() {
-                    "title" => title.push_str(&t),
+                    "title" => title.push_str(t),
                     "description" | "summary" | "content" if desc.len() < 600 => {
-                        desc.push_str(&t);
+                        desc.push_str(t);
                     }
                     _ => {}
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 if (name == "item" || name == "entry") && in_item {
                     in_item = false;
                     let t = strip_html_text(&title);
@@ -1620,7 +1615,6 @@ pub fn feed_xml_to_markdown(xml: &str, max_items: usize) -> Option<String> {
             Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
 
     if items.is_empty() {
