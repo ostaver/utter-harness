@@ -2,16 +2,6 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-const ALLOWED_EXACT_MODELS: &[&str] = &[
-    "zai-glm-5-3-flash",
-    "glm-5-3-flash",
-    "zai-glm-5-3",
-    "glm-5-3",
-    "zai-glm-5-4",
-    "glm-5-4",
-    "codestral-latest",
-];
-
 /// SubQ Savant (api.subq.ai) long-context chat models. The provider speaks the
 /// OpenAI chat wire format, but requires `temperature` to be exactly `1` and
 /// streams opaque encoded `reasoning` token blobs (not human-readable thinking).
@@ -438,17 +428,6 @@ pub fn supports_prompt_cache_key(base_url: &str, id: &str) -> bool {
         .is_ok_and(|set| set.contains(&key))
 }
 
-pub fn is_allowed_picker_model(id: &str) -> bool {
-    let normalized = id.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return false;
-    }
-    if ALLOWED_EXACT_MODELS.contains(&normalized.as_str()) {
-        return true;
-    }
-    normalized.contains("deepseek") || is_subq_savant_model(&normalized)
-}
-
 /// True when `base_url` targets OpenAI's official API (`api.openai.com` or `*.openai.com`).
 pub fn is_openai_base_url(base_url: &str) -> bool {
     reqwest::Url::parse(base_url.trim())
@@ -457,19 +436,12 @@ pub fn is_openai_base_url(base_url: &str) -> bool {
         .is_some_and(|h| h == "api.openai.com" || h.ends_with(".openai.com"))
 }
 
-/// True for `gpt-5` and its suffixed variants (`gpt-5-mini`, `gpt-5.x`, etc.),
-/// which are intentionally excluded from the model picker and defaults.
-pub fn is_removed_gpt5_model(id: &str) -> bool {
-    let n = id.trim().to_ascii_lowercase();
-    n == "gpt-5" || n.starts_with("gpt-5-") || n.starts_with("gpt-5.") || n.starts_with("gpt-5_")
-}
-
 /// Permissive chat-model filter used for Bring-Your-Own-Model providers
 /// (OpenAI, Mistral, Ollama, OpenRouter, etc.) that rejects non-chat models
 /// like embeddings, TTS, Whisper, image generation, and moderation endpoints.
 pub fn is_chat_capable_model(id: &str) -> bool {
     let n = id.trim().to_ascii_lowercase();
-    if n.is_empty() || is_removed_gpt5_model(&n) {
+    if n.is_empty() {
         return false;
     }
     !n.contains("embed")
@@ -538,10 +510,7 @@ pub fn fallback_chatgpt_models(default_model: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut list = Vec::with_capacity(candidates.len());
     for item in candidates {
-        if !item.is_empty()
-            && !is_removed_gpt5_model(item)
-            && seen.insert(item.to_ascii_lowercase())
-        {
+        if !item.is_empty() && seen.insert(item.to_ascii_lowercase()) {
             list.push(item.to_string());
         }
     }

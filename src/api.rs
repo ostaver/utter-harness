@@ -7,8 +7,8 @@ use crate::compaction::{
 };
 use crate::model_filter::{
     EffortTier, effective_temperature, fallback_chatgpt_models, fallback_picker_models,
-    is_allowed_picker_model, is_chat_capable_model, is_removed_gpt5_model, is_subq_savant_model,
-    is_unsupported_effort_value, is_unsupported_reasoning_param, is_unsupported_temperature_param,
+    is_chat_capable_model, is_subq_savant_model, is_unsupported_effort_value,
+    is_unsupported_reasoning_param, is_unsupported_temperature_param,
     is_unsupported_web_search_tool_param, mark_model_allowed_efforts,
     mark_model_effort_unsupported, mark_model_without_native_web_search,
     mark_model_without_prompt_cache_key, mark_model_without_reasoning,
@@ -176,8 +176,6 @@ pub async fn fetch_models(
         .send()
         .await;
 
-    let mut curated = Vec::new();
-    let mut curated_seen = HashSet::new();
     let mut all_chat = Vec::new();
     let mut all_chat_seen = HashSet::new();
     if let Ok(r) = resp
@@ -241,12 +239,6 @@ pub async fn fetch_models(
                     id: id.to_string(),
                     context_window: ctx,
                 };
-                if (is_allowed_picker_model(id) || id == default_model)
-                    && !is_removed_gpt5_model(id)
-                    && curated_seen.insert(id.to_string())
-                {
-                    curated.push(pm.clone());
-                }
                 if is_chat_capable_model(id) && all_chat_seen.insert(id.to_string()) {
                     all_chat.push(pm);
                 }
@@ -254,29 +246,13 @@ pub async fn fetch_models(
         }
     }
 
-    // Prefer the curated subset only when it covers a substantial portion of
-    // the provider's chat catalog; multi-provider BYOM gateways (OpenRouter,
-    // Together, Ollama, etc.) that happen to carry >=2 DeepSeek models keep
-    // their full chat-capable catalog.
-    let mut out = if protocol == ApiProtocol::ChatCompletions
-        && curated.len() >= 2
-        && curated.len().saturating_mul(2) >= all_chat.len()
-    {
-        curated
-    } else if !all_chat.is_empty() {
-        all_chat
-    } else {
-        curated
-    };
+    let mut out = all_chat;
 
     if out.is_empty() {
         return fallback(default_model);
     }
 
-    if !default_model.trim().is_empty()
-        && !is_removed_gpt5_model(default_model)
-        && !out.iter().any(|m| m.id == default_model)
-    {
+    if !default_model.trim().is_empty() && !out.iter().any(|m| m.id == default_model) {
         out.insert(
             0,
             ProviderModel {
@@ -2543,10 +2519,11 @@ mod responses_api_tests {
         .unwrap();
         drop(sock);
         let models = fetch_task.await.unwrap();
-        assert_eq!(models.len(), 2);
+        assert_eq!(models.len(), 3);
         assert_eq!(models[0].id, "luna-6");
         assert_eq!(models[0].context_window, Some(272_000));
-        assert_eq!(models[1].id, "o4-mini");
+        assert_eq!(models[1].id, "gpt-5");
+        assert_eq!(models[2].id, "o4-mini");
 
         // 2. Plan usage limit exceeded -> Notice::ChatGptPlanLimit.
         let params = ChatRequestParams {

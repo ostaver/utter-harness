@@ -1,7 +1,7 @@
 //! Resolve credentials, endpoint, and wire protocol once per turn, including
 //! tool continuations.
 use crate::chatgpt_auth::{CHATGPT_API_BASE_URL, ChatGptAuth, DEFAULT_CHATGPT_MODEL};
-use crate::model_filter::{is_openai_base_url, is_removed_gpt5_model, is_subq_savant_model};
+use crate::model_filter::{is_openai_base_url, is_subq_savant_model};
 use crate::models::{DEFAULT_MODEL, EnvConfig, ProviderMode, Settings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,7 +38,7 @@ impl Route {
         let mode = settings.effective_provider_mode(env);
         if mode == ProviderMode::ChatGpt {
             let saved = settings.model.trim();
-            let model = if saved.is_empty() || is_removed_gpt5_model(saved) {
+            let model = if saved.is_empty() {
                 DEFAULT_CHATGPT_MODEL
             } else {
                 saved
@@ -71,12 +71,10 @@ impl Route {
         let primary_base = env.effective_api_base_url(settings);
         let openai_api_key = is_openai_base_url(primary_base);
         let saved = settings.model.trim();
-        let model = if !saved.is_empty() && !is_removed_gpt5_model(saved) {
+        let model = if !saved.is_empty() {
             saved
         } else if openai_api_key
-            && (env.default_model.trim().is_empty()
-                || env.default_model.trim() == DEFAULT_MODEL
-                || is_removed_gpt5_model(env.default_model.trim()))
+            && (env.default_model.trim().is_empty() || env.default_model.trim() == DEFAULT_MODEL)
         {
             DEFAULT_CHATGPT_MODEL
         } else {
@@ -165,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_api_key_defaults_to_luna_6_and_migrates_removed_gpt5() {
+    fn openai_api_key_defaults_to_luna_6_and_preserves_explicit_gpt5() {
         let mut env = EnvConfig::load();
         env.api_key = "sk-test".into();
         env.api_base_url = "https://api.openai.com/v1".into();
@@ -177,8 +175,8 @@ mod tests {
         let route = Route::resolve(&env, &settings, None);
         assert_eq!(route.model, "luna-6");
         settings.model = "gpt-5".into();
-        assert_eq!(Route::resolve(&env, &settings, None).model, "luna-6");
+        assert_eq!(Route::resolve(&env, &settings, None).model, "gpt-5");
         settings.provider_mode = Some(ProviderMode::ChatGpt);
-        assert_eq!(Route::resolve(&env, &settings, None).model, "luna-6");
+        assert_eq!(Route::resolve(&env, &settings, None).model, "gpt-5");
     }
 }

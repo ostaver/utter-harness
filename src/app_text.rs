@@ -895,15 +895,6 @@ impl Language {
         )
     }
 
-    pub fn toast_switch_blocked(self, model: &str) -> String {
-        phrase!(
-            self,
-            "switch.blocked",
-            "Model '{model}' is not available.",
-            model
-        )
-    }
-
     pub fn usage_checked_ago(self, ago: &str) -> String {
         phrase!(self, "usage.checked_ago", "checked {ago}", ago)
     }

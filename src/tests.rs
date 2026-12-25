@@ -11,9 +11,7 @@ use crate::compaction::{
     COMPACTION_ACK, ModelMessage, build_model_messages, estimate_tokens,
     fit_messages_for_compaction, format_transcript_for_compaction, strip_inline_thinking,
 };
-use crate::model_filter::{
-    is_allowed_picker_model, is_unsupported_reasoning_param, supports_reasoning_effort,
-};
+use crate::model_filter::{is_unsupported_reasoning_param, supports_reasoning_effort};
 use crate::models::{
     AttachmentFile, CompactionState, Conversation, Message, Role, SkillId, SuggestionKind,
 };
@@ -324,11 +322,6 @@ fn test_title_from_cleans_filler_and_truncates_safely() {
 
 #[test]
 fn test_model_filter_and_reasoning_support() {
-    assert!(is_allowed_picker_model("deepseek-v4-1-flash-1017"));
-    assert!(is_allowed_picker_model("zai-glm-5-4"));
-    assert!(is_allowed_picker_model("codestral-latest"));
-    assert!(!is_allowed_picker_model("gpt-3.5-turbo"));
-
     let base = "https://example.test/v1";
     assert!(!supports_reasoning_effort(base, "codestral-latest"));
     assert!(supports_reasoning_effort(base, "deepseek-v4-1-flash-1017"));
@@ -356,8 +349,7 @@ fn test_model_filter_and_reasoning_support() {
 fn test_subq_savant_provider_guards() {
     use crate::model_filter::{effective_temperature, is_chat_capable_model, is_subq_savant_model};
 
-    // Savant models are recognized (curated picker) regardless of version suffix.
-    assert!(is_allowed_picker_model("subq-savant-latest"));
+    // Savant models are recognized regardless of version suffix.
     assert!(is_subq_savant_model("SubQ-Savant-1.4"));
     assert!(!is_subq_savant_model("subq-snap-1.3"));
 

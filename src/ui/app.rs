@@ -2516,7 +2516,7 @@ impl UtterApp {
             .session_model_override
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !crate::model_filter::is_removed_gpt5_model(s))
+            .filter(|s| !s.is_empty())
         {
             let mut temp = self.settings.clone();
             temp.model = session_model.to_string();
@@ -2582,9 +2582,7 @@ impl UtterApp {
                 let env_def = self.env.default_model.trim();
                 if crate::model_filter::is_openai_base_url(
                     self.env.effective_api_base_url(&self.settings),
-                ) && (env_def.is_empty()
-                    || env_def == crate::models::DEFAULT_MODEL
-                    || crate::model_filter::is_removed_gpt5_model(env_def))
+                ) && (env_def.is_empty() || env_def == crate::models::DEFAULT_MODEL)
                 {
                     crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL
                 } else {
@@ -2602,12 +2600,12 @@ impl UtterApp {
             .session_model_override
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !crate::model_filter::is_removed_gpt5_model(s))
+            .filter(|s| !s.is_empty())
         {
             return session_model;
         }
         let saved = self.settings.model.trim();
-        if !saved.is_empty() && !crate::model_filter::is_removed_gpt5_model(saved) {
+        if !saved.is_empty() {
             saved
         } else {
             self.effective_default_model()
@@ -3819,11 +3817,6 @@ impl UtterApp {
                     })
                     .map(|m| m.id.clone())
                     .unwrap_or_else(|| query.to_string());
-                if crate::model_filter::is_removed_gpt5_model(&matched) {
-                    let msg = lang.toast_switch_blocked(&matched);
-                    self.show_toast(msg, None, cx);
-                    return;
-                }
                 self.session_model_override = Some(matched.clone());
                 self.cancel_prediction();
                 let msg = lang.toast_switch_model(&matched);
