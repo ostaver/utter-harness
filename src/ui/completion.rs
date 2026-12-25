@@ -628,11 +628,25 @@ impl UtterApp {
                                     }
                                     chat.updated_at = Utc::now().timestamp_millis();
                                     if !kick_tool_round {
-                                        if let Some(old) = replace_id
-                                            && let Some(reason) =
+                                        if let Some(old) = replace_id {
+                                            if let Some(reason) =
                                                 settle_replacement(chat, &old, success, language)
-                                        {
-                                            this.show_toast(reason, None, cx);
+                                            {
+                                                this.show_toast(reason, None, cx);
+                                            }
+                                            if this.settings.motion.animated()
+                                                && this.active_id.as_deref() == Some(&chat_id)
+                                            {
+                                                if success {
+                                                    this.regen_settled = Some((
+                                                        assistant_id.clone(),
+                                                        Instant::now(),
+                                                    ));
+                                                } else {
+                                                    this.regen_restored =
+                                                        Some((old, Instant::now()));
+                                                }
+                                            }
                                         }
                                         this.generations.remove(&chat_id);
                                         if goal_active {

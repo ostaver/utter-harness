@@ -1005,6 +1005,16 @@ impl TextInput {
         let shift = ks.modifiers.shift;
         let norm_key = normalize_shortcut_key(&ks.key);
 
+        // Let Alt+Up / Alt+Down bubble to UtterApp for prompt-to-prompt jumping.
+        if ks.modifiers.alt
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !shift
+            && matches!(ks.key.as_str(), "up" | "down")
+        {
+            return;
+        }
+
         if cfg!(target_os = "macos")
             && ks.modifiers.alt
             && !ks.modifiers.platform

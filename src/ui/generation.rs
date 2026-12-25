@@ -199,6 +199,12 @@ impl UtterApp {
                 chat.messages.remove(pos);
                 self.message_appeared_at.remove(&assistant);
                 self.expanded_thinking.remove(&assistant);
+                if self.settings.motion.animated()
+                    && self.active_id.as_deref() == Some(id)
+                    && let Some(old) = run.replace_id
+                {
+                    self.regen_restored = Some((old, Instant::now()));
+                }
             } else {
                 let notice = Notice::Stopped;
                 msg.interruption = Some(notice.render(Language::English).into_owned());

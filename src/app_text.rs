@@ -480,6 +480,19 @@ labels! {
     shortcut_slash_commands => "shortcut.slash_commands", "Slash commands & skills";
     shortcut_dismiss_stop => "shortcut.dismiss_stop", "Dismiss overlay or stop reply";
     shortcut_search_settings => "shortcut.search_settings", "Focus search in Settings";
+    shortcut_prev_prompt => "shortcut.prev_prompt", "Previous prompt";
+    shortcut_next_prompt => "shortcut.next_prompt", "Next prompt";
+    collapse_message => "message.collapse", "Collapse message";
+    expand_message => "message.expand", "Expand message";
+    message_collapsed_label => "message.collapsed", "Collapsed";
+    collapse_reasoning => "work.collapse_reasoning", "Collapse reasoning";
+    expand_reasoning => "work.expand_reasoning", "Expand reasoning";
+    regenerating_replacing => "message.regenerating", "Regenerating…";
+    timeline_awaiting_reply => "timeline.awaiting_reply", "No response yet";
+    timeline_jump_to_prompt => "timeline.jump_to_prompt", "Jump to prompt";
+    timeline_prev_prompt => "timeline.prev_prompt", "Previous prompt";
+    timeline_next_prompt => "timeline.next_prompt", "Next prompt";
+    continued_turn => "message.continued_turn", "Continued";
 }
 
 impl Language {
@@ -567,6 +580,24 @@ impl Language {
 
     pub fn worked_for(self, duration: &str) -> String {
         phrase!(self, "work.duration", "Worked for {duration}", duration)
+    }
+
+    pub fn timeline_prompt_of(self, index: usize, total: usize) -> String {
+        phrase!(
+            self,
+            "timeline.prompt_of",
+            "{index} of {total}",
+            index,
+            total
+        )
+    }
+
+    pub fn message_lines_count(self, lines: usize) -> String {
+        if lines == 1 {
+            phrase!(self, "message.lines.one", "{lines} line", lines)
+        } else {
+            phrase!(self, "message.lines.other", "{lines} lines", lines)
+        }
     }
 
     pub fn activity_group(self, tool: &str, count: usize) -> String {

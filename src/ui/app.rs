@@ -69,6 +69,14 @@ struct TailGlide {
     started_at: Instant,
 }
 
+struct PromptGlide {
+    row_index: usize,
+    prompt_index: Option<usize>,
+    from_y: f32,
+    target_y: f32,
+    started_at: Instant,
+}
+
 #[derive(Clone, Debug)]
 pub enum ToastAction {
     UndoDelete(Arc<Conversation>, usize),
@@ -567,6 +575,7 @@ pub struct UtterApp {
     pub scrollbar_dragging: bool,
     pub scrollbar_drag_offset: f32,
     tail_glide: Option<TailGlide>,
+    prompt_glide: Option<PromptGlide>,
     pub caret_reset_at: Instant,
     pub input_focused_last_render: bool,
     pub message_appeared_at: HashMap<String, Instant>,
@@ -574,6 +583,23 @@ pub struct UtterApp {
     pub(super) thinking_panel: Option<super::animations::ThinkingPanel>,
     pub(super) activity_rows: super::thought_line::ActivityRows,
     pub(super) expanded_groups: HashSet<String>,
+    pub collapsed_messages: HashSet<String>,
+    pub collapsed_live_work: HashSet<String>,
+    pub(super) timeline_hovered: Option<usize>,
+    pub(super) timeline_last_hovered: Option<usize>,
+    pub(super) timeline_hover_anim: f32,
+    pub(super) timeline_pressed: Option<usize>,
+    pub(super) timeline_click_ripple: Option<(usize, Instant)>,
+    pub(super) timeline_active_track: Option<crate::ui::animations::MotionTrack>,
+    pub(super) timeline_active_target: Option<usize>,
+    pub(super) timeline_card_y: Option<crate::ui::animations::MotionTrack>,
+    pub(super) timeline_card_y_target: Option<f32>,
+    pub(super) timeline_card_swap: Option<Instant>,
+    pub(super) sticky_prompt_anim: f32,
+    pub(super) sticky_prompt_last: Option<super::timeline::PromptMarker>,
+    pub(super) prompt_jump_highlight: Option<(String, Instant)>,
+    pub(super) regen_settled: Option<(String, Instant)>,
+    pub(super) regen_restored: Option<(String, Instant)>,
     pub done_pill_state: Option<(String, Instant, f32)>,
     /// Eased per-element hover transitions (replaces instant `.hover()` flips).
     pub hovers: Entity<HoverSet>,
@@ -715,6 +741,7 @@ fn repair_chat_selection(
 #[derive(Debug, PartialEq, Eq)]
 enum GlobalShortcut {
     CycleTab(bool),
+    JumpPrompt(isize),
     Command(String),
     None,
 }
@@ -734,6 +761,29 @@ fn classify_global_shortcut(key: &str, modifiers: Modifiers) -> GlobalShortcut {
         }
         if matches!(key, "]" | "}") {
             return GlobalShortcut::CycleTab(false);
+        }
+    }
+    // Prompt navigation: Alt+Up / Alt+Down everywhere (AltGr-safe: excludes Ctrl),
+    // plus Ctrl+Up / Ctrl+Down on non-macOS.
+    if modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift {
+        if key == "up" {
+            return GlobalShortcut::JumpPrompt(-1);
+        }
+        if key == "down" {
+            return GlobalShortcut::JumpPrompt(1);
+        }
+    }
+    if !cfg!(target_os = "macos")
+        && modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && !modifiers.shift
+    {
+        if key == "up" {
+            return GlobalShortcut::JumpPrompt(-1);
+        }
+        if key == "down" {
+            return GlobalShortcut::JumpPrompt(1);
         }
     }
     if command && !modifiers.alt && !modifiers.shift {
@@ -1346,6 +1396,7 @@ impl UtterApp {
             scrollbar_dragging: false,
             scrollbar_drag_offset: 0.0,
             tail_glide: None,
+            prompt_glide: None,
             caret_reset_at: now,
             input_focused_last_render: false,
             message_appeared_at: HashMap::new(),
@@ -1353,6 +1404,23 @@ impl UtterApp {
             thinking_panel: None,
             activity_rows: Default::default(),
             expanded_groups: HashSet::new(),
+            collapsed_messages: HashSet::new(),
+            collapsed_live_work: HashSet::new(),
+            timeline_hovered: None,
+            timeline_last_hovered: None,
+            timeline_hover_anim: 0.0,
+            timeline_pressed: None,
+            timeline_click_ripple: None,
+            timeline_active_track: None,
+            timeline_active_target: None,
+            timeline_card_y: None,
+            timeline_card_y_target: None,
+            timeline_card_swap: None,
+            sticky_prompt_anim: 0.0,
+            sticky_prompt_last: None,
+            prompt_jump_highlight: None,
+            regen_settled: None,
+            regen_restored: None,
             done_pill_state: None,
             hovers,
             theme_from: initial_theme,
@@ -1528,6 +1596,7 @@ impl UtterApp {
             }
         });
         transitioning |= self.advance_tail_glide(now);
+        transitioning |= self.advance_prompt_glide(now);
         let tip_target = self.hovered_pill.is_some();
         let scrolled_up = self.is_scrolled_up();
         let composer_focused = self.composer_input.read(cx).focus_handle.is_focused(window);
@@ -1539,12 +1608,20 @@ impl UtterApp {
                 .read(cx)
                 .focus_handle
                 .is_focused(window);
+        let sticky_target = self.has_sticky_prompt_now();
+        let timeline_tip_target = self.timeline_hovered.is_some() && !self.has_blocking_modal();
         for (value, target, cue) in [
             (&mut self.sidebar_anim, !self.sidebar_collapsed, Sidebar),
             (&mut self.search_anim, self.search_open, Search),
             (&mut self.thread_find_anim, self.thread_find_open, Search),
             (&mut self.scroll_btn_anim, scrolled_up, ScrollButton),
             (&mut self.pill_tooltip_anim, tip_target, Tooltip),
+            (&mut self.sticky_prompt_anim, sticky_target, StickyPrompt),
+            (
+                &mut self.timeline_hover_anim,
+                timeline_tip_target,
+                TimelineCard,
+            ),
             (
                 &mut self.ostaver_hover_anim,
                 self.ostaver_hovered,
@@ -1570,6 +1647,50 @@ impl UtterApp {
         }
         if self.pill_tooltip_anim == 0.0 && !tip_target {
             self.last_hovered_pill = None;
+        }
+        if self.timeline_hover_anim == 0.0 && !timeline_tip_target {
+            self.timeline_last_hovered = None;
+            self.timeline_card_y = None;
+            self.timeline_card_y_target = None;
+            self.timeline_card_swap = None;
+        }
+        if self.timeline_click_ripple.as_ref().is_some_and(|(_, at)| {
+            now.saturating_duration_since(*at).as_secs_f32() >= motion.duration(TimelineRipple)
+        }) {
+            self.timeline_click_ripple = None;
+        }
+        if self.timeline_card_swap.is_some_and(|at| {
+            now.saturating_duration_since(at).as_secs_f32() >= motion.duration(TimelineContent)
+        }) {
+            self.timeline_card_swap = None;
+        }
+        if let Some(track) = self.timeline_active_track
+            && !track.running(now, motion, TimelineActive)
+        {
+            self.timeline_active_track = None;
+        }
+        if let Some(track) = self.timeline_card_y
+            && !track.running(now, motion, TimelineGlide)
+        {
+            self.timeline_card_y = None;
+        }
+        if self.sticky_prompt_anim == 0.0 && !sticky_target {
+            self.sticky_prompt_last = None;
+        }
+        if self.prompt_jump_highlight.as_ref().is_some_and(|(_, at)| {
+            now.saturating_duration_since(*at).as_secs_f32() >= motion.duration(PromptJumpPulse)
+        }) {
+            self.prompt_jump_highlight = None;
+        }
+        if self.regen_settled.as_ref().is_some_and(|(_, at)| {
+            now.saturating_duration_since(*at).as_secs_f32() >= motion.duration(RegenSettle)
+        }) {
+            self.regen_settled = None;
+        }
+        if self.regen_restored.as_ref().is_some_and(|(_, at)| {
+            now.saturating_duration_since(*at).as_secs_f32() >= motion.duration(RegenFade)
+        }) {
+            self.regen_restored = None;
         }
 
         if self
@@ -1688,6 +1809,19 @@ impl UtterApp {
         let revealing = self.advance_reply(now);
         self.thinking_panel
             .take_if(|panel| !decor_live || !panel.track.running(now, motion, ThinkingPanel));
+        let regen_fading = self.active_generation().is_some_and(|run| {
+            run.replace_id.is_some()
+                && now.saturating_duration_since(run.started).as_secs_f32()
+                    < motion.duration(RegenFade)
+        });
+        let nav_animating = self.prompt_jump_highlight.is_some()
+            || self.timeline_click_ripple.is_some()
+            || self.timeline_active_track.is_some()
+            || self.timeline_card_y.is_some()
+            || self.timeline_card_swap.is_some()
+            || self.regen_settled.is_some()
+            || self.regen_restored.is_some()
+            || regen_fading;
         let functional = decor_live
             && (self.intro_animating()
                 || transitioning
@@ -1700,6 +1834,7 @@ impl UtterApp {
                         || revealing
                         || self.thinking_panel.is_some()
                         || !self.message_appeared_at.is_empty()
+                        || nav_animating
                         || empty_animating
                         || header_animating
                         || popover_animating
@@ -1743,12 +1878,16 @@ impl UtterApp {
         let on_change = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             let was_live = this.decor_live;
             let now = Instant::now();
-            let resumed_toast = (!window.is_window_active() || !window.is_visible())
+            let inactive_or_hidden = !window.is_window_active() || !window.is_visible();
+            let resumed_toast = inactive_or_hidden
                 && this
                     .toast
                     .as_mut()
                     .is_some_and(|toast| toast.clock.set_hovered(false, now));
-            if this.sync_decor(window, now) != was_live || resumed_toast {
+            let cleared_timeline = inactive_or_hidden
+                && (this.timeline_hovered.take().is_some()
+                    || this.timeline_pressed.take().is_some());
+            if this.sync_decor(window, now) != was_live || resumed_toast || cleared_timeline {
                 cx.notify();
             }
         };
@@ -1820,6 +1959,23 @@ impl UtterApp {
             );
             glide.started_at = motion_start_at(now, p, mode.duration(MotionCue::TailGlide));
         }
+        if let Some(glide) = self.prompt_glide.as_mut() {
+            if mode.animated() {
+                let p = old.progress(
+                    MotionCue::PromptGlide,
+                    now.saturating_duration_since(glide.started_at)
+                        .as_secs_f32(),
+                );
+                glide.started_at = motion_start_at(now, p, mode.duration(MotionCue::PromptGlide));
+            } else {
+                let row = glide.row_index;
+                self.prompt_glide = None;
+                self.messages_scroll.scroll_to(ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.0),
+                });
+            }
+        }
         self.motion_settled_at = Some(now);
         self.starter_flight = None;
         self.slash_palette.settle();
@@ -1833,6 +1989,14 @@ impl UtterApp {
         self.message_appeared_at.clear();
         self.reply_reveal = None;
         self.thinking_panel = None;
+        self.prompt_jump_highlight = None;
+        self.timeline_pressed = None;
+        self.timeline_click_ripple = None;
+        self.timeline_active_track = None;
+        self.timeline_card_y = None;
+        self.timeline_card_swap = None;
+        self.regen_settled = None;
+        self.regen_restored = None;
         self.decor_pacer.cancel();
         if let Some(toast) = self.toast.as_mut() {
             toast.clock.settle_entrance();
@@ -2010,6 +2174,7 @@ impl UtterApp {
     /// Explicit navigation glides over at most one viewport so a distant jump
     /// never lays out every intervening conversation row.
     pub(super) fn jump_to_tail(&mut self, cx: &mut Context<Self>) {
+        self.cancel_prompt_glide();
         let mode = self.settings.motion;
         let max = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
         let current = f32::from(self.messages_scroll.scroll_px_offset_for_scrollbar().y).abs();
@@ -2029,6 +2194,54 @@ impl UtterApp {
 
     pub(super) fn cancel_tail_glide(&mut self) {
         self.tail_glide = None;
+    }
+
+    pub(super) fn cancel_prompt_glide(&mut self) {
+        self.prompt_glide = None;
+    }
+
+    pub(super) fn prompt_glide_target_index(&self) -> Option<usize> {
+        self.prompt_glide.as_ref().and_then(|g| g.prompt_index)
+    }
+
+    pub(super) fn is_prompt_gliding(&self) -> bool {
+        self.prompt_glide.is_some()
+    }
+
+    fn advance_prompt_glide(&mut self, now: Instant) -> bool {
+        let Some(glide) = &self.prompt_glide else {
+            return false;
+        };
+        if self.active_id != self.message_list_chat {
+            self.cancel_prompt_glide();
+            return false;
+        }
+        let p = self.settings.motion.progress(
+            MotionCue::PromptGlide,
+            now.saturating_duration_since(glide.started_at)
+                .as_secs_f32(),
+        );
+        let max_y = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
+        if p >= 1.0 {
+            let row_index = glide.row_index;
+            let at_bottom = glide.target_y >= max_y - 1.0;
+            self.prompt_glide = None;
+            if at_bottom {
+                self.messages_scroll
+                    .set_offset_from_scrollbar(point(px(0.0), px(-max_y)));
+            } else {
+                self.messages_scroll.scroll_to(ListOffset {
+                    item_ix: row_index,
+                    offset_in_item: px(0.0),
+                });
+            }
+            return false;
+        }
+        let eased = ease_glide(p);
+        let y = (glide.from_y + (glide.target_y - glide.from_y) * eased).clamp(0.0, max_y);
+        self.messages_scroll
+            .set_offset_from_scrollbar(point(px(0.0), px(-y)));
+        true
     }
 
     fn advance_tail_glide(&mut self, now: Instant) -> bool {
@@ -2086,6 +2299,149 @@ impl UtterApp {
         let scrolled = f32::from(self.messages_scroll.scroll_px_offset_for_scrollbar().y).abs();
         let dist_from_bottom = (max_y - scrolled).max(0.0);
         dist_from_bottom > 72.0
+    }
+
+    /// Cheap check used by `step_frame` to drive the sticky user prompt reveal.
+    pub(super) fn has_sticky_prompt_now(&self) -> bool {
+        if self.thread_find_open || self.prompt_glide.is_some() || self.activity_rows.len() == 0 {
+            return false;
+        }
+        let Some(chat) = self.active_chat() else {
+            return false;
+        };
+        if chat.messages.is_empty() {
+            return false;
+        }
+        let top = self.messages_scroll.logical_scroll_top();
+        let top_row = top.item_ix.min(self.activity_rows.len().saturating_sub(1));
+        let mut owner_row: Option<usize> = None;
+        for row in (0..=top_row).rev() {
+            if let Some(range) = self.activity_rows.range(row)
+                && chat
+                    .messages
+                    .get(range.start)
+                    .is_some_and(|m| m.role == Role::User)
+            {
+                owner_row = Some(row);
+                break;
+            }
+        }
+        let Some(owner_row) = owner_row else {
+            return false;
+        };
+        let offset_px: f32 = top.offset_in_item.into();
+        top_row > owner_row || (top_row == owner_row && offset_px > 58.0)
+    }
+
+    /// Smoothly glides the conversation list to a prompt row and briefly pulses
+    /// the prompt bubble so the eye locks onto the destination.
+    pub(super) fn jump_to_prompt_row(
+        &mut self,
+        row_index: usize,
+        prompt_index: Option<usize>,
+        message_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = self.settings.motion;
+        self.cancel_tail_glide();
+        self.cancel_prompt_glide();
+        self.messages_scroll.set_follow_mode(FollowMode::Normal);
+
+        let from_y = f32::from(self.messages_scroll.scroll_px_offset_for_scrollbar().y).abs();
+        let max_y = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
+        let viewport = f32::from(self.messages_scroll.viewport_bounds().size.height).max(320.0);
+
+        self.messages_scroll.scroll_to(ListOffset {
+            item_ix: row_index,
+            offset_in_item: px(0.0),
+        });
+        let target_y = f32::from(self.messages_scroll.scroll_px_offset_for_scrollbar().y)
+            .abs()
+            .min(max_y);
+
+        if mode.animated() && (target_y - from_y).abs() > 2.0 {
+            let max_travel = viewport * 1.25;
+            let delta = target_y - from_y;
+            let start_y = if delta.abs() > max_travel {
+                (target_y - delta.signum() * max_travel).clamp(0.0, max_y)
+            } else {
+                from_y
+            };
+            self.messages_scroll
+                .set_offset_from_scrollbar(point(px(0.0), px(-start_y)));
+            self.prompt_glide = Some(PromptGlide {
+                row_index,
+                prompt_index,
+                from_y: start_y,
+                target_y,
+                started_at: Instant::now(),
+            });
+        }
+        if mode.animated() {
+            if let Some(pidx) = prompt_index {
+                self.retarget_timeline_active(pidx);
+            }
+            if let Some(id) = message_id {
+                self.prompt_jump_highlight = Some((id, Instant::now()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn retarget_timeline_active(&mut self, next_idx: usize) {
+        let mode = self.settings.motion;
+        let prev = self.timeline_active_target;
+        self.timeline_active_target = Some(next_idx);
+        if !mode.animated() {
+            self.timeline_active_track = None;
+            return;
+        }
+        if let Some(prev_idx) = prev
+            && prev_idx != next_idx
+        {
+            self.timeline_active_track = Some(crate::ui::animations::MotionTrack::retarget(
+                self.timeline_active_track,
+                prev_idx as f32,
+                next_idx as f32,
+                Instant::now(),
+                mode,
+                MotionCue::TimelineActive,
+            ));
+        }
+    }
+
+    /// Jumps to the previous (`direction < 0`) or next (`direction > 0`) user
+    /// prompt in the active conversation.
+    pub(super) fn jump_adjacent_prompt(&mut self, direction: isize, cx: &mut Context<Self>) {
+        if self.thread_find_open {
+            return;
+        }
+        let Some(chat) = self.active_chat() else {
+            return;
+        };
+        if chat.messages.is_empty() || self.activity_rows.len() == 0 {
+            return;
+        }
+        let timeline =
+            super::timeline::ConversationTimeline::build(&chat.messages, &self.activity_rows);
+        let top = self.messages_scroll.logical_scroll_top();
+        let offset_px: f32 = top.offset_in_item.into();
+        if let Some((row, id)) = timeline.adjacent_prompt(top.item_ix, offset_px, direction) {
+            let pidx = timeline.active_prompt_index(row);
+            self.jump_to_prompt_row(row, pidx, Some(id), cx);
+        }
+    }
+
+    /// Toggles collapsed/expanded presentation for an individual conversation message.
+    pub(super) fn toggle_collapse_message(&mut self, id: &str, cx: &mut Context<Self>) {
+        let collapsed = !self.collapsed_messages.remove(id);
+        if collapsed {
+            self.collapsed_messages.insert(id.to_owned());
+        }
+        self.cancel_tail_glide();
+        self.cancel_prompt_glide();
+        self.messages_scroll.set_follow_mode(FollowMode::Normal);
+        cx.notify();
     }
 
     /// The concrete palette look for the current mode (Auto resolves via the
@@ -4702,6 +5058,10 @@ impl UtterApp {
             GlobalShortcut::CycleTab(backwards) => {
                 self.cycle_tab(backwards, cx);
             }
+            GlobalShortcut::JumpPrompt(direction) => {
+                self.jump_adjacent_prompt(direction, cx);
+                cx.stop_propagation();
+            }
             GlobalShortcut::Command(norm_key) => {
                 if norm_key == "k" {
                     self.new_chat(cx);
@@ -5104,6 +5464,30 @@ mod shortcut_tests {
         assert_eq!(
             classify_global_shortcut("}", cmd_shift),
             GlobalShortcut::CycleTab(false)
+        );
+
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_global_shortcut("up", alt),
+            GlobalShortcut::JumpPrompt(-1)
+        );
+        assert_eq!(
+            classify_global_shortcut("down", alt),
+            GlobalShortcut::JumpPrompt(1)
+        );
+        // AltGr (Ctrl+Alt) must never hijack prompt navigation.
+        assert_eq!(
+            classify_global_shortcut(
+                "up",
+                Modifiers {
+                    control: true,
+                    ..alt
+                }
+            ),
+            GlobalShortcut::None
         );
     }
 }

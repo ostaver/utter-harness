@@ -9,10 +9,26 @@ impl UtterApp {
     fn reset_chat_motion(&mut self) {
         self.reply_reveal = None;
         self.thinking_panel = None;
+        self.timeline_hovered = None;
+        self.timeline_last_hovered = None;
+        self.timeline_hover_anim = 0.0;
+        self.timeline_pressed = None;
+        self.timeline_click_ripple = None;
+        self.timeline_active_track = None;
+        self.timeline_active_target = None;
+        self.timeline_card_y = None;
+        self.timeline_card_y_target = None;
+        self.timeline_card_swap = None;
+        self.sticky_prompt_anim = 0.0;
+        self.sticky_prompt_last = None;
+        self.prompt_jump_highlight = None;
+        self.regen_settled = None;
+        self.regen_restored = None;
         self.cancel_prediction();
         self.star_border.set_hovered(false);
         self.star_border.settle();
         self.cancel_tail_glide();
+        self.cancel_prompt_glide();
     }
 
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {

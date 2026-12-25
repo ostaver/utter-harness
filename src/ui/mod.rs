@@ -22,6 +22,7 @@ pub mod tabs;
 pub mod text_input;
 mod thought_line;
 mod thread_find;
+mod timeline;
 pub mod titlebar;
 mod toast_clock;
 mod tooltip;

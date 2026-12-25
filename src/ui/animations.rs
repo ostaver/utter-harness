@@ -48,6 +48,16 @@ pub(super) enum MotionCue {
     SettingsDropdown,
     SettingsBar,
     ValuePulse,
+    StickyPrompt,
+    TimelineCard,
+    TimelineGlide,
+    TimelineActive,
+    TimelineRipple,
+    TimelineContent,
+    PromptGlide,
+    RegenFade,
+    RegenSettle,
+    PromptJumpPulse,
 }
 
 impl MotionMode {
@@ -98,6 +108,16 @@ impl MotionMode {
             SettingsDropdown => (0.24, 0.12),
             SettingsBar => (0.42, 0.20),
             ValuePulse => (0.28, 0.14),
+            StickyPrompt => (0.26, 0.13),
+            TimelineCard => (0.28, 0.14),
+            TimelineGlide => (0.26, 0.13),
+            TimelineActive => (0.36, 0.18),
+            TimelineRipple => (0.44, 0.22),
+            TimelineContent => (0.20, 0.10),
+            PromptGlide => (0.42, 0.20),
+            RegenFade => (0.28, 0.14),
+            RegenSettle => (0.34, 0.16),
+            PromptJumpPulse => (0.65, 0.30),
         };
         self.travel(full, balanced)
     }
@@ -953,6 +973,169 @@ pub fn render_ruled_scrollbar(
             }
         },
     )
+    .size_full()
+}
+
+const ROUNDED_RECT_K: f32 = 0.552_284_8;
+
+/// Traces a subpixel-centered rounded square into `pb` for analytically antialiased vector fills/strokes.
+fn trace_rounded_square(pb: &mut PathBuilder, cx: f32, cy: f32, half: f32, radius: f32) {
+    let r = radius.clamp(0.0, half);
+    let k = r * ROUNDED_RECT_K;
+    let l = cx - half;
+    let t = cy - half;
+    let ri = cx + half;
+    let b = cy + half;
+
+    pb.move_to(point(px(l + r), px(t)));
+    pb.line_to(point(px(ri - r), px(t)));
+    if r > 0.05 {
+        pb.cubic_bezier_to(
+            point(px(ri), px(t + r)),
+            point(px(ri - r + k), px(t)),
+            point(px(ri), px(t + r - k)),
+        );
+    }
+    pb.line_to(point(px(ri), px(b - r)));
+    if r > 0.05 {
+        pb.cubic_bezier_to(
+            point(px(ri - r), px(b)),
+            point(px(ri), px(b - r + k)),
+            point(px(ri - r + k), px(b)),
+        );
+    }
+    pb.line_to(point(px(l + r), px(b)));
+    if r > 0.05 {
+        pb.cubic_bezier_to(
+            point(px(l), px(b - r)),
+            point(px(l + r - k), px(b)),
+            point(px(l), px(b - r + k)),
+        );
+    }
+    pb.line_to(point(px(l), px(t + r)));
+    if r > 0.05 {
+        pb.cubic_bezier_to(
+            point(px(l + r), px(t)),
+            point(px(l), px(t + r - k)),
+            point(px(l + r - k), px(t)),
+        );
+    }
+    pb.close();
+}
+
+/// Per-marker visual state passed into the antialiased timeline rail canvas.
+#[derive(Clone, Copy)]
+pub struct TimelineCubeVisual {
+    pub hover_p: f32,
+    pub active_w: f32,
+    pub prox_w: f32,
+    pub press_w: f32,
+}
+
+/// Antialiased vector canvas for the left-side conversation timeline rail.
+/// Draws subpixel-centered rounded cubes with analytically antialiased Bezier corners,
+/// gentle active/hover halos, and an expanding accent click ripple.
+pub fn render_timeline_rail_canvas(
+    theme: UtterTheme,
+    cubes: Vec<TimelineCubeVisual>,
+    step_px: f32,
+    cube_base: f32,
+    ripple: Option<(usize, f32)>,
+) -> impl IntoElement {
+    let rest_color = hover_mix(
+        theme.bg,
+        theme.muted,
+        if theme.contrast { 0.68 } else { 0.48 },
+    );
+
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let count = cubes.len();
+            if count == 0 {
+                return;
+            }
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let total_h = step_px * count as f32;
+            let rail_top = oy + (h - total_h) * 0.5;
+            // Align all cubes to the exact same physical-pixel centerline across 1x/1.5x/2x DPI
+            // so scaling never wobbles horizontally on Windows, macOS Retina, or Linux Wayland.
+            let scale = window.scale_factor().max(1.0);
+            let cx = ((ox + w * 0.5) * scale).round() / scale;
+
+            for (i, cube) in cubes.iter().enumerate() {
+                let cy = rail_top + (i as f32 + 0.5) * step_px;
+                let hp = cube.hover_p.clamp(0.0, 1.0);
+                let aw = cube.active_w.clamp(0.0, 1.0);
+                let pw = cube.prox_w.clamp(0.0, 1.0);
+                let press = cube.press_w.clamp(0.0, 1.0);
+
+                let size_px = (cube_base + 1.45 * aw + 1.95 * hp + 0.65 * pw - 0.9 * press)
+                    .clamp(4.2, step_px - 1.5);
+                let half = size_px * 0.5;
+                let corner_r = (size_px * 0.32).clamp(1.6, 3.2);
+
+                let neighbor_c = hover_mix(rest_color, theme.muted, pw * 0.65);
+                let active_c = hover_mix(neighbor_c, theme.fg, aw);
+                let hovered_c = hover_mix(active_c, theme.accent, hp);
+                let fill_c = hover_mix(hovered_c, theme.accent_hover, press * 0.45);
+
+                // Subtle soft halo behind hovered or active cube for smooth optical separation.
+                let halo_strength = hp.max(aw * 0.45);
+                if halo_strength > 0.02 {
+                    let halo_rgb = hover_mix(theme.fg, theme.accent, hp);
+                    let halo_half = half + 1.45 * halo_strength;
+                    let halo_r = (corner_r + 0.95 * halo_strength).min(halo_half);
+                    let mut halo_pb = PathBuilder::fill();
+                    trace_rounded_square(&mut halo_pb, cx, cy, halo_half, halo_r);
+                    if let Ok(path) = halo_pb.build() {
+                        window.paint_path(path, with_alpha(halo_rgb, 0.14 * halo_strength));
+                    }
+                }
+
+                // Expanding rounded-square click ripple ring.
+                if let Some((ridx, p)) = ripple
+                    && ridx == i
+                    && (0.0..1.0).contains(&p)
+                {
+                    let eased = ease_glide(p);
+                    let alpha = (1.0 - eased) * 0.58;
+                    if alpha > 0.01 {
+                        let ring_half = half + 0.9 + 5.6 * eased;
+                        let ring_r = (corner_r + 1.8 * eased).min(ring_half);
+                        let stroke_w = lerp(1.35, 0.7, eased);
+                        let mut ring_pb = PathBuilder::stroke(px(stroke_w));
+                        trace_rounded_square(&mut ring_pb, cx, cy, ring_half, ring_r);
+                        if let Ok(path) = ring_pb.build() {
+                            window.paint_path(path, with_alpha(theme.accent, alpha));
+                        }
+                    }
+                }
+
+                // Main analytically antialiased rounded cube.
+                let mut pb = PathBuilder::fill();
+                trace_rounded_square(&mut pb, cx, cy, half, corner_r);
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, fill_c);
+                }
+
+                // Strong-contrast crisp outer edge on active or hovered cubes.
+                if theme.contrast && (aw > 0.05 || hp > 0.05) {
+                    let rim_alpha = (0.35 * aw + 0.45 * hp).clamp(0.0, 0.8);
+                    let mut rim_pb = PathBuilder::stroke(px(1.0));
+                    trace_rounded_square(&mut rim_pb, cx, cy, half, corner_r);
+                    if let Ok(path) = rim_pb.build() {
+                        window.paint_path(path, with_alpha(theme.accent, rim_alpha));
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
     .size_full()
 }
 

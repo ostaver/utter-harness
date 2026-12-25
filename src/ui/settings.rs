@@ -794,7 +794,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Shortcuts,
             title: text.settings_tab_shortcuts(),
             description: text.settings_sub_shortcuts(),
-            keywords: "keyboard shortcuts hotkeys keybindings ctrl cmd tab find slash escape",
+            keywords: "keyboard shortcuts hotkeys keybindings ctrl cmd alt tab find slash escape prompt jump navigate",
         },
         SettingsSearchEntry {
             id: "model",
@@ -3667,10 +3667,17 @@ impl UtterApp {
         .map(|(label, keys)| shortcut_row_layout(theme, label, keys).into_any_element())
         .collect();
 
+        let alt_key: &'static str = if cfg!(target_os = "macos") {
+            "⌥"
+        } else {
+            "Alt"
+        };
         let composer_rows: Vec<AnyElement> = [
             (text.shortcut_send_message(), send_keys),
             (text.shortcut_new_line(), newline_keys),
             (text.shortcut_find_chat(), &[mod_key, "F"][..]),
+            (text.shortcut_prev_prompt(), &[alt_key, "↑"][..]),
+            (text.shortcut_next_prompt(), &[alt_key, "↓"][..]),
             (text.shortcut_slash_commands(), &["/"][..]),
             (text.shortcut_dismiss_stop(), &["Esc"][..]),
         ]

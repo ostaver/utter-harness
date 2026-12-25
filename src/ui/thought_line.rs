@@ -3,6 +3,7 @@
 use super::animations::{HOVER_CONTROL, MotionCue, matrix_grid, shimmer_label, thought_time};
 use super::app::UtterApp;
 use super::generation::Generation;
+use super::tooltip::ControlHint;
 use crate::models::{Message, Role};
 use crate::theme::hover_mix;
 use crate::theme::radius;
@@ -61,6 +62,10 @@ impl ActivityRows {
             }
             self.ends.push(i);
         }
+        self.ends.len()
+    }
+
+    pub fn len(&self) -> usize {
         self.ends.len()
     }
 
@@ -259,7 +264,7 @@ impl UtterApp {
         let live = run.is_some();
         let animated = self.decor_live && mode.animated();
         let open = if live {
-            tools
+            tools && !self.collapsed_live_work.contains(id)
         } else {
             self.expanded_thinking.contains(id)
         };
@@ -291,8 +296,35 @@ impl UtterApp {
                 .unwrap_or(run.started)
                 .elapsed()
                 .as_secs_f32();
+            let tid = id.to_owned();
             head = head
                 .aria_label(label)
+                .when(tools, |el| {
+                    el.hint(
+                        if open {
+                            text.collapse_reasoning()
+                        } else {
+                            text.expand_reasoning()
+                        },
+                        cx,
+                    )
+                    .role(gpui::Role::Button)
+                    .aria_expanded(open)
+                    .cursor_pointer()
+                    .when(!self.has_blocking_modal(), |el| el.tab_index(0))
+                    .focus_visible(|s| s.bg(theme.accent_soft))
+                    .on_hover(cx.listener({
+                        let key = key.clone();
+                        move |this, hovered: &bool, _, cx| this.set_hover(&key, *hovered, cx)
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed_live_work.remove(&tid) {
+                            this.collapsed_live_work.insert(tid.clone());
+                        }
+                        cx.notify();
+                    }))
+                })
                 .child(matrix_grid(
                     theme,
                     run.phase,
@@ -320,7 +352,19 @@ impl UtterApp {
                         } else {
                             seconds.floor()
                         })),
-                );
+                )
+                .when(tools, |el| {
+                    el.child(
+                        svg()
+                            .path(if open {
+                                "icons/chevron-up.svg"
+                            } else {
+                                "icons/chevron-down.svg"
+                            })
+                            .size(px(13.0))
+                            .text_color(ink),
+                    )
+                });
         } else {
             let elapsed = if tools {
                 turn.last().and_then(|m| m.work_ms)
@@ -334,6 +378,14 @@ impl UtterApp {
             };
             let tid = id.to_owned();
             head = head
+                .hint(
+                    if open {
+                        text.collapse_reasoning()
+                    } else {
+                        text.expand_reasoning()
+                    },
+                    cx,
+                )
                 .role(gpui::Role::Button)
                 .aria_expanded(open)
                 .cursor_pointer()

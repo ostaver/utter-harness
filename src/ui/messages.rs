@@ -1,12 +1,14 @@
 use super::thought_line::{action_icon, requests_tools};
+use super::timeline::{ConversationTimeline, collapsed_message_summary, format_message_timestamp};
 use crate::app_text::{Language, Notice, term};
 use crate::assets::FONT_MONO;
 use crate::models::{AgentPhase, Message, Role};
 use crate::theme::radius;
-use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows};
+use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows, with_alpha};
 use crate::ui::animations::{
     HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack, ThinkingPanel,
-    render_dashed_rule, render_matrix_pill, render_ruled_scrollbar,
+    TimelineCubeVisual, render_dashed_rule, render_matrix_pill, render_ruled_scrollbar,
+    render_timeline_rail_canvas,
 };
 use crate::ui::app::{CompletionOverrides, UtterApp};
 use crate::ui::icons::Icon;
@@ -15,7 +17,7 @@ use crate::ui::thread_find::FindChange;
 use crate::ui::tooltip::ControlHint;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-
+use std::sync::Arc;
 use std::time::Instant;
 
 impl UtterApp {
@@ -152,8 +154,68 @@ impl UtterApp {
             .y
             .into();
         let max_scroll_y: f32 = f32::from(self.messages_scroll.max_offset_for_scrollbar().y).abs();
+        let viewport_bounds = self.messages_scroll.viewport_bounds();
+        let viewport_h: f32 = viewport_bounds.size.height.into();
+        let viewport_w: f32 = viewport_bounds.size.width.into();
         let scrollbar_hp = self.hover_p("chat:scrollbar", HOVER_CONTROL, cx);
         let scrollbar_dragging = self.scrollbar_dragging;
+        let mode = self.settings.motion;
+        let now_local = chrono::Local::now();
+
+        let timeline: Option<Arc<ConversationTimeline>> = if !is_filtered && has_messages {
+            active_idx.and_then(|idx| self.chats.get(idx)).map(|chat| {
+                Arc::new(ConversationTimeline::build(
+                    &chat.messages,
+                    &self.activity_rows,
+                ))
+            })
+        } else {
+            None
+        };
+        let show_timeline = timeline.as_ref().is_some_and(|tl| !tl.prompts.is_empty());
+        let top_scroll = self.messages_scroll.logical_scroll_top();
+        let active_prompt_idx = timeline
+            .as_ref()
+            .and_then(|tl| tl.active_prompt_index(top_scroll.item_ix));
+        let desired_active_idx = self.prompt_glide_target_index().or(active_prompt_idx);
+        let now_anim = Instant::now();
+        if let Some(next_idx) = desired_active_idx
+            && self.timeline_active_target != Some(next_idx)
+        {
+            self.retarget_timeline_active(next_idx);
+            if self.timeline_active_track.is_some() && self.decor_live {
+                window.request_animation_frame();
+            }
+        }
+        let active_pos: Option<f32> = self.timeline_active_track.map_or_else(
+            || desired_active_idx.map(|i| i as f32),
+            |track| Some(track.sample(now_anim, mode, MotionCue::TimelineActive)),
+        );
+        let live_sticky = if find_open || self.is_prompt_gliding() {
+            None
+        } else {
+            timeline
+                .as_ref()
+                .and_then(|tl| {
+                    tl.sticky_prompt_for_scroll(
+                        top_scroll.item_ix,
+                        top_scroll.offset_in_item.into(),
+                    )
+                })
+                .cloned()
+        };
+        if let Some(marker) = live_sticky.as_ref() {
+            self.sticky_prompt_last = Some(marker.clone());
+        }
+        let sticky_marker = live_sticky
+            .as_ref()
+            .or(self.sticky_prompt_last.as_ref())
+            .cloned();
+        let sticky_anim = self.sticky_prompt_anim;
+        let show_sticky =
+            !is_filtered && !find_visible && sticky_anim > 0.01 && sticky_marker.is_some();
+        let needs_rail_clearance = show_timeline && viewport_w > 0.0 && viewport_w < 840.0;
+        let timeline_for_rows = timeline.clone();
 
         let hp_find_close = self.hover_p("msg:find-close", HOVER_ICON, cx);
 
@@ -167,6 +229,7 @@ impl UtterApp {
             .flex_col()
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
                 this.cancel_tail_glide();
+                this.cancel_prompt_glide();
             }))
             .when(scrollbar_dragging, |el| {
                 let entity = cx.entity().downgrade();
@@ -228,6 +291,14 @@ impl UtterApp {
                             let Some(range) = range else {
                                 return Empty.into_any_element();
                             };
+                            let consecutive_agent = timeline_for_rows
+                                .as_ref()
+                                .and_then(|tl| tl.consecutive_agent_row.get(row).copied())
+                                .unwrap_or(false);
+                            let new_exchange = timeline_for_rows
+                                .as_ref()
+                                .and_then(|tl| tl.new_exchange_row.get(row).copied())
+                                .unwrap_or(false);
                             div()
                                 .w_full()
                                 .child(
@@ -235,7 +306,12 @@ impl UtterApp {
                                         .mx_auto()
                                         .max_w(px(768.))
                                         .w_full()
-                                        .px_6()
+                                        .pl(if needs_rail_clearance {
+                                            px(36.0)
+                                        } else {
+                                            px(24.0)
+                                        })
+                                        .pr_6()
                                         .when(row == 0, |el| el.pt(px(36.)))
                                         .pb(if row + 1 == count { px(96.) } else { px(28.) })
                                         .child(this.render_message_row(
@@ -243,6 +319,9 @@ impl UtterApp {
                                             is_filtered,
                                             active_idx,
                                             split_index,
+                                            consecutive_agent,
+                                            new_exchange,
+                                            now_local,
                                             cx,
                                         )),
                                 )
@@ -284,6 +363,553 @@ impl UtterApp {
                     .child(self.render_empty_state(cx))
                     .into_any_element()
             })
+            // Left-side Conversation Timeline Bar (antialiased rounded cubes + gliding preview card)
+            .when(show_timeline, |el| {
+                let tl = timeline.as_ref().unwrap();
+                let total_prompts = tl.prompts.len();
+                let avail_h = (viewport_h - 112.0).max(120.0);
+                let ideal_step = if total_prompts > 1 {
+                    (avail_h / total_prompts as f32).clamp(10.0, 15.0)
+                } else {
+                    15.0
+                };
+                let cube_base = if ideal_step < 12.0 { 5.8_f32 } else { 7.0_f32 };
+                let rail_total_h = ideal_step * total_prompts as f32;
+                let rail_top_y = (viewport_h - rail_total_h) * 0.5;
+                let blocking = self.has_blocking_modal();
+
+                let mut cube_hps = Vec::with_capacity(total_prompts);
+                for marker in &tl.prompts {
+                    let hkey = format!("tl:cube:{}", marker.prompt_index);
+                    cube_hps.push(self.hover_p(&hkey, HOVER_CONTROL, cx));
+                }
+
+                let mut cube_visuals = Vec::with_capacity(total_prompts);
+                for (i, &hp) in cube_hps.iter().enumerate() {
+                    let active_w = active_pos.map_or(0.0, |pos| {
+                        let d = (1.0 - (i as f32 - pos).abs()).clamp(0.0, 1.0);
+                        d * d * (3.0 - 2.0 * d)
+                    });
+                    let prox_w = if mode.animated() {
+                        let mut p = 0.0_f32;
+                        if i > 0 {
+                            p = p.max(cube_hps[i - 1] * 0.38);
+                        }
+                        if i + 1 < total_prompts {
+                            p = p.max(cube_hps[i + 1] * 0.38);
+                        }
+                        if i > 1 {
+                            p = p.max(cube_hps[i - 2] * 0.12);
+                        }
+                        if i + 2 < total_prompts {
+                            p = p.max(cube_hps[i + 2] * 0.12);
+                        }
+                        p
+                    } else {
+                        0.0
+                    };
+                    let press_w = if self.timeline_pressed == Some(i) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    cube_visuals.push(TimelineCubeVisual {
+                        hover_p: hp,
+                        active_w,
+                        prox_w,
+                        press_w,
+                    });
+                }
+
+                let ripple = self.timeline_click_ripple.and_then(|(ridx, at)| {
+                    if !mode.animated() {
+                        return None;
+                    }
+                    let p = mode.progress(MotionCue::TimelineRipple, self.motion_age(at));
+                    (p < 1.0).then_some((ridx, p))
+                });
+
+                let mut rail = div()
+                    .id("conversation-timeline-rail")
+                    .absolute()
+                    .left(px(5.0))
+                    .top(px(48.0))
+                    .bottom(px(48.0))
+                    .w(px(26.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            let mut changed = false;
+                            if this.timeline_hovered.is_some() {
+                                this.timeline_hovered = None;
+                                changed = true;
+                            }
+                            if this.timeline_pressed.is_some() {
+                                this.timeline_pressed = None;
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .child(render_timeline_rail_canvas(
+                        theme,
+                        cube_visuals,
+                        ideal_step,
+                        cube_base,
+                        ripple,
+                    ));
+
+                for marker in &tl.prompts {
+                    let pidx = marker.prompt_index;
+                    let row_idx = marker.row_index;
+                    let msg_id = marker.message_id.clone();
+                    let hkey = format!("tl:cube:{pidx}");
+
+                    rail = rail.child(
+                        div()
+                            .id(("timeline-cube", pidx))
+                            .role(gpui::Role::Button)
+                            .aria_label(marker.prompt_excerpt.clone())
+                            .cursor_pointer()
+                            .w(px(26.0))
+                            .h(px(ideal_step))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_hover(&hkey, *hovered, cx);
+                                if *hovered {
+                                    let switched =
+                                        this.timeline_last_hovered.is_some_and(|prev| prev != pidx)
+                                            && this.timeline_hover_anim > 0.02;
+                                    this.timeline_hovered = Some(pidx);
+                                    this.timeline_last_hovered = Some(pidx);
+                                    if switched && this.settings.motion.animated() {
+                                        this.timeline_card_swap = Some(Instant::now());
+                                    }
+                                    cx.notify();
+                                } else {
+                                    if this.timeline_hovered == Some(pidx) {
+                                        this.timeline_hovered = None;
+                                    }
+                                    if this.timeline_pressed == Some(pidx) {
+                                        this.timeline_pressed = None;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    window.prevent_default();
+                                    this.timeline_pressed = Some(pidx);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.timeline_pressed == Some(pidx) {
+                                        this.timeline_pressed = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.timeline_pressed = None;
+                                if this.settings.motion.animated() {
+                                    this.timeline_click_ripple = Some((pidx, Instant::now()));
+                                }
+                                this.jump_to_prompt_row(
+                                    row_idx,
+                                    Some(pidx),
+                                    Some(msg_id.clone()),
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+
+                let preview_idx = self.timeline_hovered.or(self.timeline_last_hovered);
+                let preview_anim = self.timeline_hover_anim;
+                let preview_card = if !blocking
+                    && preview_anim > 0.01
+                    && let Some(pidx) = preview_idx
+                    && let Some(marker) = tl.prompts.get(pidx)
+                {
+                    let eased = ease_glide(preview_anim);
+                    let fade = crate::theme::ease_reveal(preview_anim);
+                    let cube_center_y = rail_top_y + (pidx as f32 + 0.5) * ideal_step;
+                    let target_card_y =
+                        (cube_center_y - 62.0).clamp(52.0, (viewport_h - 176.0).max(52.0));
+                    let card_top = if !mode.animated() {
+                        self.timeline_card_y = None;
+                        self.timeline_card_y_target = Some(target_card_y);
+                        target_card_y
+                    } else {
+                        match self.timeline_card_y_target {
+                            None => {
+                                self.timeline_card_y_target = Some(target_card_y);
+                                self.timeline_card_y = None;
+                                target_card_y
+                            }
+                            Some(prev_y) if (prev_y - target_card_y).abs() > 0.5 => {
+                                self.timeline_card_y = Some(MotionTrack::retarget(
+                                    self.timeline_card_y,
+                                    prev_y,
+                                    target_card_y,
+                                    now_anim,
+                                    mode,
+                                    MotionCue::TimelineGlide,
+                                ));
+                                self.timeline_card_y_target = Some(target_card_y);
+                                if self.decor_live {
+                                    window.request_animation_frame();
+                                }
+                                self.timeline_card_y.map_or(target_card_y, |t| {
+                                    t.sample(now_anim, mode, MotionCue::TimelineGlide)
+                                })
+                            }
+                            Some(_) => self.timeline_card_y.map_or(target_card_y, |t| {
+                                t.sample(now_anim, mode, MotionCue::TimelineGlide)
+                            }),
+                        }
+                    };
+                    let left_px = 36.0 - (1.0 - eased) * mode.travel(12.0, 4.0);
+                    let lift_px = (1.0 - eased) * mode.travel(3.0, 1.0);
+                    let swap_p = self.timeline_card_swap.map_or(1.0, |at| {
+                        ease_glide(mode.progress(MotionCue::TimelineContent, self.motion_age(at)))
+                    });
+                    let content_opacity = 0.72 + 0.28 * swap_p;
+                    let content_shift = (1.0 - swap_p) * mode.travel(2.5, 1.0);
+                    let ts = marker
+                        .created_at
+                        .and_then(|ms| format_message_timestamp(ms, now_local));
+                    let reply_line = marker
+                        .reply_excerpt
+                        .clone()
+                        .unwrap_or_else(|| text.timeline_awaiting_reply().to_owned());
+
+                    Some(
+                        div()
+                            .id("conversation-timeline-preview")
+                            .absolute()
+                            .left(px(left_px))
+                            .top(px(card_top + lift_px))
+                            .w(px(320.0))
+                            .opacity(fade)
+                            .rounded(radius::LG)
+                            .border(px(theme.border_width()))
+                            .border_color(theme.border_strong())
+                            .bg(theme.surface)
+                            .shadow(crate::theme::scale_shadows(&theme.shadow_lg(), fade))
+                            .px_4()
+                            .py_3()
+                            .child(
+                                div()
+                                    .pt(px(content_shift))
+                                    .opacity(content_opacity)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .line_height(relative(1.38))
+                                            .text_color(theme.fg)
+                                            .child(marker.prompt_excerpt.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .line_height(relative(1.45))
+                                            .text_color(theme.muted)
+                                            .child(reply_line),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_0p5()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .text_color(with_alpha(theme.muted, 0.88))
+                                            .child(text.timeline_prompt_of(
+                                                marker.prompt_index + 1,
+                                                total_prompts,
+                                            ))
+                                            .when_some(ts, |b, ts| b.child(ts)),
+                                    ),
+                            ),
+                    )
+                } else {
+                    None
+                };
+
+                el.child(rail).children(preview_card)
+            })
+            // Sticky User Prompt bar when scrolled into a long response
+            .when(show_sticky, |el| {
+                let marker = sticky_marker.as_ref().unwrap();
+                let total_prompts = timeline.as_ref().map_or(1, |tl| tl.prompts.len().max(1));
+                let eased = ease_glide(sticky_anim);
+                let fade = crate::theme::ease_reveal(sticky_anim);
+                let top_px = 8.0 - (1.0 - eased) * mode.travel(10.0, 4.0);
+                let row_idx = marker.row_index;
+                let marker_pidx = marker.prompt_index;
+                let msg_id = marker.message_id.clone();
+                let can_prev = marker.prompt_index > 0;
+                let can_next = marker.prompt_index + 1 < total_prompts;
+                let ts = marker
+                    .created_at
+                    .and_then(|ms| format_message_timestamp(ms, now_local));
+                let hp_jump = self.hover_p("sticky:jump", HOVER_CONTROL, cx);
+                let hp_prev = self.hover_p("sticky:prev", HOVER_ICON, cx);
+                let hp_next = self.hover_p("sticky:next", HOVER_ICON, cx);
+
+                el.child(
+                    div()
+                        .id("sticky-prompt-bar-wrap")
+                        .absolute()
+                        .top(px(top_px))
+                        .left_0()
+                        .right_0()
+                        .opacity(fade)
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(768.0))
+                                .pl(if needs_rail_clearance {
+                                    px(36.0)
+                                } else {
+                                    px(24.0)
+                                })
+                                .pr_6()
+                                .child(
+                                    div()
+                                        .id("sticky-prompt-bar")
+                                        .occlude()
+                                        .w_full()
+                                        .rounded(radius::MD)
+                                        .border(px(theme.border_width()))
+                                        .border_color(theme.border_strong())
+                                        .bg(theme.surface)
+                                        .shadow(crate::theme::scale_shadows(
+                                            &theme.shadow_md(),
+                                            fade,
+                                        ))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("sticky-prompt-jump")
+                                                .hint(text.timeline_jump_to_prompt(), cx)
+                                                .role(gpui::Role::Button)
+                                                .cursor_pointer()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_1()
+                                                .py(px(2.0))
+                                                .rounded(radius::SM)
+                                                .bg(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.surface_2,
+                                                    hp_jump,
+                                                ))
+                                                .on_hover(cx.listener(
+                                                    |this, hovered: &bool, _, cx| {
+                                                        this.set_hover("sticky:jump", *hovered, cx);
+                                                    },
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                    window.prevent_default()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.jump_to_prompt_row(
+                                                        row_idx,
+                                                        Some(marker_pidx),
+                                                        Some(msg_id.clone()),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py(px(1.5))
+                                                        .rounded(radius::XS)
+                                                        .bg(theme.surface_2)
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.accent_ink)
+                                                        .child(text.timeline_prompt_of(
+                                                            marker.prompt_index + 1,
+                                                            total_prompts,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.fg)
+                                                        .child(marker.sticky_excerpt.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .when_some(ts, |b, ts| {
+                                                    b.child(
+                                                        div()
+                                                            .pr_1()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.muted)
+                                                            .child(ts),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("sticky-prompt-prev")
+                                                        .hint(text.timeline_prev_prompt(), cx)
+                                                        .role(gpui::Role::Button)
+                                                        .when(can_prev, |b| b.cursor_pointer())
+                                                        .flex()
+                                                        .size(px(22.0))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(radius::SM)
+                                                        .bg(hover_mix(
+                                                            gpui::rgba(0x00000000),
+                                                            theme.surface_2,
+                                                            if can_prev { hp_prev } else { 0.0 },
+                                                        ))
+                                                        .opacity(if can_prev { 1.0 } else { 0.35 })
+                                                        .on_hover(cx.listener(
+                                                            |this, h: &bool, _, cx| {
+                                                                this.set_hover(
+                                                                    "sticky:prev",
+                                                                    *h,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, window, _| {
+                                                                window.prevent_default();
+                                                            },
+                                                        )
+                                                        .when(can_prev, |b| {
+                                                            b.on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.jump_adjacent_prompt(
+                                                                        -1, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/chevron-up.svg")
+                                                                .size(px(13.0))
+                                                                .text_color(hover_mix(
+                                                                    theme.muted,
+                                                                    theme.fg,
+                                                                    if can_prev {
+                                                                        hp_prev
+                                                                    } else {
+                                                                        0.0
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("sticky-prompt-next")
+                                                        .hint(text.timeline_next_prompt(), cx)
+                                                        .role(gpui::Role::Button)
+                                                        .when(can_next, |b| b.cursor_pointer())
+                                                        .flex()
+                                                        .size(px(22.0))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(radius::SM)
+                                                        .bg(hover_mix(
+                                                            gpui::rgba(0x00000000),
+                                                            theme.surface_2,
+                                                            if can_next { hp_next } else { 0.0 },
+                                                        ))
+                                                        .opacity(if can_next { 1.0 } else { 0.35 })
+                                                        .on_hover(cx.listener(
+                                                            |this, h: &bool, _, cx| {
+                                                                this.set_hover(
+                                                                    "sticky:next",
+                                                                    *h,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, window, _| {
+                                                                window.prevent_default();
+                                                            },
+                                                        )
+                                                        .when(can_next, |b| {
+                                                            b.on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.jump_adjacent_prompt(
+                                                                        1, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/chevron-down.svg")
+                                                                .size(px(13.0))
+                                                                .text_color(hover_mix(
+                                                                    theme.muted,
+                                                                    theme.fg,
+                                                                    if can_next {
+                                                                        hp_next
+                                                                    } else {
+                                                                        0.0
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             // Interactive precision ruled-lines scrollbar (`global.css` lines 194-297)
             .when(has_messages && max_scroll_y > 4.0, |el| {
                 el.child(
@@ -303,6 +929,7 @@ impl UtterApp {
                             cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.cancel_tail_glide();
+                                this.cancel_prompt_glide();
                                 this.scrollbar_dragging = true;
                                 this.messages_scroll.scrollbar_drag_started();
                                 let bounds = this.messages_scroll.viewport_bounds();
@@ -687,12 +1314,16 @@ impl UtterApp {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_message_row(
         &mut self,
         range: std::ops::Range<usize>,
         filtered: bool,
         active_idx: Option<usize>,
         split_index: Option<usize>,
+        consecutive_agent: bool,
+        new_exchange: bool,
+        now_local: chrono::DateTime<chrono::Local>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text = self.settings.language;
@@ -747,15 +1378,52 @@ impl UtterApp {
             let enter_p = 1.0 - (1.0 - enter_alpha) * mode.travel(0.70, 0.17);
             let copy_key = format!("msg-{msg_id}");
             let copied_now = active_copied == Some(copy_key.as_str());
+            let row_collapsed = self.collapsed_messages.contains(first.id.as_str());
+            let hover_timestamp = msg
+                .created_at
+                .or(first.created_at)
+                .and_then(|ms| format_message_timestamp(ms, now_local));
+            let jump_pulse = self
+                .prompt_jump_highlight
+                .as_ref()
+                .filter(|(id, _)| id == first.id.as_str())
+                .map_or(0.0, |(_, at)| {
+                    1.0 - ease_glide(
+                        mode.progress(MotionCue::PromptJumpPulse, self.motion_age(*at)),
+                    )
+                });
 
             match first.role {
                 Role::User => {
                     let copy_msg_id = msg.id.clone();
                     let edit_id = msg.id.clone();
+                    let collapse_id = first.id.clone();
+                    let collapse_id_bar = first.id.clone();
                     let ck = copy_key.clone();
 
                     let row_key = format!("msg:{msg_id}:row");
                     let row_hp = get_hover(&row_key, HOVER_CONTROL, cx);
+                    let collapsed_card_key = format!("msg:{msg_id}:collapsed");
+                    let collapsed_card_hp = get_hover(&collapsed_card_key, HOVER_CONTROL, cx);
+                    let bubble_border = hover_mix(
+                        if theme.contrast {
+                            theme.line_strong
+                        } else {
+                            theme.hairline()
+                        },
+                        theme.accent,
+                        jump_pulse,
+                    );
+                    let bubble_bg =
+                        hover_mix(theme.surface_2, theme.accent_soft, jump_pulse * 0.45);
+                    if new_exchange {
+                        list = list.child(
+                            div()
+                                .w_full()
+                                .h(px(theme.border_width()))
+                                .bg(with_alpha(theme.hairline(), 0.55)),
+                        );
+                    }
                     list = list.child(
                         div()
                             .id("msg-row-user")
@@ -776,16 +1444,89 @@ impl UtterApp {
                                     .flex()
                                     .flex_col()
                                     .items_end()
-                                    .child(
+                                    .child(if row_collapsed {
+                                        let (preview, lines) =
+                                            collapsed_message_summary(&msg.content, 84);
+                                        let preview =
+                                            if preview.is_empty() && !msg.attachments.is_empty() {
+                                                msg.attachments
+                                                    .iter()
+                                                    .map(|a| a.name.as_str())
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            } else {
+                                                preview
+                                            };
+                                        div()
+                                            .id("user-msg-collapsed")
+                                            .hint(text.expand_message(), cx)
+                                            .role(gpui::Role::Button)
+                                            .aria_expanded(false)
+                                            .cursor_pointer()
+                                            .rounded(radius::LG)
+                                            .border(px(theme.border_width()))
+                                            .border_color(bubble_border)
+                                            .bg(hover_mix(
+                                                theme.surface,
+                                                theme.surface_2,
+                                                collapsed_card_hp,
+                                            ))
+                                            .px_3p5()
+                                            .py_2()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .max_w(px(620.0))
+                                            .on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    this.set_hover(
+                                                        &collapsed_card_key,
+                                                        *hovered,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                window.prevent_default();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_collapse_message(&collapse_id, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(13.5))
+                                                    .text_color(theme.muted)
+                                                    .child(preview),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .text_color(with_alpha(theme.muted, 0.85))
+                                                    .child(text.message_lines_count(lines)),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/chevron-down.svg")
+                                                    .size(px(13.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(hover_mix(
+                                                        theme.muted,
+                                                        theme.fg,
+                                                        collapsed_card_hp,
+                                                    )),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .rounded(radius::LG)
                                             .border(px(theme.border_width()))
-                                            .border_color(if theme.contrast {
-                                                theme.line_strong
-                                            } else {
-                                                theme.hairline()
-                                            })
-                                            .bg(theme.surface_2)
+                                            .border_color(bubble_border)
+                                            .bg(bubble_bg)
                                             .px_4()
                                             .py_2p5()
                                             .shadow(theme.shadow_sm())
@@ -847,15 +1588,27 @@ impl UtterApp {
                                                         .text_color(theme.fg)
                                                         .child(msg.content.clone()),
                                                 )
-                                            }),
-                                    )
-                                    // User icon actions: Copy + Edit
+                                            })
+                                            .into_any_element()
+                                    })
+                                    // User icon actions: Timestamp on hover + Copy + Edit + Collapse
                                     .child(
                                         div()
                                             .mt_1p5()
                                             .flex()
                                             .items_center()
                                             .gap_0p5()
+                                            .when_some(hover_timestamp, |el, ts| {
+                                                el.child(
+                                                    div()
+                                                        .pr_1p5()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .opacity(row_hp)
+                                                        .child(ts),
+                                                )
+                                            })
                                             .child(icon_action_btn(
                                                 "copy-user",
                                                 keyboard_enabled,
@@ -925,6 +1678,40 @@ impl UtterApp {
                                                     fh.focus(window, cx);
                                                 }),
                                                 cx,
+                                            ))
+                                            .child(icon_action_btn(
+                                                "collapse-user",
+                                                keyboard_enabled,
+                                                if row_collapsed {
+                                                    text.expand_message()
+                                                } else {
+                                                    text.collapse_message()
+                                                },
+                                                if row_collapsed {
+                                                    "icons/chevron-down.svg"
+                                                } else {
+                                                    "icons/chevron-up.svg"
+                                                },
+                                                row_collapsed,
+                                                get_hover(
+                                                    &format!("msg:{msg_id}:collapse-user"),
+                                                    HOVER_ICON,
+                                                    cx,
+                                                ),
+                                                theme,
+                                                cx.listener({
+                                                    let key = format!("msg:{msg_id}:collapse-user");
+                                                    move |this, hovered: &bool, _, cx| {
+                                                        this.set_hover(&key, *hovered, cx)
+                                                    }
+                                                }),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_collapse_message(
+                                                        &collapse_id_bar,
+                                                        cx,
+                                                    );
+                                                }),
+                                                cx,
                                             )),
                                     ),
                             ),
@@ -949,380 +1736,541 @@ impl UtterApp {
                     };
                     let presenting = history_only || is_streaming_here || reveal.is_some();
                     let is_err = msg.error.unwrap_or(false);
+                    let row_key = format!("msg:{msg_id}:row");
+                    let row_hp = get_hover(&row_key, HOVER_CONTROL, cx);
 
-                    let mut body = div().flex_1().min_w_0().pt_0p5().flex().flex_col().gap_3();
-
-                    // Keep the live status and streamed text readable during a message entrance.
-                    let expressive_decor = mode.expressive() && self.decor_live;
-                    let waiting = is_streaming_here
-                        && !is_err
-                        && msg.interruption.is_none()
-                        && (visible.is_empty()
-                            || run.is_some_and(|r| r.phase == AgentPhase::Reasoning));
-                    let separate_status = !tools && reasoning.is_none() && !waiting;
-                    if let Some(run) = run.filter(|_| is_streaming_here && separate_status) {
-                        let elapsed = run.started.elapsed().as_secs_f32();
-                        let phase_age = self.pill_phase_s();
-                        body = body.child(render_matrix_pill(
-                            theme,
-                            run.phase,
-                            text.phase(run.phase),
-                            phase_age,
-                            if mode.animated() {
-                                elapsed
-                            } else {
-                                elapsed.floor()
-                            },
-                            1.0,
-                            expressive_decor,
-                        ));
-                    } else if separate_status
-                        && let Some((done_id, done_at, final_elapsed)) = &self.done_pill_state
-                        && done_id == msg_id
+                    // Smooth regeneration transitions: outgoing fades to 0.36, incoming
+                    // replacement settles gently, aborted regen restores smoothly to 1.0.
+                    let is_replacing_out =
+                        run.is_some_and(|r| r.replace_id.as_deref() == Some(first.id.as_str()));
+                    let outgoing_opacity = if let Some(r) = run.filter(|_| is_replacing_out) {
+                        let p =
+                            mode.progress(MotionCue::RegenFade, r.started.elapsed().as_secs_f32());
+                        1.0 - 0.64 * ease_glide(p)
+                    } else if let Some((_, at)) = self
+                        .regen_restored
+                        .as_ref()
+                        .filter(|(id, _)| id == first.id.as_str())
                     {
-                        let age = done_at.elapsed().as_secs_f32();
-                        if age < 0.85 {
-                            let animated = expressive_decor && self.motion_age(*done_at) < 0.85;
-                            let fade = if animated {
-                                (1.0 - (age - 0.60) / 0.25).clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            };
-                            body = body.child(render_matrix_pill(
-                                theme,
-                                AgentPhase::Done,
-                                text.phase(AgentPhase::Done),
-                                if animated { age } else { 1.0 },
-                                *final_elapsed,
-                                fade,
-                                false,
-                            ));
-                        }
-                    }
-
-                    if tools || waiting || reasoning.is_some() {
-                        let live = run.filter(|r| {
-                            if tools {
-                                is_last && r.assistant_id.is_some()
-                            } else {
-                                waiting && (reasoning.is_none() || r.phase != AgentPhase::Writing)
-                            }
+                        let p = mode.progress(MotionCue::RegenFade, self.motion_age(*at));
+                        0.36 + 0.64 * ease_glide(p)
+                    } else {
+                        1.0
+                    };
+                    let settle_pulse = self
+                        .regen_settled
+                        .as_ref()
+                        .filter(|(id, _)| id == first.id.as_str())
+                        .map_or(0.0, |(_, at)| {
+                            1.0 - ease_glide(
+                                mode.progress(MotionCue::RegenSettle, self.motion_age(*at)),
+                            )
                         });
-                        body = body.child(self.render_thought_line(turn, tools, live, cx));
-                    }
+                    let row_opacity = (if is_compacted {
+                        0.56 + 0.38 * row_hp
+                    } else {
+                        1.0
+                    }) * outgoing_opacity
+                        * (1.0 - 0.14 * settle_pulse);
 
-                    // Body content or `.error-callout`
-                    if !visible.is_empty() {
-                        if is_err {
-                            let error = msg.notice.as_ref().filter(|_| msg.interruption.is_none());
-                            let error = error.map_or_else(
-                                || msg.content.clone(),
-                                |notice| notice.render(text).into_owned(),
-                            );
-                            body = body.child(
-                                div()
-                                    .relative()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .rounded(radius::MD)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(theme.line_strong)
-                                    })
-                                    .bg(theme.accent_soft)
-                                    .pl(px(18.0))
-                                    .pr_4()
-                                    .py_3()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(6.0))
-                                            .top(px(7.0))
-                                            .bottom(px(7.0))
-                                            .w(px(3.5))
-                                            .rounded_full()
-                                            .bg(theme.violet),
-                                    )
-                                    .child(error),
-                            );
-                        } else {
-                            body = body.child(self.response_markdown(
-                                msg,
-                                visible,
-                                is_streaming_here,
-                                reveal,
-                                cx,
-                            ));
-                        }
-                    }
-
-                    // Inline `.response-suggestion` callout
-                    if !presenting
-                        && is_last
-                        && let Some(sug) = msg.suggestion.clone()
-                    {
-                        let abl_model = self.env.effective_abl_model(&self.settings);
-                        let formatted = text.format_response_suggestion(&sug, Some(abl_model));
-                        let kind = sug.kind;
-                        let sug_for_modal = sug.clone();
-                        let mid_for_modal = msg_id.to_owned();
-                        let mid_for_dismiss = msg_id.to_owned();
-
-                        let sug_primary_key = format!("msg:{msg_id}:sug-primary");
-                        let sug_once_key = format!("msg:{msg_id}:sug-once");
-                        let sug_dismiss_key = format!("msg:{msg_id}:sug-dismiss");
-                        let sug_primary_hp = get_hover(&sug_primary_key, HOVER_CONTROL, cx);
-                        let sug_once_hp = get_hover(&sug_once_key, HOVER_CONTROL, cx);
-                        let sug_dismiss_hp = get_hover(&sug_dismiss_key, HOVER_ICON, cx);
-                        body = body.child(
+                    if consecutive_agent && !is_replacing_out {
+                        list = list.child(
                             div()
-                                .relative()
-                                .overflow_hidden()
-                                .rounded(radius::MD)
-                                .when(theme.contrast, |el| {
-                                    el.border(px(1.5)).border_color(theme.line_strong)
-                                })
-                                .bg(theme.surface)
-                                .shadow(theme.shadow_sm())
-                                .pl(px(16.0))
-                                .pr_3p5()
-                                .py_2p5()
+                                .pl(px(46.0))
+                                .w_full()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap_3()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .absolute()
-                                        .left(px(5.5))
-                                        .top(px(7.0))
-                                        .bottom(px(7.0))
-                                        .w(px(3.5))
-                                        .rounded_full()
-                                        .bg(theme.fg),
+                                        .flex_1()
+                                        .h(px(theme.border_width()))
+                                        .bg(with_alpha(theme.hairline(), 0.75)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(with_alpha(theme.muted, 0.75))
+                                        .child(text.continued_turn()),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
+                                        .h(px(theme.border_width()))
+                                        .bg(with_alpha(theme.hairline(), 0.75)),
+                                ),
+                        );
+                    }
+
+                    let mut body = div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .pt_0p5()
+                        .flex()
+                        .flex_col()
+                        .gap_3();
+
+                    if is_replacing_out {
+                        body = body.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.accent_ink)
+                                .child(
+                                    svg()
+                                        .path("icons/regenerate.svg")
+                                        .size(px(11.5))
+                                        .text_color(theme.accent_ink),
+                                )
+                                .child(text.regenerating_replacing()),
+                        );
+                    }
+
+                    if row_collapsed && !presenting {
+                        let (preview, lines) = collapsed_message_summary(&msg.content, 110);
+                        let preview = if preview.is_empty() {
+                            text.message_collapsed_label().to_owned()
+                        } else {
+                            preview
+                        };
+                        let collapse_id = first.id.clone();
+                        let card_key = format!("msg:{msg_id}:asst-collapsed");
+                        let card_hp = get_hover(&card_key, HOVER_CONTROL, cx);
+                        body = body.child(
+                            div()
+                                .id("asst-msg-collapsed")
+                                .hint(text.expand_message(), cx)
+                                .role(gpui::Role::Button)
+                                .aria_expanded(false)
+                                .cursor_pointer()
+                                .w_full()
+                                .rounded(radius::MD)
+                                .border(px(theme.border_width()))
+                                .border_color(hover_mix(
+                                    theme.hairline(),
+                                    theme.border_strong(),
+                                    card_hp,
+                                ))
+                                .bg(hover_mix(theme.surface, theme.surface_2, card_hp))
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    this.set_hover(&card_key, *hovered, cx);
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_collapse_message(&collapse_id, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
                                         .min_w_0()
-                                        .flex()
-                                        .items_start()
-                                        .gap_2p5()
-                                        .child(
-                                            div()
-                                                .mt_0p5()
-                                                .flex()
-                                                .size(px(28.0))
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(radius::SM)
-                                                .bg(theme.fg)
-                                                .child(
-                                                    svg()
-                                                        .path("icons/bolt.svg")
-                                                        .size(px(14.0))
-                                                        .text_color(theme.bg),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(theme.fg)
-                                                        .child(formatted.title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .text_color(theme.muted)
-                                                        .child(formatted.description),
-                                                ),
-                                        ),
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.muted)
+                                        .child(preview),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
+                                        .gap_2()
                                         .flex_shrink_0()
+                                        .when_some(hover_timestamp.clone(), |el, ts| {
+                                            el.child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.muted)
+                                                    .opacity(row_hp)
+                                                    .child(ts),
+                                            )
+                                        })
                                         .child(
                                             div()
-                                                .id("sug-primary")
-                                                .cursor_pointer()
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded(radius::SM)
-                                                .when(theme.contrast, |el| {
-                                                    el.border(px(1.5)).border_color(theme.violet)
-                                                })
-                                                .shadow(mix_shadows(
-                                                    &theme.shadow_cta(),
-                                                    &theme.shadow_cta_hover(),
-                                                    sug_primary_hp,
-                                                ))
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.on_accent)
-                                                .bg(hover_mix(
-                                                    theme.accent,
-                                                    theme.accent_hover,
-                                                    sug_primary_hp,
-                                                ))
-                                                .on_hover(cx.listener({
-                                                    let key = sug_primary_key.clone();
-                                                    move |this, hovered: &bool, _, cx| {
-                                                        this.set_hover(&key, *hovered, cx)
-                                                    }
-                                                }))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.suggestion_modal = Some((
-                                                            mid_for_modal.clone(),
-                                                            sug_for_modal.clone(),
-                                                        ));
-                                                        this.popover_opened_at =
-                                                            std::time::Instant::now();
-                                                        this.begin_modal_open(
-                                                            super::app::ModalKind::Suggestion,
-                                                        );
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(formatted.primary_label),
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.0))
+                                                .text_color(with_alpha(theme.muted, 0.85))
+                                                .child(text.message_lines_count(lines)),
                                         )
                                         .child(
-                                            div()
-                                                .id("sug-once")
-                                                .cursor_pointer()
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded(radius::SM)
-                                                .when(theme.contrast, |el| {
-                                                    el.border(px(1.5)).border_color(hover_mix(
-                                                        theme.line_strong,
-                                                        theme.accent,
-                                                        sug_once_hp,
-                                                    ))
-                                                })
-                                                .bg(hover_mix(
-                                                    theme.bg,
-                                                    theme.surface_2,
-                                                    sug_once_hp,
-                                                ))
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.fg)
-                                                .on_hover(cx.listener({
-                                                    let key = sug_once_key.clone();
-                                                    move |this, hovered: &bool, _, cx| {
-                                                        this.set_hover(&key, *hovered, cx)
-                                                    }
-                                                }))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.apply_suggestion(kind, false, cx);
-                                                    }),
-                                                )
-                                                .child(formatted.once_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("sug-dismiss")
-                                                .cursor_pointer()
-                                                .flex()
-                                                .size(px(24.0))
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(radius::SM)
-                                                .bg(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.surface_2,
-                                                    sug_dismiss_hp,
-                                                ))
-                                                .on_hover(cx.listener({
-                                                    let key = sug_dismiss_key.clone();
-                                                    move |this, hovered: &bool, _, cx| {
-                                                        this.set_hover(&key, *hovered, cx)
-                                                    }
-                                                }))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.dismiss_response_suggestion(
-                                                            &mid_for_dismiss,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(
-                                                    svg()
-                                                        .path("icons/close.svg")
-                                                        .size(px(13.0))
-                                                        .text_color(theme.muted),
-                                                ),
+                                            svg()
+                                                .path("icons/chevron-down.svg")
+                                                .size(px(13.0))
+                                                .text_color(hover_mix(
+                                                    theme.muted,
+                                                    theme.fg,
+                                                    card_hp,
+                                                )),
                                         ),
                                 ),
                         );
-                    }
+                    } else {
+                        // Keep the live status and streamed text readable during a message entrance.
+                        let expressive_decor = mode.expressive() && self.decor_live;
+                        let waiting = is_streaming_here
+                            && !is_err
+                            && msg.interruption.is_none()
+                            && (visible.is_empty()
+                                || run.is_some_and(|r| r.phase == AgentPhase::Reasoning));
+                        let separate_status = !tools && reasoning.is_none() && !waiting;
+                        if let Some(run) = run.filter(|_| is_streaming_here && separate_status) {
+                            let elapsed = run.started.elapsed().as_secs_f32();
+                            let phase_age = self.pill_phase_s();
+                            body = body.child(render_matrix_pill(
+                                theme,
+                                run.phase,
+                                text.phase(run.phase),
+                                phase_age,
+                                if mode.animated() {
+                                    elapsed
+                                } else {
+                                    elapsed.floor()
+                                },
+                                1.0,
+                                expressive_decor,
+                            ));
+                        } else if separate_status
+                            && let Some((done_id, done_at, final_elapsed)) = &self.done_pill_state
+                            && done_id == msg_id
+                        {
+                            let age = done_at.elapsed().as_secs_f32();
+                            if age < 0.85 {
+                                let animated = expressive_decor && self.motion_age(*done_at) < 0.85;
+                                let fade = if animated {
+                                    (1.0 - (age - 0.60) / 0.25).clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                body = body.child(render_matrix_pill(
+                                    theme,
+                                    AgentPhase::Done,
+                                    text.phase(AgentPhase::Done),
+                                    if animated { age } else { 1.0 },
+                                    *final_elapsed,
+                                    fade,
+                                    false,
+                                ));
+                            }
+                        }
 
-                    // Action bar + monospace meta
-                    if let Some(reason) = &msg.interruption {
-                        let reason = msg.notice.as_ref().map_or_else(
-                            || reason.clone(),
-                            |notice| notice.render(text).into_owned(),
-                        );
-                        body = body.child(div().text_sm().text_color(theme.muted).child(reason));
-                    }
-                    if !history_only
-                        && (is_err || msg.interruption.is_some())
-                        && is_last
-                        && run.is_none()
-                        && !is_compacted
-                    {
-                        body = body.child(
-                            div()
-                                .flex()
-                                .gap_3()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.accent_ink)
-                                .child(
+                        if tools || waiting || reasoning.is_some() {
+                            let live = run.filter(|r| {
+                                if tools {
+                                    is_last && r.assistant_id.is_some()
+                                } else {
+                                    waiting
+                                        && (reasoning.is_none() || r.phase != AgentPhase::Writing)
+                                }
+                            });
+                            body = body.child(self.render_thought_line(turn, tools, live, cx));
+                        }
+
+                        // Body content or `.error-callout`
+                        if !visible.is_empty() {
+                            if is_err {
+                                let error =
+                                    msg.notice.as_ref().filter(|_| msg.interruption.is_none());
+                                let error = error.map_or_else(
+                                    || msg.content.clone(),
+                                    |notice| notice.render(text).into_owned(),
+                                );
+                                body = body.child(
                                     div()
-                                        .id("retry-answer")
-                                        .when(keyboard_enabled, |el| el.tab_index(0))
-                                        .role(gpui::Role::Button)
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(radius::SM)
-                                        .cursor_pointer()
-                                        .focus_visible(|s| {
-                                            if theme.contrast {
-                                                s.border(px(1.5)).border_color(theme.accent)
-                                            } else {
-                                                s.bg(theme.accent_soft)
-                                            }
+                                        .relative()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .rounded(radius::MD)
+                                        .when(theme.contrast, |el| {
+                                            el.border(px(1.5)).border_color(theme.line_strong)
                                         })
-                                        .child(text.retry_answer())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.regenerate_last(CompletionOverrides::default(), cx)
-                                        })),
-                                )
-                                .when(msg.interruption.is_some(), |row| {
-                                    row.child(
+                                        .bg(theme.accent_soft)
+                                        .pl(px(18.0))
+                                        .pr_4()
+                                        .py_3()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(6.0))
+                                                .top(px(7.0))
+                                                .bottom(px(7.0))
+                                                .w(px(3.5))
+                                                .rounded_full()
+                                                .bg(theme.violet),
+                                        )
+                                        .child(error),
+                                );
+                            } else {
+                                body = body.child(self.response_markdown(
+                                    msg,
+                                    visible,
+                                    is_streaming_here,
+                                    reveal,
+                                    cx,
+                                ));
+                            }
+                        }
+
+                        // Inline `.response-suggestion` callout
+                        if !presenting
+                            && is_last
+                            && let Some(sug) = msg.suggestion.clone()
+                        {
+                            let abl_model = self.env.effective_abl_model(&self.settings);
+                            let formatted = text.format_response_suggestion(&sug, Some(abl_model));
+                            let kind = sug.kind;
+                            let sug_for_modal = sug.clone();
+                            let mid_for_modal = msg_id.to_owned();
+                            let mid_for_dismiss = msg_id.to_owned();
+
+                            let sug_primary_key = format!("msg:{msg_id}:sug-primary");
+                            let sug_once_key = format!("msg:{msg_id}:sug-once");
+                            let sug_dismiss_key = format!("msg:{msg_id}:sug-dismiss");
+                            let sug_primary_hp = get_hover(&sug_primary_key, HOVER_CONTROL, cx);
+                            let sug_once_hp = get_hover(&sug_once_key, HOVER_CONTROL, cx);
+                            let sug_dismiss_hp = get_hover(&sug_dismiss_key, HOVER_ICON, cx);
+                            body = body.child(
+                                div()
+                                    .relative()
+                                    .overflow_hidden()
+                                    .rounded(radius::MD)
+                                    .when(theme.contrast, |el| {
+                                        el.border(px(1.5)).border_color(theme.line_strong)
+                                    })
+                                    .bg(theme.surface)
+                                    .shadow(theme.shadow_sm())
+                                    .pl(px(16.0))
+                                    .pr_3p5()
+                                    .py_2p5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
                                         div()
-                                            .id("continue-answer")
+                                            .absolute()
+                                            .left(px(5.5))
+                                            .top(px(7.0))
+                                            .bottom(px(7.0))
+                                            .w(px(3.5))
+                                            .rounded_full()
+                                            .bg(theme.fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_start()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .mt_0p5()
+                                                    .flex()
+                                                    .size(px(28.0))
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(radius::SM)
+                                                    .bg(theme.fg)
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/bolt.svg")
+                                                            .size(px(14.0))
+                                                            .text_color(theme.bg),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme.fg)
+                                                            .child(formatted.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(theme.muted)
+                                                            .child(formatted.description),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id("sug-primary")
+                                                    .cursor_pointer()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded(radius::SM)
+                                                    .when(theme.contrast, |el| {
+                                                        el.border(px(1.5))
+                                                            .border_color(theme.violet)
+                                                    })
+                                                    .shadow(mix_shadows(
+                                                        &theme.shadow_cta(),
+                                                        &theme.shadow_cta_hover(),
+                                                        sug_primary_hp,
+                                                    ))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.on_accent)
+                                                    .bg(hover_mix(
+                                                        theme.accent,
+                                                        theme.accent_hover,
+                                                        sug_primary_hp,
+                                                    ))
+                                                    .on_hover(cx.listener({
+                                                        let key = sug_primary_key.clone();
+                                                        move |this, hovered: &bool, _, cx| {
+                                                            this.set_hover(&key, *hovered, cx)
+                                                        }
+                                                    }))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.suggestion_modal = Some((
+                                                                mid_for_modal.clone(),
+                                                                sug_for_modal.clone(),
+                                                            ));
+                                                            this.popover_opened_at =
+                                                                std::time::Instant::now();
+                                                            this.begin_modal_open(
+                                                                super::app::ModalKind::Suggestion,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(formatted.primary_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sug-once")
+                                                    .cursor_pointer()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded(radius::SM)
+                                                    .when(theme.contrast, |el| {
+                                                        el.border(px(1.5)).border_color(hover_mix(
+                                                            theme.line_strong,
+                                                            theme.accent,
+                                                            sug_once_hp,
+                                                        ))
+                                                    })
+                                                    .bg(hover_mix(
+                                                        theme.bg,
+                                                        theme.surface_2,
+                                                        sug_once_hp,
+                                                    ))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.fg)
+                                                    .on_hover(cx.listener({
+                                                        let key = sug_once_key.clone();
+                                                        move |this, hovered: &bool, _, cx| {
+                                                            this.set_hover(&key, *hovered, cx)
+                                                        }
+                                                    }))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.apply_suggestion(kind, false, cx);
+                                                        }),
+                                                    )
+                                                    .child(formatted.once_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sug-dismiss")
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .size(px(24.0))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(radius::SM)
+                                                    .bg(hover_mix(
+                                                        gpui::rgba(0x00000000),
+                                                        theme.surface_2,
+                                                        sug_dismiss_hp,
+                                                    ))
+                                                    .on_hover(cx.listener({
+                                                        let key = sug_dismiss_key.clone();
+                                                        move |this, hovered: &bool, _, cx| {
+                                                            this.set_hover(&key, *hovered, cx)
+                                                        }
+                                                    }))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.dismiss_response_suggestion(
+                                                                &mid_for_dismiss,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/close.svg")
+                                                            .size(px(13.0))
+                                                            .text_color(theme.muted),
+                                                    ),
+                                            ),
+                                    ),
+                            );
+                        }
+
+                        // Action bar + monospace meta
+                        if let Some(reason) = &msg.interruption {
+                            let reason = msg.notice.as_ref().map_or_else(
+                                || reason.clone(),
+                                |notice| notice.render(text).into_owned(),
+                            );
+                            body =
+                                body.child(div().text_sm().text_color(theme.muted).child(reason));
+                        }
+                        if !history_only
+                            && (is_err || msg.interruption.is_some())
+                            && is_last
+                            && run.is_none()
+                            && !is_compacted
+                        {
+                            body = body.child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent_ink)
+                                    .child(
+                                        div()
+                                            .id("retry-answer")
                                             .when(keyboard_enabled, |el| el.tab_index(0))
                                             .role(gpui::Role::Button)
                                             .px_1p5()
@@ -1336,148 +2284,252 @@ impl UtterApp {
                                                     s.bg(theme.accent_soft)
                                                 }
                                             })
-                                            .child(text.continue_answer())
+                                            .child(text.retry_answer())
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.continue_answer(cx)
+                                                this.regenerate_last(
+                                                    CompletionOverrides::default(),
+                                                    cx,
+                                                )
                                             })),
                                     )
-                                }),
-                        );
-                    }
-                    if !presenting {
-                        let mut meta_parts = Vec::new();
-                        if let Some(m) = &msg.model {
-                            meta_parts.push(m.clone());
+                                    .when(msg.interruption.is_some(), |row| {
+                                        row.child(
+                                            div()
+                                                .id("continue-answer")
+                                                .when(keyboard_enabled, |el| el.tab_index(0))
+                                                .role(gpui::Role::Button)
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(radius::SM)
+                                                .cursor_pointer()
+                                                .focus_visible(|s| {
+                                                    if theme.contrast {
+                                                        s.border(px(1.5)).border_color(theme.accent)
+                                                    } else {
+                                                        s.bg(theme.accent_soft)
+                                                    }
+                                                })
+                                                .child(text.continue_answer())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.continue_answer(cx)
+                                                })),
+                                        )
+                                    }),
+                            );
                         }
-                        if let Some(u) = &msg.usage
-                            && let Some(ct) = u.completion_tokens.or(u.total_tokens)
-                        {
-                            meta_parts.push(format!(
-                                "{ct} {}",
-                                term!(text, "message.tokens_short", "tok")
-                            ));
-                        }
-                        if let Some(tps) = msg.tokens_per_second
-                            && tps > 0.0
-                        {
-                            meta_parts.push(format!(
-                                "{tps:.1} {}",
-                                term!(text, "message.token_rate", "tok/s")
-                            ));
-                        }
-                        let ck = copy_key.clone();
-                        let copy_msg_id = msg.id.clone();
-                        body = body.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_0p5()
-                                        .child(icon_action_btn(
-                                            "copy-asst",
-                                            keyboard_enabled,
-                                            if copied_now {
-                                                text.copied()
-                                            } else {
-                                                text.copy()
-                                            },
-                                            if copied_now {
-                                                "icons/check.svg"
-                                            } else {
-                                                "icons/copy.svg"
-                                            },
-                                            copied_now,
-                                            get_hover(
-                                                &format!("msg:{msg_id}:copy-asst"),
-                                                HOVER_ICON,
-                                                cx,
-                                            ),
-                                            theme,
-                                            cx.listener({
-                                                let key = format!("msg:{msg_id}:copy-asst");
-                                                move |this, hovered: &bool, _, cx| {
-                                                    this.set_hover(&key, *hovered, cx)
-                                                }
-                                            }),
-                                            cx.listener(move |this, _, _, cx| {
-                                                if let Some(content) = this
-                                                    .active_chat()
-                                                    .and_then(|c| {
-                                                        c.messages
-                                                            .iter()
-                                                            .find(|m| m.id == copy_msg_id)
-                                                    })
-                                                    .map(|m| m.content.clone())
-                                                {
-                                                    this.mark_copied(ck.clone(), content, cx);
-                                                }
-                                            }),
-                                            cx,
-                                        ))
-                                        .when(
-                                            is_last
-                                                && !is_compacted
-                                                && !is_err
-                                                && msg.interruption.is_none()
-                                                && run.is_none(),
-                                            |el| {
-                                                el.child(icon_action_btn(
-                                                    "regen-asst",
-                                                    keyboard_enabled,
-                                                    text.regenerate(),
-                                                    "icons/regenerate.svg",
-                                                    false,
-                                                    get_hover(
-                                                        &format!("msg:{msg_id}:regen"),
-                                                        HOVER_ICON,
-                                                        cx,
-                                                    ),
-                                                    theme,
-                                                    cx.listener({
-                                                        let key = format!("msg:{msg_id}:regen");
-                                                        move |this, hovered: &bool, _, cx| {
-                                                            this.set_hover(&key, *hovered, cx)
-                                                        }
-                                                    }),
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.regenerate_last(
-                                                            CompletionOverrides::default(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                    cx,
-                                                ))
-                                            },
-                                        ),
-                                )
-                                .when(!meta_parts.is_empty(), |el| {
-                                    el.child(
+                        if !presenting {
+                            let mut meta_parts = Vec::new();
+                            if let Some(m) = &msg.model {
+                                meta_parts.push(m.clone());
+                            }
+                            if let Some(u) = &msg.usage
+                                && let Some(ct) = u.completion_tokens.or(u.total_tokens)
+                            {
+                                meta_parts.push(format!(
+                                    "{ct} {}",
+                                    term!(text, "message.tokens_short", "tok")
+                                ));
+                            }
+                            if let Some(tps) = msg.tokens_per_second
+                                && tps > 0.0
+                            {
+                                meta_parts.push(format!(
+                                    "{tps:.1} {}",
+                                    term!(text, "message.token_rate", "tok/s")
+                                ));
+                            }
+                            let ck = copy_key.clone();
+                            let copy_msg_id = msg.id.clone();
+                            let collapse_id_asst = first.id.clone();
+                            body = body.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
                                         div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.5))
-                                            .text_color(theme.muted)
-                                            .child(meta_parts.join(" · ")),
+                                            .flex()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .child(icon_action_btn(
+                                                "copy-asst",
+                                                keyboard_enabled,
+                                                if copied_now {
+                                                    text.copied()
+                                                } else {
+                                                    text.copy()
+                                                },
+                                                if copied_now {
+                                                    "icons/check.svg"
+                                                } else {
+                                                    "icons/copy.svg"
+                                                },
+                                                copied_now,
+                                                get_hover(
+                                                    &format!("msg:{msg_id}:copy-asst"),
+                                                    HOVER_ICON,
+                                                    cx,
+                                                ),
+                                                theme,
+                                                cx.listener({
+                                                    let key = format!("msg:{msg_id}:copy-asst");
+                                                    move |this, hovered: &bool, _, cx| {
+                                                        this.set_hover(&key, *hovered, cx)
+                                                    }
+                                                }),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(content) = this
+                                                        .active_chat()
+                                                        .and_then(|c| {
+                                                            c.messages
+                                                                .iter()
+                                                                .find(|m| m.id == copy_msg_id)
+                                                        })
+                                                        .map(|m| m.content.clone())
+                                                    {
+                                                        this.mark_copied(ck.clone(), content, cx);
+                                                    }
+                                                }),
+                                                cx,
+                                            ))
+                                            .when(
+                                                is_last
+                                                    && !is_compacted
+                                                    && !is_err
+                                                    && msg.interruption.is_none()
+                                                    && run.is_none(),
+                                                |el| {
+                                                    el.child(icon_action_btn(
+                                                        "regen-asst",
+                                                        keyboard_enabled,
+                                                        text.regenerate(),
+                                                        "icons/regenerate.svg",
+                                                        false,
+                                                        get_hover(
+                                                            &format!("msg:{msg_id}:regen"),
+                                                            HOVER_ICON,
+                                                            cx,
+                                                        ),
+                                                        theme,
+                                                        cx.listener({
+                                                            let key = format!("msg:{msg_id}:regen");
+                                                            move |this, hovered: &bool, _, cx| {
+                                                                this.set_hover(&key, *hovered, cx)
+                                                            }
+                                                        }),
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.regenerate_last(
+                                                                CompletionOverrides::default(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                        cx,
+                                                    ))
+                                                },
+                                            )
+                                            .child(icon_action_btn(
+                                                "collapse-asst",
+                                                keyboard_enabled,
+                                                text.collapse_message(),
+                                                "icons/chevron-up.svg",
+                                                false,
+                                                get_hover(
+                                                    &format!("msg:{msg_id}:collapse-asst"),
+                                                    HOVER_ICON,
+                                                    cx,
+                                                ),
+                                                theme,
+                                                cx.listener({
+                                                    let key = format!("msg:{msg_id}:collapse-asst");
+                                                    move |this, hovered: &bool, _, cx| {
+                                                        this.set_hover(&key, *hovered, cx)
+                                                    }
+                                                }),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_collapse_message(
+                                                        &collapse_id_asst,
+                                                        cx,
+                                                    );
+                                                }),
+                                                cx,
+                                            )),
                                     )
-                                }),
-                        );
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when_some(hover_timestamp.clone(), |el, ts| {
+                                                let label = if meta_parts.is_empty() {
+                                                    ts
+                                                } else {
+                                                    format!("{ts} ·")
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .opacity(row_hp)
+                                                        .child(label),
+                                                )
+                                            })
+                                            .when(!meta_parts.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .child(meta_parts.join(" · ")),
+                                                )
+                                            }),
+                                    ),
+                            );
+                        }
+                        // Top-right quick collapse affordance on long responses (hover-revealed)
+                        if !presenting && !is_replacing_out && msg.content.len() > 160 {
+                            let collapse_top_id = first.id.clone();
+                            let top_col_key = format!("msg:{msg_id}:collapse-top");
+                            let top_col_hp = get_hover(&top_col_key, HOVER_ICON, cx);
+                            body = body.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .opacity(row_hp.max(top_col_hp))
+                                    .child(icon_action_btn(
+                                        "collapse-asst-top",
+                                        keyboard_enabled,
+                                        text.collapse_message(),
+                                        "icons/chevron-up.svg",
+                                        false,
+                                        top_col_hp,
+                                        theme,
+                                        cx.listener(move |this, hovered: &bool, _, cx| {
+                                            this.set_hover(&top_col_key, *hovered, cx)
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_collapse_message(&collapse_top_id, cx);
+                                        }),
+                                        cx,
+                                    )),
+                            );
+                        }
                     }
 
                     // Row with real Utter avatar on the left (`size-8 rounded-ui-lg`)
-                    let row_key = format!("msg:{msg_id}:row");
-                    let row_hp = get_hover(&row_key, HOVER_CONTROL, cx);
+                    let settle_shift = mode.travel(4.0, 2.0) * settle_pulse;
                     list = list.child(
                         div()
                             .id("msg-row-asst")
+                            .relative()
+                            .top(px(settle_shift))
                             .flex()
                             .items_start()
                             .gap_3p5()
                             .w_full()
-                            .when(is_compacted, |el| el.opacity(0.56 + 0.38 * row_hp))
+                            .opacity(row_opacity)
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 this.set_hover(&row_key, *hovered, cx);
                             }))
@@ -1488,8 +2540,12 @@ impl UtterApp {
                                     .flex_shrink_0()
                                     .opacity(enter_p)
                                     .rounded(radius::MD)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(theme.violet_60())
+                                    .when(theme.contrast || settle_pulse > 0.02, |el| {
+                                        el.border(px(1.5)).border_color(hover_mix(
+                                            theme.violet_60().into(),
+                                            theme.accent,
+                                            settle_pulse,
+                                        ))
                                     })
                                     .bg(theme.accent)
                                     .overflow_hidden()
