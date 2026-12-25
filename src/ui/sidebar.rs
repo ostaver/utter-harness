@@ -3,7 +3,7 @@ use crate::assets::FONT_MONO;
 use crate::models::Conversation;
 use crate::theme::radius;
 use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows, with_alpha};
-use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON};
+use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON, render_ruled_scrollbar};
 use crate::ui::app::UtterApp;
 use crate::ui::icons::Icon;
 use crate::ui::tooltip::ControlHint;
@@ -40,6 +40,15 @@ impl UtterApp {
                 && self.renaming_chat_id.as_deref()
                     == Some(self.chats[self.sidebar_chat_index(0)].id.as_str()),
         );
+        let chat_scroll_handle = self.sidebar_search.base_handle();
+        let chat_scroll_y: f32 = chat_scroll_handle.offset().y.into();
+        let chat_max_scroll_y: f32 = f32::from(chat_scroll_handle.max_offset().y).max(0.0);
+        let show_chat_scrollbar = row_count > 0 && chat_max_scroll_y > 4.0;
+        if !show_chat_scrollbar {
+            self.sidebar_search.scrollbar_dragging = false;
+        }
+        let chat_scrollbar_dragging = self.sidebar_search.scrollbar_dragging;
+        let chat_scrollbar_hp = self.hover_p("sb:scrollbar", HOVER_CONTROL, cx);
 
         let status_label = self
             .active_generation()
@@ -439,21 +448,142 @@ impl UtterApp {
                                 )
                             })
                             .child(
-                                uniform_list(
-                                    "chat-list-scroll",
-                                    row_count,
-                                    cx.processor(move |this, rows: Range<usize>, window, cx| {
-                                        rows.map(|row| {
-                                            this.render_chat_row(row, theme, caret, window, cx)
+                                div()
+                                    .id("chat-list-wrap")
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .when(chat_scrollbar_dragging, |el| {
+                                        let entity = cx.entity().downgrade();
+                                        el.child(
+                                            canvas(
+                                                move |_, _, _| {},
+                                                move |_, _, window, _| {
+                                                    let move_ent = entity.clone();
+                                                    window.on_mouse_event(
+                                                        move |ev: &MouseMoveEvent, phase, _, cx| {
+                                                            if phase != DispatchPhase::Capture {
+                                                                return;
+                                                            }
+                                                            let _ = move_ent.update(cx, |this, cx| {
+                                                                if !this
+                                                                    .sidebar_search
+                                                                    .scrollbar_dragging
+                                                                {
+                                                                    return;
+                                                                }
+                                                                if ev.pressed_button
+                                                                    != Some(MouseButton::Left)
+                                                                {
+                                                                    this.sidebar_search
+                                                                        .scrollbar_dragging = false;
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                this.apply_sidebar_scrollbar_drag(
+                                                                    ev.position.y.into(),
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        },
+                                                    );
+                                                    let up_ent = entity.clone();
+                                                    window.on_mouse_event(
+                                                        move |ev: &MouseUpEvent, phase, _, cx| {
+                                                            if phase != DispatchPhase::Capture
+                                                                || ev.button != MouseButton::Left
+                                                            {
+                                                                return;
+                                                            }
+                                                            let _ =
+                                                                up_ent.update(cx, |this, cx| {
+                                                                    if this
+                                                                        .sidebar_search
+                                                                        .scrollbar_dragging
+                                                                    {
+                                                                        this.sidebar_search
+                                                                            .scrollbar_dragging =
+                                                                            false;
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                        },
+                                                    );
+                                                },
+                                            )
+                                            .absolute()
+                                            .size_0(),
+                                        )
+                                    })
+                                    .child(
+                                        uniform_list(
+                                            "chat-list-scroll",
+                                            row_count,
+                                            cx.processor(
+                                                move |this, rows: Range<usize>, window, cx| {
+                                                    rows.map(|row| {
+                                                        this.render_chat_row(
+                                                            row, theme, caret, window, cx,
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                },
+                                            ),
+                                        )
+                                        .track_scroll(&self.sidebar_search.scroll)
+                                        .with_width_from_item(Some(measure_row))
+                                        .flex_1()
+                                        .pl(px(12.0))
+                                        .pr(if show_chat_scrollbar {
+                                            px(18.0)
+                                        } else {
+                                            px(12.0)
                                         })
-                                        .collect::<Vec<_>>()
+                                        .pb_4(),
+                                    )
+                                    .when(show_chat_scrollbar, |el| {
+                                        el.child(
+                                            div()
+                                                .id("sidebar-chat-scrollbar")
+                                                .cursor_pointer()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .right(px(2.0))
+                                                .w(px(12.0))
+                                                .on_hover(cx.listener(
+                                                    |this, hovered: &bool, _, cx| {
+                                                        this.set_hover(
+                                                            "sb:scrollbar",
+                                                            *hovered,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        |this, ev: &MouseDownEvent, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.begin_sidebar_scrollbar_drag(
+                                                                ev.position.y.into(),
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                )
+                                                .child(render_ruled_scrollbar(
+                                                    theme,
+                                                    chat_scroll_y,
+                                                    chat_max_scroll_y,
+                                                    chat_scrollbar_hp,
+                                                    chat_scrollbar_dragging,
+                                                )),
+                                        )
                                     }),
-                                )
-                                .track_scroll(&self.sidebar_search.scroll)
-                                .with_width_from_item(Some(measure_row))
-                                .flex_1()
-                                .px_3()
-                                .pb_4(),
                             ),
                     )
                     // Sidebar footer: DNA helix, status and theme toggle.
@@ -859,6 +989,41 @@ pub struct SidebarSearch {
     task: Option<Task<()>>,
     /// Rename already scrolled into view, so its input stays mounted.
     rename_shown: Option<String>,
+    /// Whether the user is dragging the sidebar chat list scrollbar thumb.
+    pub scrollbar_dragging: bool,
+    /// Pointer offset from the top edge of the thumb during a drag.
+    scrollbar_drag_offset: f32,
+}
+
+impl SidebarSearch {
+    /// Clones the underlying `ScrollHandle` without holding the `RefCell` borrow.
+    pub fn base_handle(&self) -> ScrollHandle {
+        self.scroll.0.borrow().base_handle.clone()
+    }
+}
+
+/// Thumb/track metrics matching `render_ruled_scrollbar` for hit-testing and dragging.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SidebarScrollbarMetrics {
+    track_top: f32,
+    thumb_h: f32,
+    travel: f32,
+}
+
+fn sidebar_scrollbar_metrics(oy: f32, h: f32, max_y: f32) -> Option<SidebarScrollbarMetrics> {
+    if max_y <= 4.0 || h < 48.0 {
+        return None;
+    }
+    let track_top = oy + 8.0;
+    let track_h = (h - 16.0).max(16.0);
+    let viewport_ratio = (h / (h + max_y)).clamp(0.08, 0.85);
+    let thumb_h = (track_h * viewport_ratio).max(28.0);
+    let travel = (track_h - thumb_h).max(1.0);
+    Some(SidebarScrollbarMetrics {
+        track_top,
+        thumb_h,
+        travel,
+    })
 }
 
 impl UtterApp {
@@ -992,6 +1157,43 @@ impl UtterApp {
         } else {
             row
         }
+    }
+
+    /// Starts dragging or jumps the sidebar chat list scrollbar to `mouse_y`.
+    pub(super) fn begin_sidebar_scrollbar_drag(&mut self, mouse_y: f32) {
+        let handle = self.sidebar_search.base_handle();
+        let bounds = handle.bounds();
+        let max_y: f32 = f32::from(handle.max_offset().y).max(0.0);
+        let Some(m) =
+            sidebar_scrollbar_metrics(bounds.origin.y.into(), bounds.size.height.into(), max_y)
+        else {
+            return;
+        };
+        self.sidebar_search.scrollbar_dragging = true;
+        let cur_y: f32 = handle.offset().y.into();
+        let cur_frac = (-cur_y / max_y).clamp(0.0, 1.0);
+        let thumb_top = m.track_top + cur_frac * m.travel;
+        if mouse_y >= thumb_top && mouse_y <= thumb_top + m.thumb_h {
+            self.sidebar_search.scrollbar_drag_offset = mouse_y - thumb_top;
+        } else {
+            self.sidebar_search.scrollbar_drag_offset = m.thumb_h * 0.5;
+            self.apply_sidebar_scrollbar_drag(mouse_y);
+        }
+    }
+
+    /// Updates the sidebar chat list scroll offset while dragging the thumb.
+    pub(super) fn apply_sidebar_scrollbar_drag(&mut self, mouse_y: f32) {
+        let handle = self.sidebar_search.base_handle();
+        let bounds = handle.bounds();
+        let max_y: f32 = f32::from(handle.max_offset().y).max(0.0);
+        let Some(m) =
+            sidebar_scrollbar_metrics(bounds.origin.y.into(), bounds.size.height.into(), max_y)
+        else {
+            return;
+        };
+        let frac = ((mouse_y - m.track_top - self.sidebar_search.scrollbar_drag_offset) / m.travel)
+            .clamp(0.0, 1.0);
+        handle.set_offset(point(px(0.0), px(-frac * max_y)));
     }
 
     /// Chat that Enter in the search box opens: the first cached hit when it
@@ -1295,6 +1497,20 @@ mod tests {
         chats.remove(1);
         super::resolve_rows(&chats, &ids, &mut rows);
         assert_eq!(rows, vec![2]);
+    }
+
+    #[test]
+    fn sidebar_scrollbar_metrics_hide_when_not_needed() {
+        assert!(super::sidebar_scrollbar_metrics(100.0, 400.0, 0.0).is_none());
+        assert!(super::sidebar_scrollbar_metrics(100.0, 400.0, 4.0).is_none());
+        assert!(super::sidebar_scrollbar_metrics(100.0, 47.0, 120.0).is_none());
+        let m = super::sidebar_scrollbar_metrics(100.0, 400.0, 400.0).unwrap();
+        assert_eq!(m.track_top, 108.0);
+        assert!((m.thumb_h - 192.0).abs() < 0.01);
+        assert!((m.travel - 192.0).abs() < 0.01);
+        // Very tall list clamps thumb height to its minimum.
+        let tiny = super::sidebar_scrollbar_metrics(0.0, 200.0, 10_000.0).unwrap();
+        assert!((tiny.thumb_h - 28.0).abs() < 0.01);
     }
 
     #[test]
