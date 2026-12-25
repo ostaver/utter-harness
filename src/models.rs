@@ -1146,6 +1146,9 @@ pub struct PersistedState {
     /// Chats currently open as tabs, in tab order.
     #[serde(default)]
     pub open_tabs: Vec<String>,
+    /// Chats pinned to the left of the tab strip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_tabs: Vec<String>,
     /// Most recently chosen explicit dark theme (`Dark`, `Midnight`, or `Cursor`)
     /// so toggling away from `Light` restores it across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1162,6 +1165,7 @@ impl Default for PersistedState {
             sidebar_collapsed: false,
             intro_seen: false,
             open_tabs: Vec::new(),
+            pinned_tabs: Vec::new(),
             last_dark_theme: None,
         }
     }
@@ -1400,5 +1404,31 @@ mod settings_validation_tests {
         )
         .unwrap();
         assert_eq!(legacy.last_dark_theme, None);
+    }
+
+    #[test]
+    fn pinned_tabs_round_trip_and_default_to_empty() {
+        use crate::models::PersistedState;
+        let state = PersistedState {
+            open_tabs: vec!["a".into(), "b".into()],
+            pinned_tabs: vec!["a".into()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(
+            json.contains(r#""pinnedTabs":["a"]"#),
+            "unexpected json: {json}"
+        );
+        let loaded: PersistedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.pinned_tabs, vec!["a".to_string()]);
+
+        let empty_json = serde_json::to_string(&PersistedState::default()).unwrap();
+        assert!(!empty_json.contains("pinnedTabs"));
+
+        let legacy: PersistedState = serde_json::from_str(
+            r#"{"conversations":[],"activeId":null,"settings":{},"theme":"dark","sidebarCollapsed":false,"openTabs":["a"]}"#,
+        )
+        .unwrap();
+        assert!(legacy.pinned_tabs.is_empty());
     }
 }

@@ -541,6 +541,10 @@ pub struct UtterApp {
     pub intro_seen: bool,
     /// Chats currently open as tabs (ordered); `active_id` is the active tab.
     pub open_tabs: Vec<String>,
+    /// Subset of `open_tabs` pinned to the left of the tab strip.
+    pub pinned_tabs: Vec<String>,
+    /// Active right-click tab context menu, if open.
+    pub(super) tab_context_menu: Option<super::tabs::TabContextMenu>,
     /// Most-recently-selected chat IDs used to bound cached Markdown across tabs.
     pub(super) recent_chats: Vec<String>,
     /// The composer holds an unsent new chat that has no id yet — rendered as
@@ -734,7 +738,8 @@ fn repair_chat_selection(
     chats: &[Arc<Conversation>],
     active_id: Option<String>,
     persisted_tabs: &[String],
-) -> (Option<String>, Vec<String>) {
+    persisted_pinned: &[String],
+) -> (Option<String>, Vec<String>, Vec<String>) {
     let mut seen = HashSet::new();
     let mut tabs: Vec<String> = persisted_tabs
         .iter()
@@ -742,6 +747,8 @@ fn repair_chat_selection(
         .filter(|id| seen.insert((*id).clone()))
         .cloned()
         .collect();
+    let mut pinned: Vec<String> = persisted_pinned.to_vec();
+    super::conversations::normalize_tab_order(&mut tabs, &mut pinned);
     let active = match active_id {
         Some(id) if chats.iter().any(|c| c.id == id) => Some(id),
         Some(_) => tabs
@@ -755,7 +762,7 @@ fn repair_chat_selection(
     {
         tabs.push(id.clone());
     }
-    (active, tabs)
+    (active, tabs, pinned)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -838,8 +845,12 @@ impl UtterApp {
         let mut chats = persisted.conversations;
         // Repair persisted selection defensively: invalid active IDs and
         // non-consecutive duplicate tabs must not survive a restart.
-        let (active_id, open_tabs) =
-            repair_chat_selection(&chats, persisted.active_id.clone(), &persisted.open_tabs);
+        let (active_id, open_tabs, pinned_tabs) = repair_chat_selection(
+            &chats,
+            persisted.active_id.clone(),
+            &persisted.open_tabs,
+            &persisted.pinned_tabs,
+        );
         if let Some(id) = active_id.as_deref()
             && let Some(pos) = chats.iter().position(|c| c.id == id && c.is_unloaded())
         {
@@ -1367,7 +1378,8 @@ impl UtterApp {
         };
 
         let motion = persisted.settings.motion;
-        let tab_motion = super::tabs::TabMotion::new(&open_tabs, false, active_id.as_deref());
+        let tab_motion =
+            super::tabs::TabMotion::new(&open_tabs, &pinned_tabs, false, active_id.as_deref());
         let initial_theme = UtterTheme::for_mode(persisted.theme.resolve(system_dark))
             .with_contrast(persisted.settings.contrast);
         let last_dark_theme = persisted
@@ -1399,6 +1411,8 @@ impl UtterApp {
             sidebar_collapsed: persisted.sidebar_collapsed,
             intro_seen: persisted.intro_seen,
             open_tabs,
+            pinned_tabs,
+            tab_context_menu: None,
             recent_chats,
             new_tab_pending: false,
             last_tick_at: now,
@@ -1820,6 +1834,10 @@ impl UtterApp {
             || self.import_anim.is_some()
             || self.suggestion_anim.is_some()
             || self.usage_bars_opened_at.is_some()
+            || self
+                .tab_context_menu
+                .as_ref()
+                .is_some_and(|m| motion.progress(PopoverIn, self.motion_age(m.opened_at)) < 1.0)
             || (self.pending_approval.is_some()
                 && motion.progress(PopoverIn, self.motion_age(self.approval_opened_at)) < 1.0)
             || (self.pending_restore.is_some()
@@ -1928,7 +1946,12 @@ impl UtterApp {
             let cleared_timeline = inactive_or_hidden
                 && (this.timeline_hovered.take().is_some()
                     || this.timeline_pressed.take().is_some());
-            if this.sync_decor(window, now) != was_live || resumed_toast || cleared_timeline {
+            let cleared_tab_menu = inactive_or_hidden && this.tab_context_menu.take().is_some();
+            if this.sync_decor(window, now) != was_live
+                || resumed_toast
+                || cleared_timeline
+                || cleared_tab_menu
+            {
                 cx.notify();
             }
         };
@@ -2022,6 +2045,7 @@ impl UtterApp {
         self.slash_palette.settle();
         self.tab_motion.settle(
             &self.open_tabs,
+            &self.pinned_tabs,
             self.new_tab_pending,
             self.active_id.as_deref(),
         );
@@ -2522,6 +2546,7 @@ impl UtterApp {
             sidebar_collapsed: self.sidebar_collapsed,
             intro_seen: self.intro_seen,
             open_tabs: self.open_tabs.clone(),
+            pinned_tabs: self.pinned_tabs.clone(),
             last_dark_theme: Some(self.last_dark_theme),
         };
         crate::storage::save_state_ordered(state);
@@ -4673,6 +4698,7 @@ impl UtterApp {
 
     /// Opens the centered Settings modal, optionally jumping to a specific section.
     pub fn open_settings(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         if let Some(target) = tab {
             if !self.settings_search_query.is_empty() {
                 self.settings_search_query.clear();
@@ -4768,6 +4794,7 @@ impl UtterApp {
     }
 
     pub fn open_usage_modal(&mut self, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         self.close_settings_silent(cx);
         self.details_open = false;
         self.model_dropdown_open = false;
@@ -4986,6 +5013,7 @@ impl UtterApp {
             self.close_usage_modal(cx);
         } else if self.book_index_open {
             self.close_book_index_modal(cx);
+        } else if self.tab_context_menu.take().is_some() {
         } else if self.prediction_ui.is_open() {
             self.prediction_ui.close();
         } else if self.slash_palette.is_open() {
@@ -5169,6 +5197,10 @@ impl UtterApp {
         if self.has_blocking_modal() {
             return;
         }
+        if self.tab_context_menu.is_some() {
+            self.tab_context_menu = None;
+            cx.notify();
+        }
         if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt {
             if std::mem::take(&mut self.slash_tab_consumed) || self.slash_palette.is_open() {
                 cx.stop_propagation();
@@ -5341,7 +5373,8 @@ impl Render for UtterApp {
                                         .rounded_tr(px(stage_r))
                                         .rounded_b(px(stage_r))
                                         .when(stage_b > 0.0, |el| {
-                                            el.border(px(stage_b)).border_color(theme.hairline())
+                                            el.border(px(stage_b))
+                                                .border_color(super::tabs::stage_stroke(theme))
                                         })
                                         .bg(theme.bg)
                                         .shadow(theme.shadow_md())
@@ -5407,6 +5440,10 @@ impl Render for UtterApp {
                         self.details_open || self.popover_exit_is(PopoverExit::Details),
                         |el| el.child(self.render_details_popover(window, cx)),
                     )
+                    // Right-click tab context menu (above titlebar tabs and stage).
+                    .when(self.tab_context_menu.is_some(), |el| {
+                        el.child(self.render_tab_context_menu(window, cx))
+                    })
                     // Centered floating Settings modal (smooth entrance & exit).
                     .when(settings_visible, |el| {
                         el.child(self.render_settings_modal(window, cx))
@@ -5463,6 +5500,7 @@ impl Drop for UtterApp {
             sidebar_collapsed: self.sidebar_collapsed,
             intro_seen: self.intro_seen,
             open_tabs: self.open_tabs.clone(),
+            pinned_tabs: self.pinned_tabs.clone(),
             last_dark_theme: Some(self.last_dark_theme),
         };
         if let Err(error) = crate::storage::save_state_now(&state) {
@@ -5543,13 +5581,17 @@ mod selection_tests {
             "missing".into(),
             "b".into(),
         ];
-        let (active, tabs) = repair_chat_selection(&chats, Some("missing".into()), &tabs);
-        assert_eq!(active.as_deref(), Some("a"));
-        assert_eq!(tabs, vec!["a".to_string(), "b".to_string()]);
+        let (active, tabs, pinned) =
+            repair_chat_selection(&chats, Some("missing".into()), &tabs, &["b".into()]);
+        assert_eq!(active.as_deref(), Some("b"));
+        assert_eq!(tabs, vec!["b".to_string(), "a".to_string()]);
+        assert_eq!(pinned, vec!["b".to_string()]);
 
-        let (active, tabs) = repair_chat_selection(&chats, Some("b".into()), &["a".into()]);
+        let (active, tabs, pinned) =
+            repair_chat_selection(&chats, Some("b".into()), &["a".into()], &["missing".into()]);
         assert_eq!(active.as_deref(), Some("b"));
         assert_eq!(tabs, vec!["a".to_string(), "b".to_string()]);
+        assert!(pinned.is_empty());
     }
 
     #[test]

@@ -1,9 +1,134 @@
 //! Conversation and tab lifetime, selection, rename, deletion and undo.
 
 use super::app::{ToastAction, UtterApp};
+use super::tabs::TabTarget;
 use chrono::Utc;
 use gpui::{Context, FollowMode};
+use std::collections::HashSet;
 use std::time::Instant;
+
+/// Deduplicates `pinned_tabs`, removes IDs not present in `open_tabs`, and stably
+/// partitions `open_tabs` so pinned tabs always precede unpinned tabs.
+pub(crate) fn normalize_tab_order(open_tabs: &mut Vec<String>, pinned_tabs: &mut Vec<String>) {
+    let open_set: HashSet<String> = open_tabs.iter().cloned().collect();
+    let mut seen_pin = HashSet::new();
+    pinned_tabs.retain(|id| open_set.contains(id) && seen_pin.insert(id.clone()));
+
+    let pin_set: HashSet<String> = pinned_tabs.iter().cloned().collect();
+    let mut pinned = Vec::with_capacity(pin_set.len());
+    let mut unpinned = Vec::with_capacity(open_tabs.len());
+    for id in open_tabs.drain(..) {
+        if pin_set.contains(&id) {
+            pinned.push(id);
+        } else {
+            unpinned.push(id);
+        }
+    }
+    // Keep `pinned_tabs` in the exact strip order of pinned tabs.
+    *pinned_tabs = pinned.clone();
+    open_tabs.extend(pinned);
+    open_tabs.extend(unpinned);
+}
+
+/// Pins `id` (moving it to the end of the pinned prefix) or unpins it (moving it
+/// to the start of the unpinned suffix). Returns the new pinned state.
+pub(super) fn toggle_pin_in_lists(
+    open_tabs: &mut Vec<String>,
+    pinned_tabs: &mut Vec<String>,
+    id: &str,
+) -> bool {
+    let Some(pos) = open_tabs.iter().position(|t| t == id) else {
+        return false;
+    };
+    normalize_tab_order(open_tabs, pinned_tabs);
+    let was_pinned = pinned_tabs.iter().any(|p| p == id);
+    let removed = open_tabs.remove(pos);
+    let pinned_count = pinned_tabs.len();
+    if was_pinned {
+        pinned_tabs.retain(|p| p != id);
+        let insert_at = pinned_count.saturating_sub(1).min(open_tabs.len());
+        open_tabs.insert(insert_at, removed);
+        false
+    } else {
+        let insert_at = pinned_count.min(open_tabs.len());
+        open_tabs.insert(insert_at, removed.clone());
+        pinned_tabs.push(removed);
+        true
+    }
+}
+
+/// Closes all unpinned tabs except `target_chat` (if provided). Pinned tabs are kept.
+pub(super) fn close_other_tabs_in_lists(
+    open_tabs: &mut Vec<String>,
+    pinned_tabs: &[String],
+    target_chat: Option<&str>,
+) {
+    let pin_set: HashSet<&str> = pinned_tabs.iter().map(String::as_str).collect();
+    open_tabs.retain(|id| pin_set.contains(id.as_str()) || target_chat == Some(id.as_str()));
+}
+
+/// Closes all unpinned tabs strictly to the right of `target_chat`.
+pub(super) fn close_right_tabs_in_lists(
+    open_tabs: &mut Vec<String>,
+    pinned_tabs: &[String],
+    target_chat: &str,
+) {
+    let Some(pivot) = open_tabs.iter().position(|id| id == target_chat) else {
+        return;
+    };
+    let pin_set: HashSet<&str> = pinned_tabs.iter().map(String::as_str).collect();
+    let mut idx = 0usize;
+    open_tabs.retain(|id| {
+        let keep = idx <= pivot || pin_set.contains(id.as_str());
+        idx += 1;
+        keep
+    });
+}
+
+/// Closes all unpinned tabs strictly to the left of `target_chat`, or all unpinned
+/// tabs when `target_chat` is `None` (the rightmost pending "New chat" tab).
+pub(super) fn close_left_tabs_in_lists(
+    open_tabs: &mut Vec<String>,
+    pinned_tabs: &[String],
+    target_chat: Option<&str>,
+) {
+    let pin_set: HashSet<&str> = pinned_tabs.iter().map(String::as_str).collect();
+    match target_chat {
+        Some(target) => {
+            let Some(pivot) = open_tabs.iter().position(|id| id == target) else {
+                return;
+            };
+            let mut idx = 0usize;
+            open_tabs.retain(|id| {
+                let keep = idx >= pivot || pin_set.contains(id.as_str());
+                idx += 1;
+                keep
+            });
+        }
+        None => {
+            open_tabs.retain(|id| pin_set.contains(id.as_str()));
+        }
+    }
+}
+
+/// Closes all unpinned tabs and any pending tab; if only pinned tabs remain, closes
+/// all of them including pinned.
+pub(super) fn close_all_tabs_in_lists(
+    open_tabs: &mut Vec<String>,
+    pinned_tabs: &mut Vec<String>,
+    new_tab_pending: &mut bool,
+) {
+    let pin_set: HashSet<&str> = pinned_tabs.iter().map(String::as_str).collect();
+    let has_unpinned = open_tabs.iter().any(|id| !pin_set.contains(id.as_str()));
+    if has_unpinned || *new_tab_pending {
+        open_tabs.retain(|id| pin_set.contains(id.as_str()));
+        *new_tab_pending = false;
+    } else {
+        open_tabs.clear();
+        pinned_tabs.clear();
+        *new_tab_pending = false;
+    }
+}
 
 impl UtterApp {
     fn reset_chat_motion(&mut self) {
@@ -32,6 +157,7 @@ impl UtterApp {
     }
 
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         self.reset_chat_motion();
         self.active_id = None;
         // The unsent new chat shows as a transient "New chat" tab until the
@@ -64,14 +190,258 @@ impl UtterApp {
         cx.notify();
     }
 
+    pub fn is_tab_pinned(&self, id: &str) -> bool {
+        self.pinned_tabs.iter().any(|p| p == id)
+    }
+
+    pub fn toggle_pin_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if !self.open_tabs.iter().any(|t| t == id) {
+            return;
+        }
+        toggle_pin_in_lists(&mut self.open_tabs, &mut self.pinned_tabs, id);
+        self.persist();
+        cx.notify();
+    }
+
+    fn reset_to_empty_state(&mut self, cx: &mut Context<Self>) {
+        self.reset_chat_motion();
+        self.active_id = None;
+        self.restore_edit_draft(cx);
+        self.renaming_chat_id = None;
+        self.pending_skill = None;
+        self.close_settings_silent(cx);
+        self.details_open = false;
+        self.close_slash_palette();
+        self.thread_find_open = false;
+        self.thread_find_query.clear();
+        self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
+        if let Some(cache) = self.books_cache.as_mut() {
+            cache.clear_current();
+        }
+        self.empty_opened_at = Instant::now();
+    }
+
+    fn reconcile_active_after_bulk_close(
+        &mut self,
+        preferred: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        normalize_tab_order(&mut self.open_tabs, &mut self.pinned_tabs);
+        if self.new_tab_pending {
+            self.trim_markdown_cache();
+            self.unload_inactive_chats();
+            self.persist();
+            cx.notify();
+            return;
+        }
+        let active_still_open = self
+            .active_id
+            .as_deref()
+            .is_some_and(|id| self.open_tabs.iter().any(|t| t == id));
+        if active_still_open {
+            self.trim_markdown_cache();
+            self.unload_inactive_chats();
+            self.persist();
+            cx.notify();
+            return;
+        }
+        let next = preferred
+            .filter(|id| self.open_tabs.iter().any(|t| t == id))
+            .or_else(|| self.open_tabs.last().cloned());
+        match next {
+            Some(nid) => {
+                self.select_chat(nid, cx);
+            }
+            None => {
+                self.reset_to_empty_state(cx);
+                self.trim_markdown_cache();
+                self.unload_inactive_chats();
+                self.persist();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn close_other_tabs(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        match target {
+            TabTarget::Chat(id) => {
+                close_other_tabs_in_lists(&mut self.open_tabs, &self.pinned_tabs, Some(id));
+                self.new_tab_pending = false;
+                self.reconcile_active_after_bulk_close(Some(id.clone()), cx);
+            }
+            TabTarget::Pending => {
+                close_other_tabs_in_lists(&mut self.open_tabs, &self.pinned_tabs, None);
+                self.new_tab_pending = true;
+                self.active_id = None;
+                self.reconcile_active_after_bulk_close(None, cx);
+            }
+        }
+    }
+
+    pub fn close_tabs_to_right(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let TabTarget::Chat(id) = target else {
+            return;
+        };
+        close_right_tabs_in_lists(&mut self.open_tabs, &self.pinned_tabs, id);
+        self.new_tab_pending = false;
+        self.reconcile_active_after_bulk_close(Some(id.clone()), cx);
+    }
+
+    pub fn close_tabs_to_left(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        match target {
+            TabTarget::Chat(id) => {
+                close_left_tabs_in_lists(&mut self.open_tabs, &self.pinned_tabs, Some(id));
+                self.reconcile_active_after_bulk_close(Some(id.clone()), cx);
+            }
+            TabTarget::Pending => {
+                close_left_tabs_in_lists(&mut self.open_tabs, &self.pinned_tabs, None);
+                self.reconcile_active_after_bulk_close(None, cx);
+            }
+        }
+    }
+
+    pub fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        close_all_tabs_in_lists(
+            &mut self.open_tabs,
+            &mut self.pinned_tabs,
+            &mut self.new_tab_pending,
+        );
+        self.reconcile_active_after_bulk_close(None, cx);
+    }
+
+    pub fn open_tab_markdown_preview(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if !self.ensure_chat_loaded(id, cx) {
+            return;
+        }
+        let Some(chat) = self.chats.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        if chat.messages.is_empty() {
+            let msg = self.settings.language.export_empty_chat();
+            self.show_toast(msg, None, cx);
+            return;
+        }
+        let title = chat.title.clone();
+        let theme = self.theme();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || -> std::io::Result<std::path::PathBuf> {
+                    let md = crate::storage::export_conversation_markdown(&chat);
+                    let html = super::markdown::render_conversation_markdown_preview_html(
+                        &title, &md, theme,
+                    );
+                    super::markdown::create_preview_file("conversation.html", &html)
+                })
+                .await
+                .unwrap_or_else(|err| Err(std::io::Error::other(err)));
+            let path = match result {
+                Ok(path) => path,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let msg = this
+                            .settings
+                            .language
+                            .toast_markdown_preview_failed(&err.to_string());
+                        this.show_toast(msg, None, cx);
+                    });
+                    return;
+                }
+            };
+            let open_res = crate::theme::open_local_file(path.clone()).await;
+            if let Err(err) = open_res {
+                super::markdown::expire_preview_file(&path);
+                let _ = this.update(cx, |this, cx| {
+                    let msg = this
+                        .settings
+                        .language
+                        .toast_markdown_preview_failed(&err.to_string());
+                    this.show_toast(msg, None, cx);
+                });
+                return;
+            }
+            smol::Timer::after(super::markdown::PREVIEW_LIFETIME).await;
+            super::markdown::expire_preview_file(&path);
+        })
+        .detach();
+    }
+
+    pub fn reveal_tab_in_file_explorer(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let path = match target {
+            TabTarget::Chat(id) => crate::storage::conversation_file_path(id)
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let dir = crate::storage::conversations_dir_path();
+                    dir.is_dir().then_some(dir)
+                })
+                .unwrap_or_else(crate::storage::data_dir),
+            TabTarget::Pending => {
+                let dir = crate::storage::conversations_dir_path();
+                if dir.is_dir() {
+                    dir
+                } else {
+                    crate::storage::data_dir()
+                }
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = crate::theme::reveal_in_file_explorer(path).await {
+                let _ = this.update(cx, |this, cx| {
+                    let msg = this
+                        .settings
+                        .language
+                        .toast_reveal_file_failed(&err.to_string());
+                    this.show_toast(msg, None, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_tab_in_terminal(&mut self, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let dir = self
+            .permission_engine
+            .roots()
+            .iter()
+            .find(|p| p.is_dir())
+            .cloned()
+            .or_else(|| {
+                let d = crate::storage::conversations_dir_path();
+                d.is_dir().then_some(d)
+            })
+            .unwrap_or_else(crate::storage::data_dir);
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = crate::theme::open_in_terminal(dir).await {
+                let _ = this.update(cx, |this, cx| {
+                    let msg = this
+                        .settings
+                        .language
+                        .toast_open_terminal_failed(&err.to_string());
+                    this.show_toast(msg, None, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Closes a tab (the chat itself stays in the sidebar). Activates the
     /// neighbor that slides into its position, else the previous one.
     pub fn close_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         let Some(pos) = self.open_tabs.iter().position(|t| t == id) else {
             return;
         };
         let was_active = self.active_id.as_deref() == Some(id);
         self.open_tabs.remove(pos);
+        self.pinned_tabs.retain(|p| p != id);
         if was_active {
             let next = self
                 .open_tabs
@@ -85,22 +455,7 @@ impl UtterApp {
                     return;
                 }
                 None => {
-                    // Last tab closed: empty state, no pseudo-tab.
-                    self.reset_chat_motion();
-                    self.active_id = None;
-                    self.restore_edit_draft(cx);
-                    self.renaming_chat_id = None;
-                    self.pending_skill = None;
-                    self.close_settings_silent(cx);
-                    self.details_open = false;
-                    self.close_slash_palette();
-                    self.thread_find_open = false;
-                    self.thread_find_query.clear();
-                    self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
-                    if let Some(cache) = self.books_cache.as_mut() {
-                        cache.clear_current();
-                    }
-                    self.empty_opened_at = Instant::now();
+                    self.reset_to_empty_state(cx);
                 }
             }
         }
@@ -137,6 +492,7 @@ impl UtterApp {
     }
 
     pub fn select_chat(&mut self, id: String, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
         if self.active_id.as_deref() == Some(id.as_str()) {
             return;
         }
@@ -200,10 +556,12 @@ impl UtterApp {
                 self.expanded_groups.remove(&m.id);
             }
             // Drop its tab; remember whether it was open to pick a neighbor.
+            self.tab_context_menu = None;
             let tab_pos = self.open_tabs.iter().position(|t| t == id);
             if let Some(tp) = tab_pos {
                 self.open_tabs.remove(tp);
             }
+            self.pinned_tabs.retain(|p| p != id);
             if deleting_active {
                 self.reset_chat_motion();
                 self.restore_edit_draft(cx);
@@ -324,5 +682,88 @@ impl UtterApp {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        close_all_tabs_in_lists, close_left_tabs_in_lists, close_other_tabs_in_lists,
+        close_right_tabs_in_lists, normalize_tab_order, toggle_pin_in_lists,
+    };
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn normalize_tab_order_partitions_pinned_first_and_prunes_missing() {
+        let mut open = v(&["a", "b", "c", "d"]);
+        let mut pinned = v(&["c", "missing", "a", "c"]);
+        normalize_tab_order(&mut open, &mut pinned);
+        assert_eq!(open, v(&["a", "c", "b", "d"]));
+        assert_eq!(pinned, v(&["a", "c"]));
+    }
+
+    #[test]
+    fn toggle_pin_moves_tab_between_pinned_prefix_and_unpinned_suffix() {
+        let mut open = v(&["a", "b", "c", "d"]);
+        let mut pinned = Vec::new();
+        assert!(toggle_pin_in_lists(&mut open, &mut pinned, "c"));
+        assert_eq!(open, v(&["c", "a", "b", "d"]));
+        assert_eq!(pinned, v(&["c"]));
+
+        assert!(toggle_pin_in_lists(&mut open, &mut pinned, "d"));
+        assert_eq!(open, v(&["c", "d", "a", "b"]));
+        assert_eq!(pinned, v(&["c", "d"]));
+
+        assert!(!toggle_pin_in_lists(&mut open, &mut pinned, "c"));
+        assert_eq!(open, v(&["d", "c", "a", "b"]));
+        assert_eq!(pinned, v(&["d"]));
+
+        assert!(!toggle_pin_in_lists(&mut open, &mut pinned, "nope"));
+    }
+
+    #[test]
+    fn close_others_left_and_right_preserve_pinned_tabs() {
+        let mut open = v(&["p1", "a", "b", "c", "d"]);
+        let pinned = v(&["p1"]);
+        close_other_tabs_in_lists(&mut open, &pinned, Some("c"));
+        assert_eq!(open, v(&["p1", "c"]));
+
+        let mut open = v(&["p1", "a", "b", "c", "d"]);
+        close_right_tabs_in_lists(&mut open, &pinned, "b");
+        assert_eq!(open, v(&["p1", "a", "b"]));
+
+        let mut open = v(&["p1", "a", "b", "c", "d"]);
+        close_left_tabs_in_lists(&mut open, &pinned, Some("c"));
+        assert_eq!(open, v(&["p1", "c", "d"]));
+
+        // Pending tab is rightmost: close left removes all unpinned tabs.
+        let mut open = v(&["p1", "a", "b"]);
+        close_left_tabs_in_lists(&mut open, &pinned, None);
+        assert_eq!(open, v(&["p1"]));
+
+        // Close others from pending tab keeps only pinned tabs.
+        let mut open = v(&["p1", "a", "b"]);
+        close_other_tabs_in_lists(&mut open, &pinned, None);
+        assert_eq!(open, v(&["p1"]));
+    }
+
+    #[test]
+    fn close_all_closes_unpinned_first_then_pinned_when_only_pinned_remain() {
+        let mut open = v(&["p1", "a", "b"]);
+        let mut pinned = v(&["p1"]);
+        let mut pending = true;
+        close_all_tabs_in_lists(&mut open, &mut pinned, &mut pending);
+        assert_eq!(open, v(&["p1"]));
+        assert_eq!(pinned, v(&["p1"]));
+        assert!(!pending);
+
+        // Now only pinned tabs remain: a second close all clears them too.
+        close_all_tabs_in_lists(&mut open, &mut pinned, &mut pending);
+        assert!(open.is_empty());
+        assert!(pinned.is_empty());
+        assert!(!pending);
     }
 }

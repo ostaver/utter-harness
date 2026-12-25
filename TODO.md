@@ -10,7 +10,7 @@
 - [x] Lazy-load inactive conversation bodies and attachments (`src/storage.rs`): keep lightweight metadata in memory for closed chats and load full messages/attachments on demand when opened.
 
 ## Tabs & UI
-- [ ] Tab context menu (right-click a tab in `src/ui/tabs.rs`):
+- [x] Tab context menu (right-click a tab in `src/ui/tabs.rs`):
   - Close
   - Close this tab
   - Close other tabs

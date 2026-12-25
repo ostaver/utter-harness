@@ -478,7 +478,7 @@ pub fn retain_markdown_messages(keep: &HashSet<&str>) {
 
 // The browser opens the file asynchronously. Keep it available for reloads,
 // but never sweep the system temp directory or another instance's previews.
-const PREVIEW_LIFETIME: Duration = Duration::from_secs(15 * 60);
+pub(super) const PREVIEW_LIFETIME: Duration = Duration::from_secs(15 * 60);
 static PREVIEWS: LazyLock<Mutex<PreviewFiles>> = LazyLock::new(Default::default);
 
 #[derive(Default)]
@@ -530,6 +530,176 @@ impl PreviewFiles {
 pub(super) fn cleanup_previews() {
     // Serialize with creation, including workers queued just before shutdown.
     PREVIEWS.lock().unwrap().close();
+}
+
+pub(super) fn create_preview_file(filename: &str, content: &str) -> io::Result<PathBuf> {
+    PREVIEWS.lock().unwrap().create(filename, content)
+}
+
+pub(super) fn expire_preview_file(path: &Path) {
+    PREVIEWS.lock().unwrap().expire(path);
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_safe_preview_link(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('#')
+}
+
+/// Renders an exported conversation as a self-contained, CSP-locked HTML document
+/// matching the active `UtterTheme`. Raw HTML tags and unsafe link schemes from
+/// untrusted conversation content are neutralized.
+pub(super) fn render_conversation_markdown_preview_html(
+    title: &str,
+    markdown: &str,
+    theme: UtterTheme,
+) -> String {
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+
+    let sanitized: Vec<Event<'_>> = Parser::new_ext(markdown, opts)
+        .map(|event| match event {
+            Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let safe_url = if is_safe_preview_link(&dest_url) {
+                    dest_url
+                } else {
+                    "#".into()
+                };
+                Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: safe_url,
+                    title,
+                    id,
+                })
+            }
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let safe_url = if dest_url.trim().to_ascii_lowercase().starts_with("data:") {
+                    dest_url
+                } else {
+                    "".into()
+                };
+                Event::Start(Tag::Image {
+                    link_type,
+                    dest_url: safe_url,
+                    title,
+                    id,
+                })
+            }
+            other => other,
+        })
+        .collect();
+
+    let mut body = String::new();
+    pulldown_cmark::html::push_html(&mut body, sanitized.into_iter());
+
+    let bg = UtterTheme::hex_rgb(theme.bg);
+    let surface = UtterTheme::hex_rgb(theme.surface);
+    let fg = UtterTheme::hex_rgb(theme.fg);
+    let muted = UtterTheme::hex_rgb(theme.muted);
+    let line = UtterTheme::hex_rgb(theme.line);
+    let accent = UtterTheme::hex_rgb(theme.accent_ink);
+    let code_bg = UtterTheme::hex_rgb(theme.code_bg);
+    let code_head = UtterTheme::hex_rgb(theme.code_head);
+    let escaped_title = escape_html(title);
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<title>{escaped_title}</title>
+<style>
+  :root {{ color-scheme: {scheme}; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 40px 20px 64px;
+    background: {bg};
+    color: {fg};
+    font: 15px/1.62 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  }}
+  main {{
+    max-width: 780px;
+    margin: 0 auto;
+    background: {surface};
+    border: 1px solid {line};
+    border-radius: 12px;
+    padding: 32px 36px;
+  }}
+  h1, h2, h3, h4 {{ line-height: 1.3; margin: 1.4em 0 0.5em; }}
+  h1:first-child {{ margin-top: 0; }}
+  h2 {{ border-bottom: 1px solid {line}; padding-bottom: 0.3em; }}
+  p, ul, ol, blockquote, table, pre {{ margin: 0.85em 0; }}
+  a {{ color: {accent}; }}
+  blockquote {{
+    border-left: 3px solid {accent};
+    padding: 0.1em 0 0.1em 1em;
+    color: {muted};
+    margin-left: 0;
+  }}
+  code {{
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9em;
+    background: {code_bg};
+    padding: 0.15em 0.35em;
+    border-radius: 4px;
+  }}
+  pre {{
+    background: {code_bg};
+    border: 1px solid {line};
+    border-radius: 8px;
+    padding: 14px 16px;
+    overflow-x: auto;
+  }}
+  pre code {{ background: none; padding: 0; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.95em; }}
+  th, td {{ border: 1px solid {line}; padding: 8px 10px; text-align: left; }}
+  th {{ background: {code_head}; }}
+  hr {{ border: none; border-top: 1px solid {line}; margin: 1.5em 0; }}
+</style>
+</head>
+<body>
+<main>
+{body}
+</main>
+</body>
+</html>
+"#,
+        scheme = if theme.is_dark() { "dark" } else { "light" },
+    )
 }
 
 fn open_preview(filename: String, code: Arc<str>, cx: &mut App) {
@@ -2481,5 +2651,22 @@ mod preview_tests {
         assert!(files.create("late.html", "late").is_err());
         assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "other");
         other.close();
+    }
+
+    #[test]
+    fn conversation_markdown_preview_escapes_html_and_neutralizes_unsafe_links() {
+        let html = super::render_conversation_markdown_preview_html(
+            "Test <script>alert(1)</script>",
+            "# Hello\n\n<script>evil()</script>\n\n[Bad](javascript:alert(1)) [Good](https://example.com)\n\n| A | B |\n| - | - |\n| 1 | 2 |\n",
+            crate::theme::UtterTheme::dark(),
+        );
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(html.contains("default-src 'none'"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;evil()&lt;/script&gt;"));
+        assert!(!html.contains("javascript:alert"));
+        assert!(html.contains("href=\"https://example.com\""));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("<h1>Hello</h1>"));
     }
 }

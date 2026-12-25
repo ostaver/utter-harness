@@ -92,6 +92,16 @@ labels! {
     rename_chat => "chat.rename", "Rename chat";
     delete_chat => "chat.delete", "Delete chat";
     close_tab => "tab.close", "Close tab";
+    tab_menu_close => "tab.menu.close", "Close tab";
+    tab_menu_close_others => "tab.menu.close_others", "Close other tabs";
+    tab_menu_close_all => "tab.menu.close_all", "Close all tabs";
+    tab_menu_close_right => "tab.menu.close_right", "Close right";
+    tab_menu_close_left => "tab.menu.close_left", "Close left";
+    tab_menu_pin => "tab.menu.pin", "Pin tab";
+    tab_menu_unpin => "tab.menu.unpin", "Unpin tab";
+    tab_menu_markdown_preview => "tab.menu.markdown_preview", "Open Markdown preview";
+    tab_menu_reveal_explorer => "tab.menu.reveal_explorer", "Reveal in file explorer";
+    tab_menu_open_terminal => "tab.menu.open_terminal", "Open in terminal";
     close_panel => "panel.close", "Close panel";
     recent => "recent", "Recent";
     no_conversations => "no.conversations", "No conversations yet.";
@@ -1598,6 +1608,41 @@ impl Language {
 
     pub fn more_chars_paren(self, extra: usize) -> String {
         phrase!(self, "more.chars_paren", "(+{extra} chars)", extra)
+    }
+
+    pub fn tab_close_shortcut_hint(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            "⌘W"
+        } else {
+            "Ctrl+W"
+        }
+    }
+
+    pub fn toast_markdown_preview_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.markdown_preview_failed",
+            "Could not open Markdown preview: {reason}",
+            reason
+        )
+    }
+
+    pub fn toast_reveal_file_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.reveal_file_failed",
+            "Could not reveal in file explorer: {reason}",
+            reason
+        )
+    }
+
+    pub fn toast_open_terminal_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "toast.open_terminal_failed",
+            "Could not open terminal: {reason}",
+            reason
+        )
     }
 
     pub fn motion_description(self, motion: crate::models::MotionMode) -> &'static str {

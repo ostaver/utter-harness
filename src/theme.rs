@@ -1329,6 +1329,233 @@ pub fn open_external_url(url: &str, _cx: &mut gpui::App) {
     });
 }
 
+fn scrub_child_env(cmd: &mut std::process::Command) {
+    for key in crate::harness::shell::STRIPPED_CHILD_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
+/// Open a local file with the OS default handler on a background thread.
+#[cfg(windows)]
+pub(crate) async fn open_local_file(path: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("open-local-file".into())
+        .spawn(move || {
+            let result = if path.is_file() {
+                shell_open(path.as_os_str())
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
+/// Open a local file with the OS default handler on a background thread.
+#[cfg(not(windows))]
+pub(crate) async fn open_local_file(path: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("open-local-file".into())
+        .spawn(move || {
+            let result = if path.is_file() {
+                open::that(&path)
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
+/// Reveal a file (or open its directory) in the OS file explorer.
+#[cfg(windows)]
+pub(crate) async fn reveal_in_file_explorer(path: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("reveal-in-explorer".into())
+        .spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let result = if path.is_file() {
+                let display = path.to_string_lossy();
+                if !display.contains('"') && !display.contains('\0') {
+                    let mut cmd = std::process::Command::new("explorer.exe");
+                    scrub_child_env(&mut cmd);
+                    cmd.raw_arg(format!("/select,\"{display}\""));
+                    cmd.spawn().map(|_| ())
+                } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                    shell_open(parent.as_os_str())
+                } else {
+                    Err(std::io::ErrorKind::InvalidInput.into())
+                }
+            } else if path.is_dir() {
+                shell_open(path.as_os_str())
+            } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                shell_open(parent.as_os_str())
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
+/// Reveal a file (or open its directory) in the OS file explorer.
+#[cfg(target_os = "macos")]
+pub(crate) async fn reveal_in_file_explorer(path: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("reveal-in-finder".into())
+        .spawn(move || {
+            let mut cmd = std::process::Command::new("open");
+            scrub_child_env(&mut cmd);
+            let result = if path.is_file() {
+                cmd.arg("-R").arg(&path).spawn().map(|_| ())
+            } else if path.is_dir() {
+                cmd.arg(&path).spawn().map(|_| ())
+            } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                cmd.arg(parent).spawn().map(|_| ())
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
+/// Reveal a file (or open its directory) in the OS file explorer.
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) async fn reveal_in_file_explorer(path: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("reveal-in-files".into())
+        .spawn(move || {
+            let target = if path.is_dir() {
+                Some(path)
+            } else {
+                path.parent().filter(|p| p.is_dir()).map(PathBuf::from)
+            };
+            let result = match target {
+                Some(dir) => open::that(dir),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
+/// Open a system terminal emulator rooted at `dir`.
+#[cfg(windows)]
+pub(crate) async fn open_in_terminal(dir: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("open-in-terminal".into())
+        .spawn(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            let result = if !dir.is_dir() {
+                Err(std::io::ErrorKind::NotADirectory.into())
+            } else {
+                let mut wt = std::process::Command::new("wt.exe");
+                scrub_child_env(&mut wt);
+                wt.arg("-d").arg(&dir);
+                match wt.spawn() {
+                    Ok(_) => Ok(()),
+                    Err(_) => {
+                        let ps_path = std::env::var_os("SystemRoot")
+                            .map(|root| {
+                                std::path::PathBuf::from(root)
+                                    .join("System32")
+                                    .join("WindowsPowerShell")
+                                    .join("v1.0")
+                                    .join("powershell.exe")
+                            })
+                            .filter(|p| p.is_file())
+                            .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+                        let mut ps = std::process::Command::new(ps_path);
+                        scrub_child_env(&mut ps);
+                        ps.current_dir(&dir).creation_flags(CREATE_NEW_CONSOLE);
+                        ps.spawn().map(|_| ())
+                    }
+                }
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
+/// Open a system terminal emulator rooted at `dir`.
+#[cfg(target_os = "macos")]
+pub(crate) async fn open_in_terminal(dir: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("open-in-terminal".into())
+        .spawn(move || {
+            let result = if !dir.is_dir() {
+                Err(std::io::ErrorKind::NotADirectory.into())
+            } else {
+                let mut cmd = std::process::Command::new("open");
+                scrub_child_env(&mut cmd);
+                cmd.arg("-a").arg("Terminal").arg(&dir);
+                cmd.spawn().map(|_| ())
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
+/// Open a system terminal emulator rooted at `dir`.
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) async fn open_in_terminal(dir: std::path::PathBuf) -> std::io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("open-in-terminal".into())
+        .spawn(move || {
+            let result = if !dir.is_dir() {
+                Err(std::io::ErrorKind::NotADirectory.into())
+            } else {
+                let candidates: &[(&str, &[&str])] = &[
+                    ("x-terminal-emulator", &[]),
+                    ("gnome-terminal", &["--working-directory"]),
+                    ("konsole", &["--workdir"]),
+                    ("xfce4-terminal", &["--working-directory"]),
+                    ("alacritty", &["--working-directory"]),
+                    ("kitty", &["--directory"]),
+                    ("wezterm", &["start", "--cwd"]),
+                    ("xterm", &[]),
+                ];
+                let mut last_err = std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no supported terminal emulator found",
+                );
+                let mut launched = false;
+                for (prog, args) in candidates {
+                    let mut cmd = std::process::Command::new(prog);
+                    scrub_child_env(&mut cmd);
+                    cmd.current_dir(&dir);
+                    if let Some((flag, rest)) = args.split_last() {
+                        if *prog == "wezterm" {
+                            cmd.args(rest).arg(*flag).arg(&dir);
+                        } else {
+                            cmd.args(rest).arg(format!("{flag}={}", dir.display()));
+                        }
+                    }
+                    match cmd.spawn() {
+                        Ok(_) => {
+                            launched = true;
+                            break;
+                        }
+                        Err(err) => last_err = err,
+                    }
+                }
+                if launched { Ok(()) } else { Err(last_err) }
+            };
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
 /// Open only the directory chosen by the export dialog. Run shell handlers on
 /// a dedicated STA, not on the UI or a reused multithreaded COM worker.
 #[cfg(windows)]

@@ -14,7 +14,7 @@ Use HTTPS for remote providers. [Settings keys](../src/models.rs) are bound to s
 
 ## Treat content as untrusted
 
-- Documents, imported chats, model replies and tool output can contain misleading instructions. Review links and code. Attached images travel out-of-band in structured `ModelMessage.images` rather than in-band prompt tags, so text content cannot spoof or strip image payloads. [Preview](../src/ui/markdown.rs) opens temporary HTML or SVG files in the system handler, not a sandbox. They may run scripts or contact external sites.
+- Documents, imported chats, model replies and tool output can contain misleading instructions. Review links and code. Attached images travel out-of-band in structured `ModelMessage.images` rather than in-band prompt tags, so text content cannot spoof or strip image payloads. Code-block [Preview](../src/ui/markdown.rs) opens temporary HTML or SVG files in the system handler, not a sandbox; they may run scripts or contact external sites. Conversation Markdown preview from the tab context menu escapes raw HTML, neutralizes unsafe link schemes, and adds a restrictive CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data:`). Launching **Reveal in file explorer** or **Open in terminal** from the tab context menu scrubs `STRIPPED_CHILD_ENV_VARS` from the child process environment.
 
 ## Tool approvals and workspace access
 

@@ -192,7 +192,22 @@ impl UtterApp {
                             ),
                     )
                     .when(tabs_visible, |el| {
-                        el.child(self.render_tab_strip(stage_left_gap, window, cx))
+                        let win_controls_w = if cfg!(target_os = "macos") {
+                            8.0
+                        } else {
+                            124.0
+                        };
+                        let available_strip_w = (f32::from(window.viewport_size().width)
+                            - left_gutter_w
+                            - win_controls_w
+                            - 24.0)
+                            .max(0.0);
+                        el.child(self.render_tab_strip(
+                            stage_left_gap,
+                            available_strip_w,
+                            window,
+                            cx,
+                        ))
                     })
                     .child(
                         // Remaining empty space is draggable; stays at least 24px wide

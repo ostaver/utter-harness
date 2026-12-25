@@ -311,6 +311,15 @@ pub fn conversations_dir() -> PathBuf {
     data_dir().join("conversations")
 }
 
+pub fn conversations_dir_path() -> PathBuf {
+    conversations_dir()
+}
+
+pub fn conversation_file_path(id: &str) -> Option<PathBuf> {
+    (!id.trim().is_empty())
+        .then(|| conversations_dir().join(format!("{}.json", sanitize_chat_id(id))))
+}
+
 pub fn secrets_path() -> PathBuf {
     data_dir().join("secrets.json")
 }
@@ -1180,6 +1189,8 @@ struct LightState<'a> {
     intro_seen: bool,
     #[serde(default)]
     open_tabs: &'a Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_tabs: &'a Vec<String>,
 }
 
 #[allow(dead_code)]
@@ -1417,6 +1428,7 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
             sidebar_collapsed: state.sidebar_collapsed,
             intro_seen: state.intro_seen,
             open_tabs: &state.open_tabs,
+            pinned_tabs: &state.pinned_tabs,
         };
         let json = serde_json::to_vec_pretty(&light_state)?;
         transaction.write(&state_path(), &json)?;
@@ -2742,9 +2754,20 @@ mod tests {
                 dirty.clone(),
             ],
             active_id: Some("active".into()),
+            open_tabs: vec!["active".into(), "closed".into()],
+            pinned_tabs: vec!["closed".into()],
             ..Default::default()
         };
         save_state_now(&dirty_state).unwrap();
         assert!(unload_if_saved(&dirty).is_some());
+
+        // Verify conversation_file_path and pinned_tabs persistence round-trip.
+        assert!(conversation_file_path("").is_none());
+        assert!(conversation_file_path("   ").is_none());
+        let expected_path = conversations_dir().join("closed.json");
+        assert_eq!(conversation_file_path("closed"), Some(expected_path));
+        let (reloaded, warning2) = load_state_with_warning();
+        assert!(warning2.is_none(), "{warning2:?}");
+        assert_eq!(reloaded.pinned_tabs, vec!["closed".to_string()]);
     }
 }
