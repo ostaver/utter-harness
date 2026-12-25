@@ -24,7 +24,6 @@ pub(super) enum MotionCue {
     SlashExit,
     SlashFilter,
     SlashRow,
-    WordmarkHover,
     Theme,
     PopoverIn,
     PopoverOut,
@@ -84,7 +83,6 @@ impl MotionMode {
             SlashExit => (0.29, 0.14),
             SlashFilter => (0.25, 0.12),
             SlashRow => (0.32, 0.0),
-            WordmarkHover => (0.32, 0.15),
             Theme => (0.38, 0.18),
             PopoverIn => (0.38, 0.19),
             PopoverOut => (0.26, 0.13),
@@ -294,82 +292,6 @@ fn next_decor_due(previous_due: Option<Instant>, now: Instant, interval: Duratio
         .map(|due| due + interval)
         .filter(|next| *next > now)
         .unwrap_or(now + interval)
-}
-
-const WAVE_PERIOD: f32 = 7.0;
-const WAVE_SPAN: f32 = 2.4;
-/// Clock value inside a wave cycle where every letter is at rest.
-const WAVE_REST: f32 = 4.0;
-const SHEEN_PERIOD: f32 = 18.0;
-const SHEEN_START: f32 = 14.4;
-/// Clock value inside a cycle where the hover sweep has passed every letter.
-const SWEEP_REST: f32 = 3.0;
-/// Balanced plays every third wave and has no idle sheen or hover sweep.
-const BALANCED_WAVE_EVERY: u32 = 3;
-
-/// Clocks driving the OSTAVER wordmark's wave, idle sheen and hover sweep.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WordmarkClock {
-    pub wave_s: f32,
-    pub sheen_s: f32,
-    pub sweep_s: f32,
-    spatial_hover: bool,
-}
-
-impl From<f32> for WordmarkClock {
-    fn from(t: f32) -> Self {
-        Self {
-            wave_s: t,
-            sheen_s: t,
-            sweep_s: t,
-            spatial_hover: true,
-        }
-    }
-}
-
-impl WordmarkClock {
-    fn cycle(t: f32, period: f32) -> u32 {
-        (t / period) as u32
-    }
-
-    /// Wordmark clocks at decor time `t`; None always paints the same resting pose.
-    pub fn at(mode: MotionMode, t: f32) -> Self {
-        match mode {
-            MotionMode::Full => t.into(),
-            MotionMode::Balanced => {
-                let wave_cycle = Self::cycle(t, WAVE_PERIOD);
-                Self {
-                    wave_s: if wave_cycle.is_multiple_of(BALANCED_WAVE_EVERY) {
-                        t
-                    } else {
-                        wave_cycle as f32 * WAVE_PERIOD + WAVE_REST
-                    },
-                    sheen_s: 0.0,
-                    sweep_s: SWEEP_REST,
-                    spatial_hover: false,
-                }
-            }
-            MotionMode::None => Self {
-                wave_s: WAVE_REST,
-                sheen_s: 0.0,
-                sweep_s: SWEEP_REST,
-                spatial_hover: false,
-            },
-        }
-    }
-
-    /// Whether the wordmark is moving at decor time `t` (wave, sheen or hover sweep).
-    pub fn in_motion(mode: MotionMode, t: f32, hovered: bool) -> bool {
-        let wave = (t % WAVE_PERIOD) < WAVE_SPAN;
-        let sheen = (t % SHEEN_PERIOD) >= SHEEN_START;
-        match mode {
-            MotionMode::Full => wave || sheen || hovered,
-            MotionMode::Balanced => {
-                wave && Self::cycle(t, WAVE_PERIOD).is_multiple_of(BALANCED_WAVE_EVERY)
-            }
-            MotionMode::None => false,
-        }
-    }
 }
 
 fn hsla_from_rgb(r: f32, g: f32, b: f32, a: f32) -> Hsla {
@@ -2038,186 +1960,6 @@ fn paint_star_border(theme: UtterTheme, star: &StarBorderState, orbit: bool) -> 
     .inset_0()
 }
 
-/// Callback type for hover state changes on animated canvas/SVG widgets.
-pub type HoverCallback = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
-
-/// Interactive OSTAVER vector wordmark (`OstaverWordmark.astro`) with staggered 7-second
-/// wave animation (`85ms` per letter), periodic metallic sheen, spring-eased hover lift/scale,
-/// hover Blurple/Cloud sheen & drop shadow, and click-to-open `https://ostaver.com`.
-pub fn render_ostaver_wordmark(
-    id: impl Into<ElementId>,
-    theme: UtterTheme,
-    compact: bool,
-    clock: impl Into<WordmarkClock>,
-    hover_p: f32,
-    on_hover: Option<HoverCallback>,
-) -> impl IntoElement {
-    let clock = clock.into();
-    let base_h = if compact { 20.0_f32 } else { 26.0_f32 };
-    let base_w = if compact { 94.0_f32 } else { 78.0_f32 };
-
-    if compact {
-        return div()
-            .id(id)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .when_some(on_hover, |el, f| {
-                el.on_hover(move |hovered: &bool, window, cx| f(hovered, window, cx))
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-                crate::theme::open_external_url("https://ostaver.com", cx);
-            })
-            .child(
-                svg()
-                    .path("ostaver-wordmark-compact.svg")
-                    .w(px(base_w))
-                    .h(px(base_h))
-                    .text_color(hover_mix(theme.fg, theme.accent, hover_p.clamp(0.0, 1.0))),
-            )
-            .into_any_element();
-    }
-
-    let hp = hover_p.clamp(0.0, 1.15);
-    let hovered = hp > 0.05;
-    let spatial = if clock.spatial_hover { hp } else { 0.0 };
-    let scale = 1.0 + 0.06 * spatial;
-    let width = px(base_w);
-    let height = px(base_h);
-    // Hover lift rides on the sprite transform (sub-pixel) rather than layout, which
-    // could only move the 2px lift in whole-pixel steps
-    let lift_y = -2.0 * spatial;
-
-    // Full wordmark: overlay the 7 individual letter SVGs with staggered 7s wave offset + spring hover lift & sheen
-    let mut stack = div()
-        .id(id)
-        .cursor_pointer()
-        .relative()
-        .w(px(base_w))
-        .h(px(base_h))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-            crate::theme::open_external_url("https://ostaver.com", cx);
-        });
-    if let Some(cb) = on_hover {
-        stack = stack.on_hover(move |h, w, cx| {
-            cb(h, w, cx);
-        });
-    }
-
-    // Fast path: when all 7 letters are at rest (no wave, no sheen, no hover),
-    // mount one combined SVG instead of 7 separate layers.
-    let sheen_active = ((clock.sheen_s % 18.0) - 14.4) > 0.0;
-    let wave_active =
-        (0..7).any(|i| ((clock.wave_s - (i as f32) * 0.085).rem_euclid(7.0)) / 7.0 < 0.26);
-    if !hovered && spatial <= 0.05 && !sheen_active && !wave_active {
-        return stack
-            .child(
-                div().absolute().left_0().top_0().w(width).h(height).child(
-                    svg()
-                        .path("ostaver-wordmark.svg")
-                        .w(width)
-                        .h(height)
-                        .text_color(theme.fg),
-                ),
-            )
-            .into_any_element();
-    }
-
-    const OSTAVER_LETTER_PATHS: [&str; 7] = [
-        "ostaver-letter-0.svg",
-        "ostaver-letter-1.svg",
-        "ostaver-letter-2.svg",
-        "ostaver-letter-3.svg",
-        "ostaver-letter-4.svg",
-        "ostaver-letter-5.svg",
-        "ostaver-letter-6.svg",
-    ];
-
-    for (i, &letter_path) in OSTAVER_LETTER_PATHS.iter().enumerate() {
-        // 7s wave cycle, staggered by 85ms per letter (matches `ostaver-wave` keyframes)
-        let phase = ((clock.wave_s - (i as f32) * 0.085).rem_euclid(7.0)) / 7.0;
-        let dy = if phase < 0.097 {
-            let u = phase / 0.097;
-            -2.2 * smoothstep(u)
-        } else if phase < 0.193 {
-            let u = (phase - 0.097) / (0.193 - 0.097);
-            lerp(-2.2, 0.4, smoothstep(u))
-        } else if phase < 0.26 {
-            let u = (phase - 0.193) / (0.26 - 0.193);
-            lerp(0.4, 0.0, smoothstep(u))
-        } else {
-            0.0
-        };
-
-        let letter_pos = i as f32 / 6.0;
-        let idle_rgba: Rgba = {
-            // Subtle periodic metallic sheen sweeping across letters every 18s
-            let sheen_pos = ((clock.sheen_s % 18.0) - 14.4).max(0.0) / 3.6;
-            let sheen = if sheen_pos > 0.0 {
-                (1.0 - ((sheen_pos - letter_pos) * 3.2).abs()).max(0.0)
-            } else {
-                0.0
-            };
-            if sheen > 0.1 {
-                hover_mix(theme.fg, theme.accent_ink, sheen * 0.35)
-            } else {
-                theme.fg
-            }
-        };
-
-        let color: Hsla = if hovered {
-            // Active hover sheen: Blurple base with bright Cloud sweep over 7s
-            let sweep = ((clock.sweep_s % 7.0) / 2.38).min(1.5);
-            let sheen = if sweep < 1.2 {
-                (1.0 - ((sweep - letter_pos) * 3.0).abs()).max(0.0)
-            } else {
-                0.0
-            };
-            let hover_rgba = hover_mix(theme.accent, theme.cloud, sheen * 0.55);
-            hover_mix(idle_rgba, hover_rgba, hp.clamp(0.0, 1.0)).into()
-        } else {
-            idle_rgba.into()
-        };
-
-        // Wave bob + hover lift as a sprite translation: layout `top` snaps to whole
-        // pixels, which turned the 2.2px wave into a visible 0/1/2px stutter
-        let letter_y = dy + lift_y;
-        let letter_transform = |extra_y: f32| {
-            gpui::Transformation::translate(gpui::point(px(0.0), px(letter_y + extra_y)))
-                .with_scaling(gpui::size(scale, scale))
-        };
-
-        // Crisp 2px Blurple drop-shadow accent on hover (`filter: drop-shadow(0 2px 0 rgb(99 91 255 / 0.42))`)
-        if spatial > 0.05 {
-            stack = stack.child(
-                div().absolute().left_0().top_0().w(width).h(height).child(
-                    svg()
-                        .path(letter_path)
-                        .w(width)
-                        .h(height)
-                        .text_color(with_alpha(theme.violet, 0.42 * hp.min(1.0)))
-                        .with_transformation(letter_transform(1.8 * hp.min(1.0))),
-                ),
-            );
-        }
-
-        stack = stack.child(
-            div().absolute().left_0().top_0().w(width).h(height).child(
-                svg()
-                    .path(letter_path)
-                    .w(width)
-                    .h(height)
-                    .text_color(color)
-                    .with_transformation(letter_transform(0.0)),
-            ),
-        );
-    }
-
-    stack.into_any_element()
-}
-
 /// Tilted (-9deg, the brand slant) accretion-disk ring around `(cx, cy)` with two
 /// opposed comet arcs and twinkling star heads. `open` grows the arc span from 0 to
 /// ~143deg, `spin` is the head angle in radians. Used by the first-launch intro.
@@ -2417,7 +2159,7 @@ mod motion_tests {
     // Explicit imports: `gpui::*` exports a `test` macro that would shadow `#[test]`.
     use super::{
         BALANCED_DECOR_INTERVAL, DecorClock, HoverSet, MotionCue, MotionMode, MotionTrack,
-        WAVE_PERIOD, WAVE_REST, WordmarkClock, next_decor_due,
+        next_decor_due,
     };
     use std::time::{Duration, Instant};
 
@@ -2491,26 +2233,6 @@ mod motion_tests {
         assert_eq!(
             next_decor_due(Some(first), resume, interval),
             resume + interval
-        );
-    }
-
-    #[test]
-    fn balanced_wordmark_skips_cycles_and_none_rests() {
-        // Cycle 0 waves in both modes; cycle 1 waves only in Full and rests in Balanced.
-        assert!(WordmarkClock::in_motion(MotionMode::Balanced, 1.0, false));
-        assert!(WordmarkClock::in_motion(MotionMode::Full, 8.0, false));
-        assert!(!WordmarkClock::in_motion(MotionMode::Balanced, 8.0, false));
-        assert_eq!(
-            WordmarkClock::at(MotionMode::Balanced, 8.0).wave_s,
-            7.0 + WAVE_REST
-        );
-        // A held wave clock is at rest: every letter's bob offset is past the wave window.
-        let phase = (WAVE_REST - 6.0 * 0.085).rem_euclid(WAVE_PERIOD) / WAVE_PERIOD;
-        assert!(phase >= 0.26);
-        assert!(!WordmarkClock::in_motion(MotionMode::None, 1.0, true));
-        assert_eq!(
-            WordmarkClock::at(MotionMode::None, 1.0),
-            WordmarkClock::at(MotionMode::None, 99.0)
         );
     }
 

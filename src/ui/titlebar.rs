@@ -2,7 +2,7 @@
 //! Left: bold "Utter Harness" pill inside a drag region aligned to the main stage's left edge
 //! (inset past the native traffic lights on macOS when not in fullscreen).
 //! Middle: folder tabs sitting directly above the main stage, followed by remaining drag space.
-//! Right: hairline window glyphs (minimize / maximize-restore / close) on Windows/Linux.
+//! Right: bold window glyphs (minimize / maximize-restore / close) on Windows/Linux.
 
 use crate::theme::hover_mix;
 use crate::theme::radius;
@@ -60,7 +60,8 @@ impl UtterApp {
             let hp_max = self.hover_p("win:max", HOVER_ICON, cx);
             let hp_close = self.hover_p("win:close", HOVER_ICON, cx);
             let clear = gpui::rgba(0x00000000);
-            let glyph = |p: f32| hover_mix(theme.muted, theme.fg, p);
+            let resting = hover_mix(theme.muted, theme.fg, 0.45);
+            let glyph = |p: f32| hover_mix(resting, theme.fg, p);
             let tint = |p: f32| hover_mix(clear, theme.surface_2, p);
 
             div()
@@ -103,7 +104,7 @@ impl UtterApp {
                         "icons/win-close.svg",
                         WindowControlArea::Close,
                         hover_mix(clear, theme.accent_soft, hp_close),
-                        hover_mix(theme.muted, theme.danger, hp_close),
+                        hover_mix(resting, theme.danger, hp_close),
                     )
                     .on_hover(cx.listener(|this, h: &bool, _, cx| {
                         this.set_hover("win:close", *h, cx);
@@ -224,7 +225,7 @@ impl UtterApp {
 }
 
 /// A native window control: the OS handles clicks via the control area; we paint only
-/// a hairline glyph and a soft rounded hover tint (no resting fill).
+/// a bold rounded glyph and a soft rounded hover tint (no resting fill).
 #[cfg(not(target_os = "macos"))]
 fn window_control_button(
     id: &'static str,
@@ -250,7 +251,7 @@ fn window_control_button(
                 .h(px(26.0))
                 .rounded(radius::SM)
                 .bg(tint)
-                .child(svg().path(icon_path).size(px(12.0)).text_color(glyph_color)),
+                .child(svg().path(icon_path).size(px(13.5)).text_color(glyph_color)),
         )
 }
 

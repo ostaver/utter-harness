@@ -10,8 +10,7 @@ use crate::theme::{
     ease_crossfade, ease_glide, ease_spring, hover_mix, mix_shadows, reveal, with_alpha,
 };
 use crate::ui::animations::{
-    HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack, render_ostaver_wordmark, render_star_border,
-    render_star_border_pulse,
+    HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack, render_star_border, render_star_border_pulse,
 };
 use crate::ui::app::UtterApp;
 use crate::ui::icons::Icon;
@@ -735,7 +734,6 @@ impl UtterApp {
     ) -> impl IntoElement {
         let text = self.settings.language;
         let theme = self.theme();
-        let elapsed = self.wordmark_clock();
         let mode = self.settings.motion;
         let now = Instant::now();
         let keyboard_enabled = !self.has_blocking_modal();
@@ -771,15 +769,6 @@ impl UtterApp {
             presentation: (active_tip_pill == Some(pill.tooltip_key()) && tip_alpha > 0.01)
                 .then(|| (tip_alpha, px(52.0 - tip_rest * mode.travel(4.0, 2.0)))),
             align_right,
-        };
-        let ost_hover_p = if mode.expressive() {
-            ease_spring(self.ostaver_hover_anim)
-        } else if mode.animated() {
-            ease_glide(self.ostaver_hover_anim)
-        } else if self.ostaver_hovered {
-            1.0
-        } else {
-            0.0
         };
         let book_mode = self.is_book_mode();
         let book_readiness = self.book_readiness(cx);
@@ -1916,41 +1905,6 @@ impl UtterApp {
                                     ),
                             ),
                     ),
-            )
-            // Bottom-right Powered by OSTAVER animated 7-letter vector wordmark (`md:absolute md:right-4 md:bottom-3`)
-            .child(
-                div()
-                    .id("ostaver-footer-row")
-                    .absolute()
-                    .right_4()
-                    .bottom_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted)
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        // The wordmark itself handles its own clicks first
-                        // (painted later = dispatched first, and stops
-                        // propagation), so this row handler only fires
-                        // for the label + gap area around it.
-                        cx.stop_propagation();
-                        crate::theme::open_external_url("https://ostaver.com", cx);
-                    })
-                    .child(text.powered_by())
-                    .child(render_ostaver_wordmark(
-                        "ostaver-footer",
-                        theme,
-                        false,
-                        elapsed,
-                        ost_hover_p,
-                        Some(Box::new(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.ostaver_hovered = *hovered;
-                            cx.notify();
-                        }))),
-                    )),
             )
     }
 

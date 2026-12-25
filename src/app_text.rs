@@ -387,7 +387,6 @@ labels! {
     restore_without_backup => "restore.without_backup", "Revert without backup";
     note_safety_backup_skipped => "note.safety_backup_skipped", "(current file too large for safety backup; restore proceeded without one)";
     note_safety_backup_failed => "note.safety_backup_failed", "(safety backup failed; restore proceeded without one)";
-    powered_by => "powered.by", "Powered by";
     label_api_key => "label.api_key", "API Key";
     label_api_base_url => "label.api_base_url", "API Base URL";
     label_abl_key => "label.abl_key", "Abliterated API Key";

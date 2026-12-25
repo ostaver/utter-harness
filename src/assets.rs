@@ -52,26 +52,6 @@ pub const OSTAVER_LETTERS: [&str; 7] = [
     "M524.208 158.505L505.576 146.25V16.514L495.914 0.247H558.941V51.26L548.536 61H558.941V146.239L540.537 158.504V78.251H531.801L524.208 85.448Z M540.537 18.251V43.007L524.208 59.468V18.251Z",
 ];
 
-fn ostaver_wordmark_svg(compact: bool) -> String {
-    let view_box = if compact {
-        "16 14 584 124"
-    } else {
-        "16 14 584 196"
-    };
-    let transform = if compact {
-        "translate(27 30) scale(1 0.6)"
-    } else {
-        "translate(27 38)"
-    };
-    let paths: String = OSTAVER_LETTERS
-        .iter()
-        .map(|d| format!(r#"<path d="{d}" />"#))
-        .collect();
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view_box}"><g transform="{transform}" fill="black" fill-rule="evenodd">{paths}</g></svg>"#
-    )
-}
-
 fn ostaver_letter_svg(index: usize, compact: bool) -> Option<String> {
     let d = *OSTAVER_LETTERS.get(index)?;
     let view_box = if compact {
@@ -258,15 +238,17 @@ fn icon_svg(name: &str) -> Option<String> {
             r#"<rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M8.5 20h7M12 16.5V20"/>"#,
             "2.3",
         ),
-        // Window glyphs are drawn at 12px (2 units = 1px): odd coordinates and a 2-unit
-        // stroke land each hairline on whole device pixels at 100% scale.
-        "win-min" => (r#"<path d="M2 13h20"/>"#, "2"),
-        "win-max" => (r#"<rect x="3" y="3" width="18" height="18" rx="2"/>"#, "2"),
-        "win-restore" => (
-            r#"<rect x="3" y="7" width="14" height="14" rx="2"/><path d="M7 7V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2"/>"#,
-            "2",
+        // Bold rounded window caption glyphs rendered at 13.5px in the titlebar.
+        "win-min" => (r#"<path d="M4 12h16"/>"#, "2.8"),
+        "win-max" => (
+            r#"<rect x="4" y="4" width="16" height="16" rx="3"/>"#,
+            "2.8",
         ),
-        "win-close" => (r#"<path d="M3 3 21 21M21 3 3 21"/>"#, "2"),
+        "win-restore" => (
+            r#"<rect x="3.5" y="7.5" width="13" height="13" rx="2.8"/><path d="M7.5 7.5V5.5a2.5 2.5 0 0 1 2.5-2.5h8.5a2.5 2.5 0 0 1 2.5 2.5V14a2.5 2.5 0 0 1-2.5 2.5h-2"/>"#,
+            "2.7",
+        ),
+        "win-close" => (r#"<path d="M5 5 19 19M19 5 5 19"/>"#, "2.8"),
         _ => return None,
     };
     Some(wrap_icon(body, sw))
@@ -281,12 +263,6 @@ impl AssetSource for UtterAssets {
         }
         if path == "utter-swirl.svg" {
             return Ok(Some(Cow::Borrowed(UTTER_SWIRL_SVG)));
-        }
-        if path == "ostaver-wordmark.svg" {
-            return Ok(Some(Cow::Owned(ostaver_wordmark_svg(false).into_bytes())));
-        }
-        if path == "ostaver-wordmark-compact.svg" {
-            return Ok(Some(Cow::Owned(ostaver_wordmark_svg(true).into_bytes())));
         }
         if let Some(rest) = path.strip_prefix("ostaver-letter-")
             && let Some(idx_str) = rest.strip_suffix(".svg")

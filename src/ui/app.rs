@@ -25,7 +25,7 @@ use crate::theme::{
 use crate::title::title_from;
 use crate::ui::animations::{
     BALANCED_DECOR_INTERVAL, DecorClock, DecorPacer, DnaHelixView, HoverSet, MotionCue,
-    StarBorderState, WordmarkClock, render_slant_backdrop,
+    StarBorderState, render_slant_backdrop,
 };
 use crate::ui::intro::IntroState;
 use crate::ui::settings::{
@@ -595,8 +595,6 @@ pub struct UtterApp {
     pub copied_feedback: Option<(String, Instant)>,
     pub hovered_pill: Option<&'static str>,
     pub last_hovered_pill: Option<&'static str>,
-    pub ostaver_hovered: bool,
-    pub ostaver_hover_anim: f32,
     pub scrollbar_dragging: bool,
     pub scrollbar_drag_offset: f32,
     tail_glide: Option<TailGlide>,
@@ -1312,8 +1310,7 @@ impl UtterApp {
                                 && status_second != last_status_second)
                             || approval_second.is_some_and(|_| {
                                 mode.animated() || approval_second != last_approval_second
-                            })
-                            || (!this.frame_was_animating && this.decor_wake_due());
+                            });
                     last_caret = caret;
                     last_status_second = status_second;
                     last_approval_second = approval_second;
@@ -1448,8 +1445,6 @@ impl UtterApp {
             copied_feedback: None,
             hovered_pill: None,
             last_hovered_pill: None,
-            ostaver_hovered: false,
-            ostaver_hover_anim: 0.0,
             scrollbar_dragging: false,
             scrollbar_drag_offset: 0.0,
             tail_glide: None,
@@ -1712,11 +1707,6 @@ impl UtterApp {
                 TimelineCard,
             ),
             (
-                &mut self.ostaver_hover_anim,
-                self.ostaver_hovered,
-                WordmarkHover,
-            ),
-            (
                 &mut self.composer_focus_anim,
                 composer_focused,
                 ComposerFocus,
@@ -1934,9 +1924,7 @@ impl UtterApp {
                         || toast_animating)));
         // Sidebar helix animates inside its own `DnaHelixView` child entity so
         // idle frames do not rebuild the full root `UtterApp` tree.
-        let decor = decor_live
-            && body_visible
-            && (streaming || star_live || done_animating || self.decor_wake_due());
+        let decor = decor_live && body_visible && (streaming || star_live || done_animating);
         // GPUI already paces inactive windows at 30 Hz. Don't stack the Balanced
         // pacer on top of it or a slightly early platform tick can cost a frame.
         if functional || (decor && (motion.expressive() || !window.is_window_active())) {
@@ -1995,22 +1983,6 @@ impl UtterApp {
                 on_change(this, window, cx)
             }),
         ];
-    }
-
-    /// Clocks for the footer OSTAVER wordmark under the current motion mode.
-    pub fn wordmark_clock(&self) -> WordmarkClock {
-        WordmarkClock::at(self.settings.motion, self.decor_clock.now_s(Instant::now()))
-    }
-
-    /// The idle heartbeat wakes the footer at the start of a decorative loop.
-    fn decor_wake_due(&self) -> bool {
-        self.decor_live
-            && !self.intro.as_ref().is_some_and(IntroState::is_opaque)
-            && WordmarkClock::in_motion(
-                self.settings.motion,
-                self.decor_clock.now_s(Instant::now()),
-                self.ostaver_hovered,
-            )
     }
 
     /// A steady streaming caret in Balanced and None; Full blinks while visible.

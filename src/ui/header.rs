@@ -2,7 +2,7 @@ use crate::assets::FONT_MONO;
 use crate::models::SkillId;
 use crate::theme::radius;
 use crate::theme::{ease_glide, hover_mix, scale_shadows, with_alpha};
-use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue, render_ostaver_wordmark};
+use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue};
 use crate::ui::app::{PopoverExit, UtterApp};
 use crate::ui::icons::Icon;
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
@@ -1016,40 +1016,6 @@ impl UtterApp {
                             .text_color(theme.accent_ink),
                     )
             })
-            // Powered by OSTAVER compact vector wordmark
-            .child(
-                div()
-                    .id("ostaver-details-row")
-                    .pt_2p5()
-                    .when(theme.contrast, |el| {
-                        el.border_t(px(1.5)).border_color(theme.line)
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| {
-                            cx.stop_propagation();
-                            crate::theme::open_external_url("https://ostaver.com", cx);
-                        }),
-                    )
-                    .child(text.powered_by())
-                    .child(render_ostaver_wordmark(
-                        "ostaver-details",
-                        theme,
-                        true,
-                        self.wordmark_clock(),
-                        self.hover_p("hdr:ostaver", HOVER_CONTROL, cx),
-                        Some(Box::new(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.set_hover("hdr:ostaver", *hovered, cx);
-                        }))),
-                    )),
-            )
     }
 }
 
