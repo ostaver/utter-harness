@@ -564,8 +564,9 @@ pub struct UtterApp {
     pub decor_pacer: Rc<DecorPacer>,
     /// Observe visibility for animation and activation for toast hover.
     pub decor_observers: Vec<Subscription>,
-    pub sidebar_anim: f32, // 1.0 = open, 0.0 = collapsed
-    pub search_anim: f32,  // 1.0 = open, 0.0 = closed
+    pub sidebar_anim: f32, // eased 1.0 = open, 0.0 = collapsed
+    sidebar_track: Option<crate::ui::animations::MotionTrack>,
+    pub search_anim: f32, // 1.0 = open, 0.0 = closed
     pub scroll_btn_anim: f32,
     pub pill_tooltip_anim: f32,
     pub(super) composer_focus_anim: f32,
@@ -1422,6 +1423,7 @@ impl UtterApp {
             decor_pacer: Rc::default(),
             decor_observers: Vec::new(),
             sidebar_anim,
+            sidebar_track: None,
             search_anim: 0.0,
             scroll_btn_anim: 0.0,
             pill_tooltip_anim: 0.0,
@@ -1665,8 +1667,40 @@ impl UtterApp {
                 .is_focused(window);
         let sticky_target = self.has_sticky_prompt_now();
         let timeline_tip_target = self.timeline_hovered.is_some() && !self.has_blocking_modal();
+        let sidebar_target = if self.sidebar_collapsed { 0.0 } else { 1.0 };
+        match self.sidebar_track {
+            Some(track) if track.to_value() == sidebar_target => {
+                self.sidebar_anim = track.sample(now, motion, Sidebar);
+                if track.running(now, motion, Sidebar) {
+                    transitioning = true;
+                } else {
+                    self.sidebar_anim = sidebar_target;
+                    self.sidebar_track = None;
+                }
+            }
+            _ if self.sidebar_anim != sidebar_target => {
+                if motion.animated() {
+                    let track = crate::ui::animations::MotionTrack::retarget(
+                        self.sidebar_track,
+                        self.sidebar_anim,
+                        sidebar_target,
+                        now,
+                        motion,
+                        Sidebar,
+                    );
+                    self.sidebar_anim = track.sample(now, motion, Sidebar);
+                    self.sidebar_track = Some(track);
+                    transitioning = true;
+                } else {
+                    self.sidebar_anim = sidebar_target;
+                    self.sidebar_track = None;
+                }
+            }
+            _ => {
+                self.sidebar_track = None;
+            }
+        }
         for (value, target, cue) in [
-            (&mut self.sidebar_anim, !self.sidebar_collapsed, Sidebar),
             (&mut self.search_anim, self.search_open, Search),
             (&mut self.thread_find_anim, self.thread_find_open, Search),
             (&mut self.scroll_btn_anim, scrolled_up, ScrollButton),
@@ -5304,7 +5338,7 @@ impl Render for UtterApp {
             self.synced_titlebar_theme = Some(self.theme_look());
         }
         let theme = self.theme();
-        let sb_eased = ease_glide(self.sidebar_anim);
+        let sb_eased = self.sidebar_anim;
         let stage_ml = px(10.0 * (1.0 - sb_eased));
         let settings_visible =
             self.settings_ui

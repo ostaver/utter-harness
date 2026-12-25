@@ -24,7 +24,7 @@ impl UtterApp {
             .map(|c| c.title.clone())
             .unwrap_or_default();
         let model_badge = self.effective_model().to_owned();
-        let collapsed_p = 1.0 - ease_glide(self.sidebar_anim);
+        let collapsed_p = 1.0 - self.sidebar_anim;
         let motion = self.settings.motion;
         let hp_expand = self.hover_p("hdr:expand", HOVER_ICON, cx);
         let hp_new = self.hover_p("hdr:new", HOVER_ICON, cx);
@@ -48,7 +48,7 @@ impl UtterApp {
         let hp_details = self.hover_p("hdr:details", HOVER_CONTROL, cx);
         let stage_tl = self
             .tab_motion
-            .stage_tl_radius_with_sidebar(ease_glide(self.sidebar_anim));
+            .stage_tl_radius_with_sidebar(self.sidebar_anim);
         let stage_b = super::tabs::stage_border(theme.contrast_factor);
         let inner_tr = super::tabs::STAGE_RADIUS - stage_b;
         let inner_tl = (stage_tl - stage_b).max(0.0);

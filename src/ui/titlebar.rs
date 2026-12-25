@@ -4,8 +4,8 @@
 //! Middle: folder tabs sitting directly above the main stage, followed by remaining drag space.
 //! Right: hairline window glyphs (minimize / maximize-restore / close) on Windows/Linux.
 
+use crate::theme::hover_mix;
 use crate::theme::radius;
-use crate::theme::{ease_glide, hover_mix};
 #[cfg(not(target_os = "macos"))]
 use crate::ui::animations::HOVER_ICON;
 use crate::ui::app::UtterApp;
@@ -41,7 +41,7 @@ impl UtterApp {
         let measured_brand_w = brand_w.read(cx).get();
         let left_pad = brand_left_pad(cfg!(target_os = "macos"), window.is_fullscreen());
         let min_left_w = left_pad + measured_brand_w + BRAND_RIGHT_GAP;
-        let sb_eased = ease_glide(self.sidebar_anim);
+        let sb_eased = self.sidebar_anim;
         let expanded_left_w = EXPANDED_SIDEBAR_W.max(min_left_w);
         let left_gutter_w = min_left_w + (expanded_left_w - min_left_w) * sb_eased;
         let stage_left = sb_eased * EXPANDED_SIDEBAR_W + (1.0 - sb_eased) * 10.0;

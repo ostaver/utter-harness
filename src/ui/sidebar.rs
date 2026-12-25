@@ -24,7 +24,7 @@ impl UtterApp {
         let theme = self.theme();
         let caret = self.caret_on();
         let motion = self.settings.motion;
-        let sb_eased = ease_glide(self.sidebar_anim);
+        let sb_eased = self.sidebar_anim;
         let sidebar_w = px(280.0 * sb_eased);
         let slide_ml = px(-motion.travel(280.0, 32.0) * (1.0 - sb_eased));
         let sr_eased = ease_glide(self.search_anim);
