@@ -1,4 +1,5 @@
 use super::app::UtterApp;
+use crate::theme::radius;
 use gpui::*;
 use std::{cell::Cell, rc::Rc};
 
@@ -89,7 +90,7 @@ impl Render for Hint {
         };
         let is_popover = self.label.is_none();
         let card = content
-            .rounded(px(if is_popover { 10.0 } else { 7.0 }))
+            .rounded(if is_popover { radius::MD } else { radius::SM })
             .border(px(theme.border_width()))
             .border_color(theme.border_strong())
             .bg(theme.surface)

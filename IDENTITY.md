@@ -43,7 +43,17 @@ Use the [bundled fonts and artwork](src/assets.rs), including for Cyrillic. `FON
 
 The frameless titlebar is 38 px high and hosts the "Utter Harness" mark, folder tabs (when open) and window controls. Allow 280 px for the expanded sidebar and 56 px for the header directly beneath the titlebar. Align reading and composer columns at a maximum of 768 px. Let wide Markdown tables scroll horizontally.
 
-Use 4–5 px corners for chips, keycaps and close buttons; 6–8 px for controls and popovers; 10–12 px for grouped settings cards, the composer, and modal dialogs. Reserve `rounded_full` for pill capsules, circular send/stop controls, dots, and inset accent bars.
+Use the shared `theme::radius` tokens from [theme.rs](src/theme.rs) for squircle corners, not one-off radii. Match the resting shape on hover, selection, focus and animated outlines.
+
+| Token | Radius | Use |
+|---|---:|---|
+| `XS` | 4 px | Chips, keycaps and tiny badges |
+| `SM` | 6 px | Compact icon buttons, inset selection and hover fills, switch tracks |
+| `MD` | 8 px | New chat, standard buttons, inputs, segmented tracks, pickers, popovers and provider choices |
+| `LG` | 10 px | Grouped cards, previews and message bubbles |
+| `XL` | 12 px | Composer and modal dialogs, including onboarding |
+
+The 28 px brand tile uses `LOGO` (7 px). Keep switch knobs, status dots and rings round. Progress bars, chart marks, carets and inset accent strokes follow their own thickness. The window stage and its joining tab fillets use coordinated geometry in [tabs.rs](src/ui/tabs.rs), not button radii.
 
 Separate surfaces by fill (`bg`, `surface`, `surface_2`, `card_bg`, `code_bg`), structural hairlines (`hairline()`), and elevation (`shadow_sm`, `shadow_md`, `shadow_lg`). Use the dedicated CTA and pill variants for their states. Show hover, selection and open state through fill and border weight, and focus with `focus_fill`, which tints the resting fill toward `accent_soft` in Default contrast.
 

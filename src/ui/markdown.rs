@@ -1,6 +1,7 @@
 use crate::app_text::{Language, term};
 use crate::assets::{FONT_MONO, FONT_SANS};
 use crate::code_file::{code_filename, is_previewable, parse_code_info};
+use crate::theme::radius;
 use crate::theme::{UtterTheme, hover_mix, with_alpha};
 use crate::ui::animations::{HOVER_ICON, HoverSet, ReplyReveal};
 use crate::ui::syntax::CodeText;
@@ -1397,7 +1398,7 @@ pub(super) fn render_markdown<C: AppContext>(
             ),
             Block::BlockQuote { spans } => div()
                 .relative()
-                .rounded(px(7.0))
+                .rounded(radius::MD)
                 .bg(theme.accent_soft)
                 .pl(px(17.0))
                 .pr(px(15.0))
@@ -1491,16 +1492,20 @@ pub(super) fn render_markdown<C: AppContext>(
                     .flex_col()
                     .w_full()
                     .min_w(px((col_count as f32 * 110.0).min(880.0)))
-                    .rounded(px(7.0))
+                    .rounded(radius::MD)
                     .when(theme.contrast, |el| {
                         el.border(px(1.5)).border_color(theme.line)
                     })
                     .overflow_hidden();
 
                 if !headers.is_empty() {
-                    let mut hrow = div().flex().w_full().rounded_t(px(5.5)).bg(theme.surface_2);
+                    let mut hrow = div()
+                        .flex()
+                        .w_full()
+                        .rounded_t(radius::SM)
+                        .bg(theme.surface_2);
                     if rows.is_empty() {
-                        hrow = hrow.rounded_b(px(5.5));
+                        hrow = hrow.rounded_b(radius::SM);
                     } else if theme.contrast {
                         hrow = hrow.border_b(px(1.5)).border_color(theme.line);
                     }
@@ -1539,10 +1544,10 @@ pub(super) fn render_markdown<C: AppContext>(
                         theme.bg
                     });
                     if headers.is_empty() && ri == 0 {
-                        rdiv = rdiv.rounded_t(px(5.5));
+                        rdiv = rdiv.rounded_t(radius::SM);
                     }
                     if ri + 1 == row_count {
-                        rdiv = rdiv.rounded_b(px(5.5));
+                        rdiv = rdiv.rounded_b(radius::SM);
                     }
                     if theme.contrast && ri + 1 < row_count {
                         rdiv = rdiv.border_b(px(1.5)).border_color(theme.line);
@@ -1623,7 +1628,7 @@ pub(super) fn render_markdown<C: AppContext>(
                             .gap_1p5()
                             .px_2()
                             .py(px(3.5))
-                            .rounded(px(5.0))
+                            .rounded(radius::SM)
                             .font_family(FONT_SANS)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1679,7 +1684,7 @@ pub(super) fn render_markdown<C: AppContext>(
                         .gap_1()
                         .px_1p5()
                         .py(px(3.5))
-                        .rounded(px(5.0))
+                        .rounded(radius::SM)
                         .font_family(FONT_SANS)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
@@ -1724,7 +1729,7 @@ pub(super) fn render_markdown<C: AppContext>(
                         .gap_1p5()
                         .px_2()
                         .py(px(3.5))
-                        .rounded(px(5.0))
+                        .rounded(radius::SM)
                         .font_family(FONT_SANS)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1800,7 +1805,7 @@ pub(super) fn render_markdown<C: AppContext>(
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .rounded_t(px(5.5))
+                    .rounded_t(radius::SM)
                     .pl(px(15.0))
                     .pr(px(10.0))
                     .py(px(7.0))
@@ -1848,7 +1853,7 @@ pub(super) fn render_markdown<C: AppContext>(
                     .flex()
                     .flex_col()
                     .w_full()
-                    .rounded(px(7.0))
+                    .rounded(radius::MD)
                     .border(px(theme.border_width()))
                     .border_color(theme.hairline())
                     .bg(theme.code_bg)

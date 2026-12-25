@@ -1,6 +1,7 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::Conversation;
+use crate::theme::radius;
 use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows, with_alpha};
 use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON};
 use crate::ui::app::UtterApp;
@@ -91,7 +92,7 @@ impl UtterApp {
                                     .child(
                                         div()
                                             .size(px(28.0))
-                                            .rounded(px(9.0))
+                                            .rounded(radius::LOGO)
                                             .when(theme.contrast, |el| {
                                                 el.border(px(1.5)).border_color(theme.violet_60())
                                             })
@@ -143,7 +144,7 @@ impl UtterApp {
                                             .size(px(32.0))
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(7.0))
+                                            .rounded(radius::SM)
                                             .when(self.search_open, |el| {
                                                 el.shadow(theme.shadow_sm())
                                             })
@@ -210,7 +211,7 @@ impl UtterApp {
                                             .size(px(32.0))
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(7.0))
+                                            .rounded(radius::SM)
                                             .when(theme.contrast, |el| {
                                                 el.border(px(1.5)).border_color(hover_mix(
                                                     gpui::rgba(0x00000000),
@@ -263,7 +264,7 @@ impl UtterApp {
                                         .gap_1()
                                         .pl_2p5()
                                         .pr_1()
-                                        .rounded(px(8.0))
+                                        .rounded(radius::MD)
                                         .border(px(theme.border_width()))
                                         .border_color(hover_mix(
                                             theme.hairline(),
@@ -288,7 +289,7 @@ impl UtterApp {
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded(px(5.0))
+                                                    .rounded(radius::SM)
                                                     .bg(hover_mix(
                                                         gpui::rgba(0x00000000),
                                                         theme.surface_2,
@@ -335,7 +336,7 @@ impl UtterApp {
                                 .w_full()
                                 .items_center()
                                 .justify_between()
-                                .rounded(px(8.0))
+                                .rounded(radius::MD)
                                 .px(px(14.0))
                                 .py(px(10.0))
                                 .text_size(px(14.0))
@@ -514,7 +515,7 @@ impl UtterApp {
                                             .size(px(32.0))
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(7.0))
+                                            .rounded(radius::SM)
                                             .border(px(theme.border_width()))
                                             .border_color(hover_mix(
                                                 hover_mix(
@@ -568,7 +569,7 @@ impl UtterApp {
                                             .size(px(32.0))
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(7.0))
+                                            .rounded(radius::SM)
                                             .border(px(theme.border_width()))
                                             .border_color(hover_mix(
                                                 clear,
@@ -625,7 +626,7 @@ impl UtterApp {
                         .flex_col()
                         .justify_center()
                         .flex_1()
-                        .rounded(px(7.0))
+                        .rounded(radius::SM)
                         .when(theme.contrast, |el| {
                             el.border(px(1.5)).border_color(theme.accent)
                         })
@@ -656,7 +657,7 @@ impl UtterApp {
                 .items_center()
                 .justify_between()
                 .gap_1()
-                .rounded(px(7.0))
+                .rounded(radius::SM)
                 .border(px(theme.border_width()))
                 .border_color(if is_active {
                     theme.border_strong()
@@ -751,7 +752,7 @@ impl UtterApp {
                                     .size(px(26.0))
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(6.0))
+                                    .rounded(radius::SM)
                                     .when(theme.contrast, |el| {
                                         el.border(px(1.5)).border_color(hover_mix(
                                             gpui::rgba(0x00000000),
@@ -797,7 +798,7 @@ impl UtterApp {
                                     .size(px(26.0))
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(6.0))
+                                    .rounded(radius::SM)
                                     .when(theme.contrast, |el| {
                                         el.border(px(1.5)).border_color(hover_mix(
                                             gpui::rgba(0x00000000),
@@ -1109,7 +1110,7 @@ fn kbd_key(label: &str, theme: crate::theme::UtterTheme) -> Div {
         .min_w(px(20.0))
         .h(px(20.0))
         .px(px(5.5))
-        .rounded(px(5.0))
+        .rounded(radius::XS)
         .when(theme.contrast, |el| {
             el.border_1()
                 .border_color(crate::theme::with_alpha(theme.on_accent, 0.34))

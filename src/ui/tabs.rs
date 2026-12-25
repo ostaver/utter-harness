@@ -1,4 +1,5 @@
 use crate::models::{Conversation, MotionMode};
+use crate::theme::radius;
 use crate::theme::{hover_mix, with_alpha};
 use crate::ui::animations::{HOVER_CONTROL, MotionCue, MotionTrack};
 use crate::ui::app::UtterApp;
@@ -854,7 +855,7 @@ impl UtterApp {
                             .mb(px(tab_mb))
                             .pl(px(TAB_PAD_LEFT))
                             .pr(px(TAB_PAD_RIGHT))
-                            .rounded(px(8.0))
+                            .rounded(radius::MD)
                             .bg(with_alpha(theme.sidebar, 1.0 - active_p))
                             .child(
                                 div()
@@ -877,7 +878,7 @@ impl UtterApp {
                                     .size(px(17.0))
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(5.0))
+                                    .rounded(radius::SM)
                                     .flex_shrink_0()
                                     .child(
                                         svg()
@@ -996,7 +997,7 @@ impl UtterApp {
                         .mb(px(tab_mb))
                         .pl(px(TAB_PAD_LEFT))
                         .pr(px(TAB_PAD_RIGHT))
-                        .rounded(px(8.0))
+                        .rounded(radius::MD)
                         .when(active_p < 0.99, |el| {
                             el.bg(with_alpha(inactive_bg, 1.0 - active_p))
                         })
@@ -1032,7 +1033,7 @@ impl UtterApp {
                                 .size(px(17.0))
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(5.0))
+                                .rounded(radius::SM)
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .when(hp_close > 0.01 || active_p > 0.5, |el| {
@@ -1141,7 +1142,7 @@ impl UtterApp {
                     .mb(px(tab_mb))
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.0))
+                    .rounded(radius::MD)
                     .cursor_pointer()
                     .bg(hover_mix(theme.sidebar, theme.surface_2, hp_plus * 0.7))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {

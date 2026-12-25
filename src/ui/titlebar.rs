@@ -4,6 +4,7 @@
 //! Middle: folder tabs sitting directly above the main stage, followed by remaining drag space.
 //! Right: hairline window glyphs (minimize / maximize-restore / close) on Windows/Linux.
 
+use crate::theme::radius;
 use crate::theme::{ease_glide, hover_mix};
 #[cfg(not(target_os = "macos"))]
 use crate::ui::animations::HOVER_ICON;
@@ -172,7 +173,7 @@ impl UtterApp {
                                     .h(px(26.0))
                                     .pl(px(9.0))
                                     .pr(px(11.0))
-                                    .rounded(px(8.0))
+                                    .rounded(radius::MD)
                                     .bg(hover_mix(theme.surface_2, theme.line, 0.25))
                                     .child(
                                         svg()
@@ -232,7 +233,7 @@ fn window_control_button(
                 .justify_center()
                 .w(px(32.0))
                 .h(px(26.0))
-                .rounded(px(7.0))
+                .rounded(radius::SM)
                 .bg(tint)
                 .child(svg().path(icon_path).size(px(12.0)).text_color(glyph_color)),
         )

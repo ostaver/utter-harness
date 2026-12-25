@@ -3,6 +3,20 @@
 use gpui::{BoxShadow, Hsla, Rgba, point, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
+/// Shared corner geometry for controls and surfaces. See IDENTITY.md.
+pub(crate) mod radius {
+    use gpui::{Pixels, px};
+
+    pub const XS: Pixels = px(4.0);
+    pub const SM: Pixels = px(6.0);
+    pub const MD: Pixels = px(8.0);
+    pub const LG: Pixels = px(10.0);
+    pub const XL: Pixels = px(12.0);
+
+    // The 28 px brand tile uses a quarter of its side.
+    pub const LOGO: Pixels = px(7.0);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {

@@ -2,6 +2,7 @@ use super::thought_line::{action_icon, requests_tools};
 use crate::app_text::{Language, Notice, term};
 use crate::assets::FONT_MONO;
 use crate::models::{AgentPhase, Message, Role};
+use crate::theme::radius;
 use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows};
 use crate::ui::animations::{
     HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack, ThinkingPanel,
@@ -364,7 +365,7 @@ impl UtterApp {
                         .gap_2()
                         .px_3()
                         .py_1p5()
-                        .rounded(px(7.0))
+                        .rounded(radius::MD)
                         .when(theme.contrast, |el| {
                             el.border(px(1.5)).border_color(theme.line_strong)
                         })
@@ -398,7 +399,7 @@ impl UtterApp {
                                 .size(px(22.0))
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(5.0))
+                                .rounded(radius::SM)
                                 .bg(hover_mix(
                                     gpui::rgba(0x00000000),
                                     theme.surface_2,
@@ -569,7 +570,7 @@ impl UtterApp {
                                         .h(px(33.0))
                                         .px_3()
                                         .gap_2p5()
-                                        .rounded(px(7.0))
+                                        .rounded(radius::MD)
                                         .bg(hover_mix(theme.bg, theme.surface_2, hp))
                                         .focus_visible(|st| st.bg(theme.accent_soft))
                                         .active(|st| st.bg(theme.surface_2))
@@ -777,7 +778,7 @@ impl UtterApp {
                                     .items_end()
                                     .child(
                                         div()
-                                            .rounded(px(10.0))
+                                            .rounded(radius::LG)
                                             .border(px(theme.border_width()))
                                             .border_color(if theme.contrast {
                                                 theme.line_strong
@@ -801,7 +802,7 @@ impl UtterApp {
                                                                 .gap_1p5()
                                                                 .px_2()
                                                                 .py(px(4.0))
-                                                                .rounded(px(7.0))
+                                                                .rounded(radius::MD)
                                                                 .when(theme.contrast, |el| {
                                                                     el.border(px(1.5))
                                                                         .border_color(theme.line)
@@ -811,7 +812,7 @@ impl UtterApp {
                                                                     div()
                                                                         .px_1()
                                                                         .py(px(1.0))
-                                                                        .rounded(px(4.0))
+                                                                        .rounded(radius::XS)
                                                                         .bg(theme.accent_soft)
                                                                         .font_family(FONT_MONO)
                                                                         .text_size(px(9.5))
@@ -1023,7 +1024,7 @@ impl UtterApp {
                                     .relative()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .rounded(px(7.0))
+                                    .rounded(radius::MD)
                                     .when(theme.contrast, |el| {
                                         el.border(px(1.5)).border_color(theme.line_strong)
                                     })
@@ -1079,7 +1080,7 @@ impl UtterApp {
                             div()
                                 .relative()
                                 .overflow_hidden()
-                                .rounded(px(7.0))
+                                .rounded(radius::MD)
                                 .when(theme.contrast, |el| {
                                     el.border(px(1.5)).border_color(theme.line_strong)
                                 })
@@ -1117,7 +1118,7 @@ impl UtterApp {
                                                 .flex_shrink_0()
                                                 .items_center()
                                                 .justify_center()
-                                                .rounded(px(6.0))
+                                                .rounded(radius::SM)
                                                 .bg(theme.fg)
                                                 .child(
                                                     svg()
@@ -1160,7 +1161,7 @@ impl UtterApp {
                                                 .cursor_pointer()
                                                 .px_2p5()
                                                 .py_1()
-                                                .rounded(px(6.0))
+                                                .rounded(radius::SM)
                                                 .when(theme.contrast, |el| {
                                                     el.border(px(1.5)).border_color(theme.violet)
                                                 })
@@ -1206,7 +1207,7 @@ impl UtterApp {
                                                 .cursor_pointer()
                                                 .px_2p5()
                                                 .py_1()
-                                                .rounded(px(6.0))
+                                                .rounded(radius::SM)
                                                 .when(theme.contrast, |el| {
                                                     el.border(px(1.5)).border_color(hover_mix(
                                                         theme.line_strong,
@@ -1244,7 +1245,7 @@ impl UtterApp {
                                                 .size(px(24.0))
                                                 .items_center()
                                                 .justify_center()
-                                                .rounded(px(6.0))
+                                                .rounded(radius::SM)
                                                 .bg(hover_mix(
                                                     gpui::rgba(0x00000000),
                                                     theme.surface_2,
@@ -1304,7 +1305,7 @@ impl UtterApp {
                                         .role(gpui::Role::Button)
                                         .px_1p5()
                                         .py_0p5()
-                                        .rounded(px(5.0))
+                                        .rounded(radius::SM)
                                         .cursor_pointer()
                                         .focus_visible(|s| {
                                             if theme.contrast {
@@ -1326,7 +1327,7 @@ impl UtterApp {
                                             .role(gpui::Role::Button)
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded(px(5.0))
+                                            .rounded(radius::SM)
                                             .cursor_pointer()
                                             .focus_visible(|s| {
                                                 if theme.contrast {
@@ -1486,7 +1487,7 @@ impl UtterApp {
                                     .size(px(32.0))
                                     .flex_shrink_0()
                                     .opacity(enter_p)
-                                    .rounded(px(9.0))
+                                    .rounded(radius::MD)
                                     .when(theme.contrast, |el| {
                                         el.border(px(1.5)).border_color(theme.violet_60())
                                     })
@@ -1545,7 +1546,7 @@ impl UtterApp {
                                 .relative()
                                 .w_full()
                                 .max_w(px(544.0))
-                                .rounded(px(7.0))
+                                .rounded(radius::MD)
                                 .when(theme.contrast, |el| {
                                     el.border(px(1.5)).border_color(theme.line_strong)
                                 })
@@ -1572,7 +1573,7 @@ impl UtterApp {
                                                         .gap_1p5()
                                                         .px_2()
                                                         .py(px(2.0))
-                                                        .rounded(px(5.0))
+                                                        .rounded(radius::SM)
                                                         .when(theme.contrast, |el| {
                                                             el.border(px(1.5)).border_color(
                                                                 theme.accent_soft_border(),
@@ -1613,7 +1614,7 @@ impl UtterApp {
                                                 .items_center()
                                                 .px_2()
                                                 .py(px(3.0))
-                                                .rounded(px(5.0))
+                                                .rounded(radius::SM)
                                                 .when(theme.contrast, |el| {
                                                     el.border(px(1.5)).border_color(hover_mix(
                                                         theme.line,
@@ -1708,7 +1709,7 @@ fn icon_action_btn(
         .size(px(28.0))
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(radius::SM)
         .border(px(theme.border_width()))
         .border_color(hover_mix(
             gpui::rgba(0x00000000),
@@ -1889,7 +1890,7 @@ fn render_tool_card(
                 .role(gpui::Role::Button)
                 .aria_label(info.name.clone())
                 .aria_expanded(expanded)
-                .rounded(px(4.0))
+                .rounded(radius::XS)
                 .active(|s| s.bg(theme.surface_2))
                 .focus_visible(|s| {
                     if theme.contrast {
@@ -1940,7 +1941,7 @@ fn render_tool_card(
                     .gap_1()
                     .px_2()
                     .py_0p5()
-                    .rounded(px(5.0))
+                    .rounded(radius::XS)
                     .when(theme.contrast, |el| {
                         el.border(px(1.5)).border_color(if restored {
                             theme.line
@@ -2022,7 +2023,7 @@ fn render_tool_card(
                     .items_center()
                     .justify_center()
                     .size(px(24.0))
-                    .rounded(px(5.0))
+                    .rounded(radius::SM)
                     .when(theme.contrast, |el| {
                         el.border(px(1.5)).border_color(hover_mix(
                             theme.line,
@@ -2087,7 +2088,7 @@ fn render_tool_card(
         .flex_col()
         .gap_1p5()
         .w_full()
-        .rounded(px(6.0))
+        .rounded(radius::SM)
         .when(theme.contrast && expanded, |el| {
             el.p_2().border(px(1.5)).border_color(theme.line)
         })
@@ -2114,7 +2115,7 @@ fn render_tool_card(
                 .max_h(px(320.0))
                 .overflow_y_scroll()
                 .overflow_x_scroll()
-                .rounded(px(6.0))
+                .rounded(radius::SM)
                 .when(theme.contrast, |el| {
                     el.border(px(1.5)).border_color(theme.line)
                 })
@@ -2147,7 +2148,7 @@ fn render_tool_card(
                         .max_h(px(320.0))
                         .overflow_y_scroll()
                         .overflow_x_scroll()
-                        .rounded(px(6.0))
+                        .rounded(radius::SM)
                         .when(theme.contrast, |el| {
                             el.border(px(1.5)).border_color(theme.line)
                         })
@@ -2170,7 +2171,7 @@ fn render_tool_card(
                             .self_start()
                             .px_1p5()
                             .py_0p5()
-                            .rounded(px(4.5))
+                            .rounded(radius::XS)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.accent_ink)

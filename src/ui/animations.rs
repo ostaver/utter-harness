@@ -1,5 +1,6 @@
 use crate::assets::FONT_MONO;
 use crate::models::{AgentPhase, MotionMode};
+use crate::theme::radius;
 use crate::theme::{UtterTheme, color_mix, ease_glide, ease_hover, hover_mix, reveal, with_alpha};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -1582,7 +1583,7 @@ pub fn render_matrix_pill(
         .pl(px(8.0))
         .pr(px(13.5))
         .py(px(6.0))
-        .rounded(px(7.0))
+        .rounded(radius::MD)
         .when(theme.contrast, |el| {
             el.border(px(1.5)).border_color(border_color)
         })
@@ -1683,7 +1684,7 @@ fn paint_star_border(theme: UtterTheme, star: &StarBorderState, orbit: bool) -> 
                 return;
             }
 
-            let radius = 7.0_f32;
+            let radius = f32::from(radius::MD);
             let arc = FRAC_PI_2 * radius;
             let total =
                 (2.0 * (w - 2.0 * radius).max(0.0) + 2.0 * (h - 2.0 * radius).max(0.0) + 4.0 * arc)

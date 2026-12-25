@@ -5,6 +5,7 @@ use super::app::UtterApp;
 use super::generation::Generation;
 use crate::models::{Message, Role};
 use crate::theme::hover_mix;
+use crate::theme::radius;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::ops::Range;
@@ -127,7 +128,7 @@ impl UtterApp {
             .items_center()
             .gap(px(8.0))
             .min_h(px(26.0))
-            .rounded(px(5.0))
+            .rounded(radius::SM)
             .cursor_pointer()
             .text_size(px(13.0))
             .text_color(ink)
@@ -275,7 +276,7 @@ impl UtterApp {
             .items_center()
             .gap(px(6.0))
             .min_h(px(24.0))
-            .rounded(px(5.0))
+            .rounded(radius::SM)
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink);

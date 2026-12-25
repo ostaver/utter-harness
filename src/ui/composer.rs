@@ -5,6 +5,7 @@ use crate::commands::{
 };
 use crate::goal::Status as GoalStatus;
 use crate::models::MotionMode;
+use crate::theme::radius;
 use crate::theme::{
     ease_crossfade, ease_glide, ease_spring, hover_mix, mix_shadows, reveal, with_alpha,
 };
@@ -483,7 +484,7 @@ impl UtterApp {
                         .cursor_pointer()
                         .px_2()
                         .py_1()
-                        .rounded(px(5.0))
+                        .rounded(radius::SM)
                         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp))
                         .text_color(theme.accent_ink)
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -517,7 +518,7 @@ impl UtterApp {
             .flex_none()
             .px_2()
             .py_1()
-            .rounded(px(6.0))
+            .rounded(radius::MD)
             .border(px(theme.border_width()))
             .border_color(hover_mix(theme.hairline(), theme.accent, hover))
             .bg(hover_mix(theme.surface, theme.surface_2, hover))
@@ -698,7 +699,7 @@ impl UtterApp {
                 .flex_col()
                 .gap_1()
                 .min_w_0()
-                .rounded(px(7.0))
+                .rounded(radius::MD)
                 .border(px(theme.border_width()))
                 .border_color(theme.hairline())
                 .bg(theme.skill_banner_bg())
@@ -867,7 +868,7 @@ impl UtterApp {
                                 .size(px(36.0))
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(7.0))
+                                .rounded(radius::SM)
                                 .border(px(theme.border_width()))
                                 .border_color(hover_mix(theme.border_strong(), theme.accent, hp))
                                 .bg(hover_mix(theme.surface, theme.surface_2, hp))
@@ -895,7 +896,7 @@ impl UtterApp {
                     .when(self.editing_message_id.is_some(), |el| {
                         el.child(
                             div()
-                                .rounded(px(7.0))
+                                .rounded(radius::MD)
                                 .when(theme.contrast, |el| el.border(px(1.5)).border_color(theme.accent))
                                 .bg(theme.accent_soft)
                                 .px_3p5()
@@ -917,7 +918,7 @@ impl UtterApp {
                                         .cursor_pointer()
                                         .px_2()
                                         .py(px(2.0))
-                                        .rounded(px(5.0))
+                                        .rounded(radius::SM)
                                         .when(theme.contrast, |el| {
                                             el.border(px(1.5)).border_color(hover_mix(
                                                 theme.line,
@@ -999,7 +1000,7 @@ impl UtterApp {
                                     })
                                 })
                                 .opacity(panel_p)
-                                .rounded(px(10.0))
+                                .rounded(radius::MD)
                                 .border(px(theme.border_width()))
                                 .border_color(border)
                                 .bg(theme.surface)
@@ -1015,7 +1016,7 @@ impl UtterApp {
                                         .justify_between()
                                         .px_3()
                                         .py_2()
-                                        .rounded_t(px(8.5))
+                                        .rounded_t(radius::MD)
                                         .border_b(px(theme.border_width()))
                                         .border_color(theme.hairline())
                                         .bg(theme.slash_head_bg())
@@ -1184,7 +1185,7 @@ impl UtterApp {
                                                                 .gap_3()
                                                                 .px_2p5()
                                                                 .py_2()
-                                                                .rounded(px(6.0))
+                                                                .rounded(radius::SM)
                                                                 .when(theme.contrast, |el| {
                                                                     el.border(px(1.5)).border_color(hover_mix(
                                                                         if selected {
@@ -1224,7 +1225,7 @@ impl UtterApp {
                                                                         .flex_shrink_0()
                                                                         .items_center()
                                                                         .justify_center()
-                                                                        .rounded(px(6.0))
+                                                                        .rounded(radius::SM)
                                                                         .when(theme.contrast, |el| {
                                                                             el.border(px(1.5)).border_color(if selected {
                                                                                 theme.violet
@@ -1287,7 +1288,7 @@ impl UtterApp {
                                                                         .flex_shrink_0()
                                                                         .px_1p5()
                                                                         .py(px(2.0))
-                                                                        .rounded(px(5.0))
+                                                                        .rounded(radius::XS)
                                                                         .when(theme.contrast, |el| {
                                                                             el.border_1().border_color(if is_skill {
                                                                                 theme.accent_soft_border()
@@ -1320,7 +1321,7 @@ impl UtterApp {
                     // Main `.composer-card`: subtle hairline in Default, crisp 1.5px stroke and focus ring in Strong.
                     .child(
                         div()
-                            .rounded(px(12.0))
+                            .rounded(radius::XL)
                             .border(px(theme.border_width()))
                             .border_color(hover_mix(
                                 theme.hairline(),
@@ -1376,7 +1377,7 @@ impl UtterApp {
                                     div()
                                         .relative()
                                         .overflow_hidden()
-                                        .rounded(px(6.0))
+                                        .rounded(radius::SM)
                                         .when(theme.contrast, |el| {
                                             el.border(px(1.5)).border_color(theme.accent_soft_border())
                                         })
@@ -1413,7 +1414,7 @@ impl UtterApp {
                                                         .flex_shrink_0()
                                                         .items_center()
                                                         .justify_center()
-                                                        .rounded(px(6.0))
+                                                        .rounded(radius::SM)
                                                         .when(theme.contrast, |el| el.border(px(1.5)).border_color(theme.violet))
                                                         .bg(theme.accent)
                                                         .child(Icon::Book.render(px(14.0), theme.on_accent, hp_bi)),
@@ -1443,7 +1444,7 @@ impl UtterApp {
                                                                     div()
                                                                         .px_1p5()
                                                                         .py(px(1.0))
-                                                                        .rounded(px(4.0))
+                                                                        .rounded(radius::XS)
                                                                         .when(theme.contrast, |el| {
                                                                             el.border_1().border_color(theme.accent_soft_border())
                                                                         })
@@ -1483,7 +1484,7 @@ impl UtterApp {
                                                             .gap_1p5()
                                                             .px_2p5()
                                                             .py_1()
-                                                            .rounded(px(6.0))
+                                                            .rounded(radius::SM)
                                                             .when(theme.contrast, |el| {
                                                                 el.border(px(1.5)).border_color(hover_mix(
                                                                     theme.accent_soft_border().into(),
@@ -1523,7 +1524,7 @@ impl UtterApp {
                                                             .when(total_chapters > 0, |el| el.child(
                                                                 div()
                                                                     .px_1()
-                                                                    .rounded(px(4.0))
+                                                                    .rounded(radius::XS)
                                                                     .bg(theme.accent_soft)
                                                                     .font_family(FONT_MONO)
                                                                     .text_size(px(10.0))
@@ -1541,7 +1542,7 @@ impl UtterApp {
                                                         .gap_1p5()
                                                         .px_2p5()
                                                         .py_1()
-                                                        .rounded(px(6.0))
+                                                        .rounded(radius::SM)
                                                         .when(theme.contrast, |el| {
                                                             el.border(px(1.5))
                                                                 .border_color(hover_mix(theme.line_strong, theme.accent, hp_ba))
@@ -1571,7 +1572,7 @@ impl UtterApp {
                                                         .size(px(24.0))
                                                         .items_center()
                                                         .justify_center()
-                                                        .rounded(px(6.0))
+                                                        .rounded(radius::SM)
                                                         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp_bx))
                                                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                             this.set_hover("cmp:book-exit", *hovered, cx);
@@ -1610,7 +1611,7 @@ impl UtterApp {
                                                 .pl_2()
                                                 .pr_1p5()
                                                 .py_1()
-                                                .rounded(px(7.0))
+                                                .rounded(radius::MD)
                                                 .when(theme.contrast, |el| {
                                                     el.border(px(1.5)).border_color(hover_mix(
                                                         if is_trunc { theme.accent_soft_border().into() } else { theme.line },
@@ -1624,7 +1625,7 @@ impl UtterApp {
                                                         .flex_none()
                                                         .px_1()
                                                         .py(px(1.5))
-                                                        .rounded(px(4.0))
+                                                        .rounded(radius::XS)
                                                         .bg(theme.accent_soft)
                                                         .font_family(FONT_MONO)
                                                         .text_size(px(9.5))
@@ -1668,7 +1669,7 @@ impl UtterApp {
                                                         .size(px(24.0))
                                                         .items_center()
                                                         .justify_center()
-                                                        .rounded(px(4.0))
+                                                        .rounded(radius::MD)
                                                         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp))
                                                         .active(|s| s.bg(theme.accent_soft))
                                                         .focus_visible(|s| s.bg(theme.accent_soft))
@@ -1797,7 +1798,7 @@ impl UtterApp {
                                                         .size(px(32.0))
                                                         .items_center()
                                                         .justify_center()
-                                                        .rounded(px(7.0))
+                                                        .rounded(radius::SM)
                                                         .border(px(theme.border_width()))
                                                         .border_color(hover_mix(
                                                             gpui::rgba(0x00000000),
@@ -1834,7 +1835,7 @@ impl UtterApp {
                                                     .size(px(36.0))
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded(px(7.0))
+                                                    .rounded(radius::MD)
                                                     .border(px(theme.border_width()))
                                                     .border_color(hover_mix(theme.border_strong(), theme.accent, stop_hp))
                                                     .active(|s| s.border_color(theme.accent_ink))
@@ -1874,7 +1875,7 @@ impl UtterApp {
                                                     .size(px(36.0))
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded(px(7.0))
+                                                    .rounded(radius::MD)
                                                     .when(theme.contrast, |el| {
                                                         el.border(px(1.5))
                                                             .border_color(hover_mix(theme.violet, theme.accent, send_hp))
@@ -2027,7 +2028,7 @@ impl UtterApp {
                     .min_w(px(32.0))
                     .min_h(px(32.0))
                     .gap(px(6.5))
-                    .rounded(px(7.0))
+                    .rounded(radius::MD)
                     .border(px(theme.border_width()))
                     .border_color(border)
                     .bg(bg)
@@ -2099,7 +2100,7 @@ impl UtterApp {
                             .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
-                            .rounded(px(7.0))
+                            .rounded(radius::SM)
                             .border(px(theme.border_width()))
                             .border_color(theme.border_strong())
                             .bg(theme.surface)

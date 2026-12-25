@@ -1,6 +1,7 @@
 use super::predictions::PaintMarker;
 use crate::assets::FONT_SANS;
 use crate::theme::UtterTheme;
+use crate::theme::radius;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::borrow::Cow;
@@ -1552,7 +1553,7 @@ impl TextInput {
             .min_h(min_height)
             .px_2p5()
             .py_1p5()
-            .rounded(px(7.0))
+            .rounded(radius::MD)
             .font_family(FONT_SANS)
             .text_size(font_size)
             .line_height(relative(1.5))

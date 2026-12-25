@@ -1,4 +1,5 @@
 use crate::theme::hover_mix;
+use crate::theme::radius;
 use crate::ui::animations::HOVER_CONTROL;
 use crate::ui::app::UtterApp;
 use crate::ui::text_input::{InlineHint, TextBuffer, TextInputEvent};
@@ -264,7 +265,7 @@ impl UtterApp {
                         .max(px(120.0))
                         .min(px(360.0)),
                 )
-                .rounded(px(7.0))
+                .rounded(radius::MD)
                 .when(theme.contrast, |el| {
                     el.border(px(1.5)).border_color(theme.line_strong)
                 })
@@ -308,7 +309,7 @@ impl UtterApp {
                                     .id(("prediction", rank))
                                     .cursor_pointer()
                                     .role(Role::Button)
-                                    .rounded(px(6.0))
+                                    .rounded(radius::SM)
                                     .px_2p5()
                                     .py_2()
                                     .text_size(px(14.0))
