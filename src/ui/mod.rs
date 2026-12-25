@@ -17,6 +17,7 @@ pub mod modals;
 mod predictions;
 pub mod settings;
 pub mod sidebar;
+mod starters;
 pub mod syntax;
 pub mod tabs;
 pub mod text_input;

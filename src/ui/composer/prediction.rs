@@ -1,5 +1,4 @@
-use crate::theme::hover_mix;
-use crate::theme::radius;
+use crate::theme::{hover_mix, radius, typography};
 use crate::ui::animations::HOVER_CONTROL;
 use crate::ui::app::UtterApp;
 use crate::ui::text_input::{InlineHint, TextBuffer, TextInputEvent};
@@ -257,7 +256,7 @@ impl UtterApp {
                 .occlude()
                 .absolute()
                 .bottom(relative(1.0))
-                .mb(px(8.0))
+                .mb_2()
                 .left_0()
                 .right_0()
                 .max_h(
@@ -312,7 +311,7 @@ impl UtterApp {
                                     .rounded(radius::SM)
                                     .px_2p5()
                                     .py_2()
-                                    .text_size(px(14.0))
+                                    .text_size(typography::BODY)
                                     .text_color(theme.fg)
                                     .bg(if selected {
                                         theme.accent_soft

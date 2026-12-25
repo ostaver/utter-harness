@@ -1,8 +1,7 @@
 use crate::app_text::{Language, term};
 use crate::assets::{FONT_MONO, FONT_SANS};
 use crate::code_file::{code_filename, is_previewable, parse_code_info};
-use crate::theme::radius;
-use crate::theme::{UtterTheme, hover_mix, with_alpha};
+use crate::theme::{UtterTheme, hover_mix, radius, spacing, typography, with_alpha};
 use crate::ui::animations::{HOVER_ICON, HoverSet, ReplyReveal};
 use crate::ui::syntax::CodeText;
 use gpui::prelude::FluentBuilder;
@@ -1563,6 +1562,13 @@ fn render_rich_spans(
     } else {
         StyledText::new(full).with_runs(runs)
     };
+    let leading = if base_bold && base_size >= typography::BODY {
+        typography::LEADING_TIGHT
+    } else if base_size == typography::MD {
+        typography::LEADING_NORMAL
+    } else {
+        typography::LEADING_RELAXED
+    };
     let wrapper = div()
         .relative()
         .when(blur > 0.0, |el| {
@@ -1571,7 +1577,7 @@ fn render_rich_spans(
         .w_full()
         .font_family(FONT_SANS)
         .text_size(base_size)
-        .line_height(relative(1.75))
+        .line_height(leading)
         .text_color(theme.fg);
 
     if link_ranges.is_empty() {
@@ -1633,7 +1639,7 @@ pub(super) fn render_markdown<C: AppContext>(
 ) -> Div {
     let blocks = markdown_blocks_for(msg_id, content, is_streaming);
     let total = blocks.len();
-    let mut root = div().flex().flex_col().gap(px(12.5)).w_full();
+    let mut root = div().flex().flex_col().gap_3().w_full();
 
     for (bi, block) in blocks.iter().enumerate() {
         // Wide stride (1,000 per block) so lists with >=10 items or multi-cell tables
@@ -1648,13 +1654,13 @@ pub(super) fn render_markdown<C: AppContext>(
         let element = match block {
             Block::Heading { level, spans } => {
                 let sz = match level {
-                    1 => px(20.8),
-                    2 => px(18.1),
-                    3 => px(16.2),
-                    _ => px(15.0),
+                    1 => typography::DISPLAY,
+                    2 => typography::HEADING,
+                    3 => typography::TITLE,
+                    _ => typography::BODY,
                 };
                 div()
-                    .pt(px(6.0))
+                    .pt_1p5()
                     .child(render_rich_spans(
                         spans,
                         theme,
@@ -1672,7 +1678,7 @@ pub(super) fn render_markdown<C: AppContext>(
                 spans,
                 theme,
                 text,
-                px(14.5),
+                typography::BODY,
                 false,
                 seed,
                 is_last_streaming,
@@ -1683,16 +1689,16 @@ pub(super) fn render_markdown<C: AppContext>(
                 .relative()
                 .rounded(radius::MD)
                 .bg(theme.accent_soft)
-                .pl(px(17.0))
-                .pr(px(15.0))
-                .py(px(9.0))
+                .pl_4()
+                .pr_4()
+                .py_2()
                 .child(
                     div()
                         .absolute()
-                        .left(px(5.5))
-                        .top(px(6.0))
-                        .bottom(px(6.0))
-                        .w(px(3.5))
+                        .left_1p5()
+                        .top_1p5()
+                        .bottom_1p5()
+                        .w(px(3.0))
                         .rounded_full()
                         .bg(theme.accent),
                 )
@@ -1700,7 +1706,7 @@ pub(super) fn render_markdown<C: AppContext>(
                     spans,
                     theme,
                     text,
-                    px(14.5),
+                    typography::BODY,
                     false,
                     seed,
                     is_last_streaming,
@@ -1709,13 +1715,13 @@ pub(super) fn render_markdown<C: AppContext>(
                 ))
                 .into_any_element(),
             Block::Rule => if theme.contrast {
-                div().w_full().h(px(1.5)).bg(theme.line).my(px(6.0))
+                div().w_full().h(px(1.5)).bg(theme.line).my_1p5()
             } else {
-                div().w_full().h(px(14.0))
+                div().w_full().h(spacing::LG)
             }
             .into_any_element(),
             Block::List { items, .. } => {
-                let mut list_div = div().flex().flex_col().gap(px(5.0)).pl(px(8.0));
+                let mut list_div = div().flex().flex_col().gap_1p5().pl_2();
                 let item_count = items.len();
                 for (ii, item) in items.iter().enumerate() {
                     let is_task = item
@@ -1733,7 +1739,7 @@ pub(super) fn render_markdown<C: AppContext>(
                             _ => "▪".to_string(),
                         }
                     };
-                    let indent = px((item.depth.min(4) as f32) * 18.0);
+                    let indent = px((item.depth.min(4) as f32) * 16.0);
                     list_div = list_div.child(
                         div()
                             .flex()
@@ -1743,8 +1749,8 @@ pub(super) fn render_markdown<C: AppContext>(
                             .when(!bullet.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .pt(px(2.0))
-                                        .text_size(px(14.5))
+                                        .pt_0p5()
+                                        .text_size(typography::BODY)
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme.accent_ink)
                                         .child(bullet),
@@ -1754,7 +1760,7 @@ pub(super) fn render_markdown<C: AppContext>(
                                 &item.spans,
                                 theme,
                                 text,
-                                px(14.5),
+                                typography::BODY,
                                 false,
                                 list_item_id_seed(seed, ii),
                                 is_last_streaming && ii + 1 == item_count,
@@ -1804,7 +1810,7 @@ pub(super) fn render_markdown<C: AppContext>(
                                 h_spans,
                                 theme,
                                 text,
-                                px(13.5),
+                                typography::MD,
                                 true,
                                 seed + 10 + hi,
                                 false,
@@ -1847,7 +1853,7 @@ pub(super) fn render_markdown<C: AppContext>(
                                 c_spans,
                                 theme,
                                 text,
-                                px(13.8),
+                                typography::MD,
                                 false,
                                 table_cell_id_seed(seed, ri, ci),
                                 false,
@@ -1910,10 +1916,10 @@ pub(super) fn render_markdown<C: AppContext>(
                             .items_center()
                             .gap_1p5()
                             .px_2()
-                            .py(px(3.5))
+                            .py_1()
                             .rounded(radius::SM)
                             .font_family(FONT_SANS)
-                            .text_size(px(11.5))
+                            .text_size(typography::CAPTION)
                             .font_weight(FontWeight::SEMIBOLD)
                             .bg(hover_mix(
                                 gpui::rgba(0x00000000),
@@ -1964,13 +1970,13 @@ pub(super) fn render_markdown<C: AppContext>(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap_1()
-                        .px_1p5()
-                        .py(px(3.5))
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
                         .rounded(radius::SM)
                         .font_family(FONT_SANS)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(typography::CAPTION)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, save_hp))
                         .when(theme.contrast, |el| {
                             el.border(px(1.5)).border_color(hover_mix(
@@ -2011,10 +2017,10 @@ pub(super) fn render_markdown<C: AppContext>(
                         .items_center()
                         .gap_1p5()
                         .px_2()
-                        .py(px(3.5))
+                        .py_1()
                         .rounded(radius::SM)
                         .font_family(FONT_SANS)
-                        .text_size(px(11.5))
+                        .text_size(typography::CAPTION)
                         .font_weight(FontWeight::SEMIBOLD)
                         .bg(if is_copied {
                             theme.accent_soft
@@ -2089,16 +2095,16 @@ pub(super) fn render_markdown<C: AppContext>(
                     .justify_between()
                     .gap_3()
                     .rounded_t(radius::SM)
-                    .pl(px(15.0))
-                    .pr(px(10.0))
-                    .py(px(7.0))
+                    .pl_4()
+                    .pr_2p5()
+                    .py_2()
                     .bg(theme.code_head)
                     .border_b(px(theme.border_width()))
                     .border_color(theme.hairline())
                     .child(
                         div()
                             .font_family(FONT_MONO)
-                            .text_size(px(11.2))
+                            .text_size(typography::CAPTION)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_filename { theme.fg } else { theme.muted })
                             .child(label_text),
@@ -2149,11 +2155,11 @@ pub(super) fn render_markdown<C: AppContext>(
                             .w_full()
                             .overflow_x_scroll()
                             .whitespace_nowrap()
-                            .px(px(18.0))
-                            .py(px(16.0))
+                            .px_4()
+                            .py_4()
                             .font_family(FONT_MONO)
-                            .text_size(px(13.1))
-                            .line_height(relative(1.65))
+                            .text_size(typography::MD)
+                            .line_height(typography::LEADING_RELAXED)
                             .text_color(theme.fg)
                             .child(code_body),
                     )

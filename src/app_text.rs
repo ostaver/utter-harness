@@ -47,6 +47,19 @@ macro_rules! labels {
     };
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StarterProject {
+    #[default]
+    General,
+    Repository,
+    Rust,
+    JavaScript,
+    Python,
+    Go,
+    DotNet,
+    Jvm,
+}
+
 #[derive(Debug, Clone)]
 pub struct StarterSuggestionCopy {
     pub icon: &'static str,
@@ -161,9 +174,16 @@ labels! {
     tokens_unit => "tokens.unit", "tokens";
     settings_theme => "settings.theme", "Theme";
     theme_light => "theme.light", "Light";
+    theme_paper => "theme.paper", "Paper";
+    theme_stone => "theme.stone", "Stone";
     theme_dark => "theme.dark", "Dark";
     theme_midnight => "theme.midnight", "Midnight";
     theme_cursor => "theme.cursor", "Cursor";
+    theme_graphite => "theme.graphite", "Graphite";
+    theme_espresso => "theme.espresso", "Espresso";
+    theme_pine => "theme.pine", "Pine";
+    theme_arctic => "theme.arctic", "Arctic";
+    theme_obsidian => "theme.obsidian", "Obsidian";
     theme_auto => "theme.auto", "Auto";
     settings_contrast => "settings.contrast", "Contrast";
     contrast_default => "contrast.default", "Default";
@@ -183,7 +203,7 @@ labels! {
     command_switch_desc => "command.switch_desc", "Switch model for this session only: /switch [model|reset]";
     command_effort_desc => "command.effort_desc", "Set reasoning effort: auto, low, medium, high, max";
     command_usage_desc => "command.usage_desc", "Show session, workspace and provider usage";
-    command_theme_desc => "command.theme_desc", "Switch theme: light, dark, midnight, cursor, auto";
+    command_theme_desc => "command.theme_desc", "Switch theme: light, paper, stone, dark, midnight, cursor, graphite, espresso, pine, arctic, obsidian, auto";
     command_rename_desc => "command.rename_desc", "Rename this chat: /rename <title>";
     command_stats_desc => "command.stats_desc", "Show chat and prediction usage";
     command_settings_desc => "command.settings_desc", "Open Settings: /settings [section or search]";
@@ -213,6 +233,12 @@ labels! {
     settings_reset_confirm => "settings.reset_confirm", "Confirm reset";
     settings_reset_cancel => "settings.reset_cancel", "Cancel";
     empty_title => "empty.title", "What should we build today?";
+    starter_refresh => "starter.refresh", "Show different suggestions";
+    starter_more => "starter.more", "More ideas";
+    starter_goal => "starter.goal", "Paused goal";
+    starter_recent => "starter.recent", "Recent workspaces";
+    greeting_clock => "greeting.clock", "Time-of-day greeting";
+    greeting_clock_desc => "greeting.clock.description", "Use the local time to choose a greeting in new chats.";
     empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
     message_placeholder => "composer.placeholder", "Message Utter…";
     deep_think => "deep.think", "Deep Think";
@@ -449,9 +475,16 @@ labels! {
     settings_shortcut_label => "settings.shortcut.label", "Open Settings";
     settings_shortcut_desc => "settings.shortcut.desc", "Toggle this Settings dialog from anywhere in Utter.";
     theme_light_desc => "theme.light.desc", "Crisp Cloud surfaces with Navy ink.";
+    theme_paper_desc => "theme.paper.desc", "Warm editorial off-white with muted terracotta accent.";
+    theme_stone_desc => "theme.stone.desc", "Neutral warm-gray daylight with deep sage accent.";
     theme_dark_desc => "theme.dark.desc", "Deep Navy workspace with Blurple focus.";
     theme_midnight_desc => "theme.midnight.desc", "Deeper Navy surfaces for low-light rooms.";
     theme_cursor_desc => "theme.cursor.desc", "Matte obsidian surfaces with white ink and warm peach accent.";
+    theme_graphite_desc => "theme.graphite.desc", "Neutral zinc-charcoal surfaces with calm steel-blue accent.";
+    theme_espresso_desc => "theme.espresso.desc", "Warm dark umber surfaces with muted brass accent.";
+    theme_pine_desc => "theme.pine.desc", "Low-glare deep forest slate with sage-mint accent.";
+    theme_arctic_desc => "theme.arctic.desc", "Cool dusty slate-blue with glacial-blue accent.";
+    theme_obsidian_desc => "theme.obsidian.desc", "Vertical silver-to-gunmetal-to-obsidian gradient.";
     theme_auto_desc => "theme.auto.desc", "Follows your system appearance automatically.";
     settings_theme_desc => "settings.theme.desc", "Choose system, light, or dark appearance.";
     settings_theme_preset => "settings.theme.preset", "Preset";
@@ -991,48 +1024,260 @@ impl Language {
         )
     }
 
-    pub fn starter_suggestions(self, project: bool) -> [StarterSuggestionCopy; 3] {
-        let build = StarterSuggestionCopy {
-            icon: "icons/code.svg",
-            label: term!(self, "starter.web.label", "Build a web app"),
-            prompt: "Help me build a web app. Ask me who it’s for and what it should do, then propose a small first version we can try.",
-        };
-        if project {
-            return [
-                build,
-                StarterSuggestionCopy {
-                    icon: "icons/folder.svg",
-                    label: term!(self, "starter.tour.label", "Walk me through this codebase"),
-                    prompt: "Give me a short tour of this project. Trace one feature from its entry point to the code that does the work, with file references. Don’t change any files.",
-                },
-                StarterSuggestionCopy {
-                    icon: "icons/search.svg",
-                    label: term!(
-                        self,
-                        "starter.review.label",
-                        "Review my uncommitted changes"
-                    ),
-                    prompt: "Review my staged and unstaged changes for regressions and missing tests. Start with the highest-impact findings and cite files and lines. Don’t edit anything.",
-                },
-            ];
-        }
-        [
-            build,
-            StarterSuggestionCopy {
-                icon: "icons/sparkles.svg",
-                label: term!(
+    pub(crate) fn timed_greeting(self, name: &str, hour: u32) -> String {
+        match (hour, name.is_empty()) {
+            (5..=11, true) => term!(self, "empty.morning", "Good morning").into(),
+            (12..=17, true) => term!(self, "empty.afternoon", "Good afternoon").into(),
+            (_, true) => term!(self, "empty.evening", "Good evening").into(),
+            (5..=11, false) => phrase!(self, "empty.morning.named", "Good morning, {name}", name),
+            (12..=17, false) => {
+                phrase!(
                     self,
-                    "starter.feature.label",
-                    "Turn an idea into a feature plan"
+                    "empty.afternoon.named",
+                    "Good afternoon, {name}",
+                    name
+                )
+            }
+            (_, false) => phrase!(self, "empty.evening.named", "Good evening, {name}", name),
+        }
+    }
+
+    pub(crate) fn starter_suggestions(
+        self,
+        project: StarterProject,
+        page: usize,
+    ) -> [StarterSuggestionCopy; 3] {
+        use StarterProject::*;
+        macro_rules! row {
+            ($icon:literal, $key:literal, $label:literal, $prompt:literal) => {
+                StarterSuggestionCopy {
+                    icon: concat!("icons/", $icon, ".svg"),
+                    label: term!(self, $key, $label),
+                    prompt: $prompt,
+                }
+            };
+        }
+        let page = page % 3;
+        if project == General {
+            return match page {
+                0 => [
+                    row!(
+                        "code",
+                        "starter.web.label",
+                        "Build a web app",
+                        "Help me build a web app. Ask me who it’s for and what it should do, then propose a small first version we can try."
+                    ),
+                    row!(
+                        "sparkles",
+                        "starter.feature.label",
+                        "Turn an idea into a feature plan",
+                        "Help me turn an idea into a feature plan. Ask about the problem and constraints first, then outline the smallest useful version and how to test it."
+                    ),
+                    row!(
+                        "search",
+                        "starter.debug.label",
+                        "Help me debug an error",
+                        "Help me debug an error. Ask for the error message, what I expected, and the smallest example that reproduces it. Then walk me through a fix."
+                    ),
+                ],
+                1 => [
+                    row!(
+                        "terminal",
+                        "starter.automate.label",
+                        "Automate a repetitive task",
+                        "Ask me which steps I repeat and what system I use. Design a small script with a dry run and show me how to check the result."
+                    ),
+                    row!(
+                        "palette",
+                        "starter.design.label",
+                        "Sketch a screen for my app",
+                        "Ask what the user needs to accomplish, then sketch two layouts in text. Include the empty state and explain the tradeoffs."
+                    ),
+                    row!(
+                        "book-open",
+                        "starter.learn.label",
+                        "Teach me with a tiny example",
+                        "Ask which concept I want to learn and which language I know. Explain it with a runnable example, then give me one exercise."
+                    ),
+                ],
+                _ => [
+                    row!(
+                        "database",
+                        "starter.data.label",
+                        "Design a data model",
+                        "Ask what data my app needs to store and how it will be queried. Propose a schema with constraints and example queries."
+                    ),
+                    row!(
+                        "shield",
+                        "starter.cases.label",
+                        "Find edge cases in my code",
+                        "Ask for a function and its intended behavior. Find the smallest inputs that expose bugs, then turn them into regression tests."
+                    ),
+                    row!(
+                        "bulb",
+                        "starter.choose.label",
+                        "Compare two technical approaches",
+                        "Ask which approaches I’m considering and what constraints matter. Compare them on a realistic example and recommend one."
+                    ),
+                ],
+            };
+        }
+
+        let (first, second) = match page {
+            0 => (
+                row!(
+                    "folder",
+                    "starter.tour.label",
+                    "Walk me through this codebase",
+                    "Give me a short tour of this project. Trace one feature from its entry point to the code that does the work, with file references. Don’t change any files."
                 ),
-                prompt: "Help me turn an idea into a feature plan. Ask about the problem and constraints first, then outline the smallest useful version and how to test it.",
-            },
-            StarterSuggestionCopy {
-                icon: "icons/search.svg",
-                label: term!(self, "starter.debug.label", "Help me debug an error"),
-                prompt: "Help me debug an error. Ask for the error message, what I expected, and the smallest example that reproduces it. Then walk me through a fix.",
-            },
-        ]
+                row!(
+                    "search",
+                    "starter.review.label",
+                    "Review my uncommitted changes",
+                    "Review my staged and unstaged changes for regressions and missing tests. Start with the highest-impact findings and cite files and lines. Don’t edit anything."
+                ),
+            ),
+            1 => (
+                row!(
+                    "shield",
+                    "starter.coverage.label",
+                    "Find a missing regression test",
+                    "Trace one risky behavior through this project and its tests. Show me a missing case, the input, and the expected result. Don’t edit files."
+                ),
+                row!(
+                    "file-text",
+                    "starter.setup.label",
+                    "Check the setup instructions",
+                    "Compare the README setup steps with the actual project configuration. Flag missing prerequisites or outdated commands without running them."
+                ),
+            ),
+            _ => (
+                row!(
+                    "chart",
+                    "starter.performance.label",
+                    "Plan a performance investigation",
+                    "Trace one likely hot path in this project. Separate evidence from guesses and propose a small benchmark before suggesting changes."
+                ),
+                row!(
+                    "compact",
+                    "starter.simplify.label",
+                    "Find a small refactor worth doing",
+                    "Find one place where this project duplicates logic. Show a small behavior-preserving refactor and how to verify it. Don’t edit files."
+                ),
+            ),
+        };
+        let specific = match (project, page) {
+            (Rust, 0) => row!(
+                "code",
+                "starter.rust.label",
+                "Map the Rust crates",
+                "Read the Cargo manifests and trace the crate boundaries. Identify the binaries, libraries and the narrowest test command for each."
+            ),
+            (Rust, 1) => row!(
+                "bolt",
+                "starter.ownership.label",
+                "Spot unnecessary Rust clones",
+                "Inspect a frequently used Rust path for avoidable clones or allocations. Explain ownership constraints and how to measure an improvement."
+            ),
+            (JavaScript, 0) => row!(
+                "terminal",
+                "starter.js.label",
+                "Explain the package scripts",
+                "Read package.json and the lockfiles. Explain how to start, build and test this project with its package manager. Don’t run scripts."
+            ),
+            (JavaScript, 1) => row!(
+                "code",
+                "starter.bundle.label",
+                "Trace the JavaScript entry point",
+                "Trace the application entry module through its imports. Show which dependencies load eagerly and which are deferred."
+            ),
+            (Python, 0) => row!(
+                "terminal",
+                "starter.python.label",
+                "Set up a Python environment",
+                "Inspect Python version and dependency files. Suggest isolated setup and test commands using this project’s tooling. Don’t install anything."
+            ),
+            (Python, 1) => row!(
+                "code",
+                "starter.imports.label",
+                "Map Python imports",
+                "Trace the main Python package imports and point out import-time side effects or circular dependencies. Don’t edit files."
+            ),
+            (Go, 0) => row!(
+                "code",
+                "starter.go.label",
+                "Map the Go packages",
+                "Read go.mod and trace one command through the packages it calls. Identify the smallest relevant go test command."
+            ),
+            (DotNet, 0) => row!(
+                "code",
+                "starter.dotnet.label",
+                "Explain the .NET solution",
+                "Map the .NET projects, target frameworks and project references. Show the build and focused test commands without running them."
+            ),
+            (Jvm, 0) => row!(
+                "code",
+                "starter.jvm.label",
+                "Explain the JVM build",
+                "Inspect the build files and explain the modules, JDK requirements and test tasks. Don’t run the build."
+            ),
+            (Go, 1) => row!(
+                "bolt",
+                "starter.goroutines.label",
+                "Trace goroutine lifetimes",
+                "Trace how this Go project starts and stops concurrent work. Look for blocked sends, leaked goroutines or missed cancellation paths."
+            ),
+            (DotNet, 1) => row!(
+                "bolt",
+                "starter.async.label",
+                "Trace an async .NET operation",
+                "Follow one async operation from its caller to I/O. Check whether cancellation and errors reach the caller, with file references."
+            ),
+            (Jvm, 1) => row!(
+                "search",
+                "starter.jvmtests.label",
+                "Map the JVM test suites",
+                "Explain how unit and integration tests are organized and selected in this build. Show the command for one focused test without running it."
+            ),
+            (Rust, _) => row!(
+                "book-open",
+                "starter.rusterrors.label",
+                "Trace a Rust error to the user",
+                "Follow one fallible operation through Result conversions and error reporting. Show where diagnostic context is preserved or lost."
+            ),
+            (Python, _) => row!(
+                "book-open",
+                "starter.pytests.label",
+                "Map Python test fixtures",
+                "Trace how one Python test sets up data, isolates side effects and cleans up. Flag dependencies on test order or local state."
+            ),
+            (JavaScript, _) => row!(
+                "book-open",
+                "starter.jstests.label",
+                "Map the JavaScript test setup",
+                "Inspect the test runner configuration and show how to run one test. Explain how it handles modules, mocks and the browser environment."
+            ),
+            (_, 0) => row!(
+                "terminal",
+                "starter.run.label",
+                "How do I run this project?",
+                "Inspect the project’s entry points and configuration. Give me the shortest local run and test instructions without executing commands."
+            ),
+            (_, 1) => row!(
+                "database",
+                "starter.flow.label",
+                "Trace how data moves",
+                "Follow one input through validation, transformation and storage or output. Cite the files and explain what happens on failure."
+            ),
+            _ => row!(
+                "book-open",
+                "starter.history.label",
+                "Summarize recent development",
+                "Review recent local commit history and summarize the main changes, open questions and areas I should check next. Don’t change anything."
+            ),
+        };
+        [specific, first, second]
     }
 
     pub fn phase(self, phase: AgentPhase) -> &'static str {
@@ -1785,10 +2030,16 @@ mod tests {
 
     #[test]
     fn starter_rows_localize_labels_but_keep_drafts_in_english() {
-        for project in [false, true] {
-            let english = Language::English.starter_suggestions(project);
-            let dev = Language::DevTerms.starter_suggestions(project);
-            for (row, translated) in english.iter().zip(dev) {
+        use StarterProject::*;
+        for project in [
+            General, Repository, Rust, JavaScript, Python, Go, DotNet, Jvm,
+        ] {
+            let mut labels = std::collections::HashSet::new();
+            let english =
+                (0..3).flat_map(|page| Language::English.starter_suggestions(project, page));
+            let dev = (0..3).flat_map(|page| Language::DevTerms.starter_suggestions(project, page));
+            for (row, translated) in english.zip(dev) {
+                assert!(labels.insert(row.label));
                 assert!(translated.label.starts_with("⟦starter."));
                 assert_eq!(row.prompt, translated.prompt);
                 assert!(!row.prompt.contains('⟦'));

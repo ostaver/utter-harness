@@ -17,16 +17,68 @@ pub(crate) mod radius {
     pub const LOGO: Pixels = px(7.0);
 }
 
+/// Shared typography scale and line-height tiers. See IDENTITY.md.
+pub(crate) mod typography {
+    use gpui::{DefiniteLength, Pixels, px, relative};
+
+    pub const MICRO: Pixels = px(10.0);
+    pub const CAPTION: Pixels = px(11.0);
+    pub const SM: Pixels = px(12.0);
+    pub const MD: Pixels = px(13.0);
+    pub const BODY: Pixels = px(14.0);
+    pub const TITLE: Pixels = px(16.0);
+    pub const HEADING: Pixels = px(18.0);
+    pub const DISPLAY: Pixels = px(22.0);
+    pub const HERO: Pixels = px(30.0);
+    pub const SPLASH: Pixels = px(40.0);
+
+    pub const LEADING_TIGHT: DefiniteLength = relative(1.25);
+    pub const LEADING_SNUG: DefiniteLength = relative(1.4);
+    pub const LEADING_NORMAL: DefiniteLength = relative(1.5);
+    pub const LEADING_RELAXED: DefiniteLength = relative(1.65);
+}
+
+/// Shared spacing scale on a 4 px base grid (with 2 px half-steps up to 12 px). See IDENTITY.md.
+pub(crate) mod spacing {
+    use gpui::{Pixels, px};
+
+    pub const XXS: Pixels = px(2.0);
+    pub const XS: Pixels = px(4.0);
+    pub const SM: Pixels = px(6.0);
+    pub const MD: Pixels = px(8.0);
+    pub const MD_PLUS: Pixels = px(10.0);
+    pub const LG: Pixels = px(12.0);
+    pub const XL: Pixels = px(16.0);
+    pub const XXL: Pixels = px(20.0);
+    pub const XXXL: Pixels = px(24.0);
+    pub const SECTION: Pixels = px(32.0);
+    pub const LOOSE: Pixels = px(40.0);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     #[default]
     Light,
+    /// Warm editorial off-white palette with muted terracotta accent.
+    Paper,
+    /// Neutral warm-gray daylight palette with deep sage accent.
+    Stone,
     Dark,
     /// Deeper navy variant of the dark palette (same hue family).
     Midnight,
     /// Matte obsidian neutral dark palette with crisp white ink and warm peach accent.
     Cursor,
+    /// Neutral zinc-charcoal dark palette with calm steel-blue accent.
+    Graphite,
+    /// Warm dark umber palette with muted brass/sand accent.
+    Espresso,
+    /// Low-glare deep forest slate palette with sage-mint accent.
+    Pine,
+    /// Cool dusty slate-blue palette with glacial-blue accent.
+    Arctic,
+    /// Atmospheric vertical silver-to-gunmetal-to-obsidian gradient dark palette.
+    Obsidian,
     /// Follows the OS light/dark appearance.
     Auto,
 }
@@ -36,8 +88,15 @@ impl ThemeMode {
     /// mode (from `Auto`, the opposite of the currently resolved look).
     pub fn quick_toggle(self, system_dark: bool) -> Self {
         match self {
-            Self::Light => Self::Dark,
-            Self::Dark | Self::Midnight | Self::Cursor => Self::Light,
+            Self::Light | Self::Paper | Self::Stone => Self::Dark,
+            Self::Dark
+            | Self::Midnight
+            | Self::Cursor
+            | Self::Graphite
+            | Self::Espresso
+            | Self::Pine
+            | Self::Arctic
+            | Self::Obsidian => Self::Light,
             Self::Auto => {
                 if system_dark {
                     Self::Light
@@ -50,7 +109,22 @@ impl ThemeMode {
 
     /// True when this explicit mode is one of the dark theme presets.
     pub fn is_dark_preset(self) -> bool {
-        matches!(self, Self::Dark | Self::Midnight | Self::Cursor)
+        matches!(
+            self,
+            Self::Dark
+                | Self::Midnight
+                | Self::Cursor
+                | Self::Graphite
+                | Self::Espresso
+                | Self::Pine
+                | Self::Arctic
+                | Self::Obsidian
+        )
+    }
+
+    /// True when this explicit mode is one of the light theme presets.
+    pub fn is_light_preset(self) -> bool {
+        matches!(self, Self::Light | Self::Paper | Self::Stone)
     }
 }
 
@@ -58,9 +132,32 @@ impl ThemeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeLook {
     Light,
+    Paper,
+    Stone,
     Dark,
     Midnight,
     Cursor,
+    Graphite,
+    Espresso,
+    Pine,
+    Arctic,
+    Obsidian,
+}
+
+impl ThemeLook {
+    pub const ALL: [Self; 11] = [
+        Self::Light,
+        Self::Paper,
+        Self::Stone,
+        Self::Dark,
+        Self::Midnight,
+        Self::Cursor,
+        Self::Graphite,
+        Self::Espresso,
+        Self::Pine,
+        Self::Arctic,
+        Self::Obsidian,
+    ];
 }
 
 impl ThemeMode {
@@ -68,9 +165,16 @@ impl ThemeMode {
     pub fn resolve(self, system_dark: bool) -> ThemeLook {
         match self {
             Self::Light => ThemeLook::Light,
+            Self::Paper => ThemeLook::Paper,
+            Self::Stone => ThemeLook::Stone,
             Self::Dark => ThemeLook::Dark,
             Self::Midnight => ThemeLook::Midnight,
             Self::Cursor => ThemeLook::Cursor,
+            Self::Graphite => ThemeLook::Graphite,
+            Self::Espresso => ThemeLook::Espresso,
+            Self::Pine => ThemeLook::Pine,
+            Self::Arctic => ThemeLook::Arctic,
+            Self::Obsidian => ThemeLook::Obsidian,
             Self::Auto => {
                 if system_dark {
                     ThemeLook::Dark
@@ -84,11 +188,21 @@ impl ThemeMode {
 
 impl ThemeLook {
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::Dark | Self::Midnight | Self::Cursor)
+        matches!(
+            self,
+            Self::Dark
+                | Self::Midnight
+                | Self::Cursor
+                | Self::Graphite
+                | Self::Espresso
+                | Self::Pine
+                | Self::Arctic
+                | Self::Obsidian
+        )
     }
 }
 
-/// Color token palette for Utter's themes (Light, Dark, Midnight, Cursor).
+/// Color token palette for Utter's themes.
 #[derive(Debug, Clone, Copy)]
 pub struct UtterTheme {
     pub mode: ThemeLook,
@@ -122,8 +236,14 @@ pub struct UtterTheme {
     pub slant_line_a: Rgba,
     pub slant_line_b: Rgba,
     pub matrix_dot_idle: Rgba,
-    /// Base RGB for dark-mode drop shadows (deep Navy for Navy themes, neutral black for Cursor).
+    /// Base RGB for dark-mode drop shadows.
     pub shadow_dark: Rgba,
+    /// Continuous `0.0` (solid theme) ..= `1.0` (gradient theme, e.g. `Obsidian`).
+    pub gradient_strength: f32,
+    /// Full-range reference gradient stops (0%, 25%, 50%, 75%, 100%) for swatches & rim sheen.
+    pub grad_stops: [Rgba; 5],
+    /// Readability-tuned vertical stage gradient stops (0%, 25%, 50%, 75%, 100%).
+    pub grad_stage: [Rgba; 5],
     /// Settings → Contrast: `false` = Default (subtle hairlines), `true` = Strong (crisp edges,
     /// stronger focus rings, boosted secondary text and control separation).
     pub contrast: bool,
@@ -135,9 +255,16 @@ impl UtterTheme {
     pub fn for_mode(mode: ThemeLook) -> Self {
         match mode {
             ThemeLook::Light => Self::light(),
+            ThemeLook::Paper => Self::paper(),
+            ThemeLook::Stone => Self::stone(),
             ThemeLook::Dark => Self::dark(),
             ThemeLook::Midnight => Self::midnight(),
             ThemeLook::Cursor => Self::cursor(),
+            ThemeLook::Graphite => Self::graphite(),
+            ThemeLook::Espresso => Self::espresso(),
+            ThemeLook::Pine => Self::pine(),
+            ThemeLook::Arctic => Self::arctic(),
+            ThemeLook::Obsidian => Self::obsidian(),
         }
     }
 
@@ -145,11 +272,39 @@ impl UtterTheme {
         self.mode.is_dark()
     }
 
+    /// True when a vertical background gradient layer should be painted.
+    pub fn has_gradient(&self) -> bool {
+        self.gradient_strength > 0.005
+    }
+
+    /// Effective background color at the top edge of the main stage.
+    pub fn stage_top_bg(&self) -> Rgba {
+        hover_mix(self.bg, self.grad_stage[0], self.gradient_strength)
+    }
+
+    /// Effective background color at the bottom edge of the main stage.
+    pub fn stage_bottom_bg(&self) -> Rgba {
+        hover_mix(self.bg, self.grad_stage[4], self.gradient_strength)
+    }
+
+    /// Effective background color at the top edge of the sidebar/chrome.
+    pub fn chrome_top_bg(&self) -> Rgba {
+        let top = hover_mix(self.sidebar, self.grad_stage[0], 0.55);
+        hover_mix(self.sidebar, top, self.gradient_strength)
+    }
+
+    /// Effective background color at the bottom edge of the sidebar/chrome.
+    pub fn chrome_bottom_bg(&self) -> Rgba {
+        let bot = hover_mix(self.sidebar, self.grad_stage[4], 0.9);
+        hover_mix(self.sidebar, bot, self.gradient_strength)
+    }
+
     pub fn light() -> Self {
+        let bg = rgb(0xf6f9fc);
         Self {
             mode: ThemeLook::Light,
             dark_factor: 0.0,
-            bg: rgb(0xf6f9fc),
+            bg,
             sidebar: rgb(0xedf2f7),
             surface: rgb(0xfafcfe),
             surface_2: rgb(0xe4ebf3),
@@ -176,16 +331,102 @@ impl UtterTheme {
             slant_line_b: rgba(0x533afd0f),
             matrix_dot_idle: rgba(0x0a254021),
             shadow_dark: rgb(0x030c18),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
+            contrast: false,
+            contrast_factor: 0.0,
+        }
+    }
+
+    /// `Paper`: warm editorial off-white palette with muted terracotta accent.
+    pub fn paper() -> Self {
+        let bg = rgb(0xf8f5f0);
+        Self {
+            mode: ThemeLook::Paper,
+            dark_factor: 0.0,
+            bg,
+            sidebar: rgb(0xf0ece5),
+            surface: rgb(0xfcfaf7),
+            surface_2: rgb(0xe7e2d9),
+            card_bg: rgb(0xfcfaf7),
+            line: rgb(0xd4ccc0),
+            line_strong: rgb(0xafa495),
+            fg: rgb(0x1e1b18),
+            muted: rgb(0x5a5146),
+            accent: rgb(0xb84f36),
+            accent_hover: rgb(0x9e402a),
+            on_accent: rgb(0xfcfaf7),
+            accent_ink: rgb(0x993e28),
+            accent_soft: rgb(0xf6e4de),
+            danger: rgb(0x993e28),
+            code_bg: rgb(0xf0ece5),
+            code_head: rgb(0xe5dfd6),
+            cloud: rgb(0xfcfaf7),
+            navy: rgb(0x1e1b18),
+            violet: rgb(0x9e402a),
+            overlay: rgba(0x1e1b188f),
+            selection: rgba(0xb84f3640),
+            glass_bg: rgba(0xf8f5f0e0),
+            slant_line_a: rgba(0xb84f361f),
+            slant_line_b: rgba(0x1e1b180a),
+            matrix_dot_idle: rgba(0x1e1b1821),
+            shadow_dark: rgb(0x1e1b18),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
+            contrast: false,
+            contrast_factor: 0.0,
+        }
+    }
+
+    /// `Stone`: neutral warm-gray daylight palette with deep sage accent.
+    pub fn stone() -> Self {
+        let bg = rgb(0xf2f2ef);
+        Self {
+            mode: ThemeLook::Stone,
+            dark_factor: 0.0,
+            bg,
+            sidebar: rgb(0xe9e9e5),
+            surface: rgb(0xf7f7f5),
+            surface_2: rgb(0xdfe0db),
+            card_bg: rgb(0xf7f7f5),
+            line: rgb(0xcbccc6),
+            line_strong: rgb(0xa3a59d),
+            fg: rgb(0x1c1d1b),
+            muted: rgb(0x52554e),
+            accent: rgb(0x2f6f57),
+            accent_hover: rgb(0x265c48),
+            on_accent: rgb(0xf7f7f5),
+            accent_ink: rgb(0x235643),
+            accent_soft: rgb(0xdeebe5),
+            danger: rgb(0x235643),
+            code_bg: rgb(0xe8e9e4),
+            code_head: rgb(0xddded8),
+            cloud: rgb(0xf7f7f5),
+            navy: rgb(0x1c1d1b),
+            violet: rgb(0x265c48),
+            overlay: rgba(0x1617158f),
+            selection: rgba(0x2f6f5742),
+            glass_bg: rgba(0xf2f2efe0),
+            slant_line_a: rgba(0x2f6f571f),
+            slant_line_b: rgba(0x1c1d1b0a),
+            matrix_dot_idle: rgba(0x1c1d1b21),
+            shadow_dark: rgb(0x161715),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
             contrast: false,
             contrast_factor: 0.0,
         }
     }
 
     pub fn dark() -> Self {
+        let bg = rgb(0x0a2540);
         Self {
             mode: ThemeLook::Dark,
             dark_factor: 1.0,
-            bg: rgb(0x0a2540),
+            bg,
             sidebar: rgb(0x071c31),
             surface: rgb(0x102f4d),
             surface_2: rgb(0x183a5c),
@@ -212,6 +453,9 @@ impl UtterTheme {
             slant_line_b: rgba(0xf6f9fc0f),
             matrix_dot_idle: rgba(0xf6f9fc24),
             shadow_dark: rgb(0x030c18),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
             contrast: false,
             contrast_factor: 0.0,
         }
@@ -221,10 +465,11 @@ impl UtterTheme {
     /// family, near-black surfaces for low-light rooms. `dark_factor` stays
     /// 1.0 so shadow/syntax interpolation behaves exactly like `Dark`.
     pub fn midnight() -> Self {
+        let bg = rgb(0x05121f);
         Self {
             mode: ThemeLook::Midnight,
             dark_factor: 1.0,
-            bg: rgb(0x05121f),
+            bg,
             sidebar: rgb(0x030d18),
             surface: rgb(0x0a1c30),
             surface_2: rgb(0x122741),
@@ -251,6 +496,9 @@ impl UtterTheme {
             slant_line_b: rgba(0xf6f9fc0d),
             matrix_dot_idle: rgba(0xf6f9fc20),
             shadow_dark: rgb(0x030c18),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
             contrast: false,
             contrast_factor: 0.0,
         }
@@ -259,10 +507,11 @@ impl UtterTheme {
     /// `Cursor`: matte obsidian (`#101010`) neutral dark palette with crisp `#FFFFFF` ink
     /// and warm peach (`#FFC799`) accent.
     pub fn cursor() -> Self {
+        let bg = rgb(0x101010);
         Self {
             mode: ThemeLook::Cursor,
             dark_factor: 1.0,
-            bg: rgb(0x101010),
+            bg,
             sidebar: rgb(0x171717),
             surface: rgb(0x1b1b1b),
             surface_2: rgb(0x282828),
@@ -289,6 +538,228 @@ impl UtterTheme {
             slant_line_b: rgba(0xffffff08),
             matrix_dot_idle: rgba(0xffffff20),
             shadow_dark: rgb(0x000000),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
+            contrast: false,
+            contrast_factor: 0.0,
+        }
+    }
+
+    /// `Graphite`: neutral zinc-charcoal dark palette with calm steel-blue accent.
+    pub fn graphite() -> Self {
+        let bg = rgb(0x141416);
+        Self {
+            mode: ThemeLook::Graphite,
+            dark_factor: 1.0,
+            bg,
+            sidebar: rgb(0x19191c),
+            surface: rgb(0x1e1e22),
+            surface_2: rgb(0x2a2a30),
+            card_bg: rgb(0x1a1a1d),
+            line: rgb(0x2d2d34),
+            line_strong: rgb(0x464652),
+            fg: rgb(0xededf0),
+            muted: rgb(0x9a9aa6),
+            accent: rgb(0x6e9eff),
+            accent_hover: rgb(0x86afff),
+            on_accent: rgb(0x101216),
+            accent_ink: rgb(0x90b5ff),
+            accent_soft: rgb(0x1b2640),
+            danger: rgb(0x90b5ff),
+            code_bg: rgb(0x0f0f11),
+            code_head: rgb(0x17171a),
+            cloud: rgb(0xededf0),
+            navy: rgb(0x141416),
+            violet: rgb(0x5584e8),
+            overlay: rgba(0x000000b8),
+            selection: rgba(0x6e9eff47),
+            glass_bg: rgba(0x141416e6),
+            slant_line_a: rgba(0x6e9eff1c),
+            slant_line_b: rgba(0xededf00a),
+            matrix_dot_idle: rgba(0xededf020),
+            shadow_dark: rgb(0x000000),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
+            contrast: false,
+            contrast_factor: 0.0,
+        }
+    }
+
+    /// `Espresso`: warm dark umber palette with muted brass/sand accent.
+    pub fn espresso() -> Self {
+        let bg = rgb(0x161311);
+        Self {
+            mode: ThemeLook::Espresso,
+            dark_factor: 1.0,
+            bg,
+            sidebar: rgb(0x1c1815),
+            surface: rgb(0x211c19),
+            surface_2: rgb(0x2d2622),
+            card_bg: rgb(0x1d1916),
+            line: rgb(0x332b26),
+            line_strong: rgb(0x4d4139),
+            fg: rgb(0xf5efe9),
+            muted: rgb(0xa39589),
+            accent: rgb(0xd9a46c),
+            accent_hover: rgb(0xe3b685),
+            on_accent: rgb(0x161311),
+            accent_ink: rgb(0xe0b280),
+            accent_soft: rgb(0x2c2219),
+            danger: rgb(0xe0b280),
+            code_bg: rgb(0x110e0c),
+            code_head: rgb(0x1a1613),
+            cloud: rgb(0xf5efe9),
+            navy: rgb(0x161311),
+            violet: rgb(0xc28c55),
+            overlay: rgba(0x0a0705b8),
+            selection: rgba(0xd9a46c47),
+            glass_bg: rgba(0x161311e6),
+            slant_line_a: rgba(0xd9a46c1a),
+            slant_line_b: rgba(0xf5efe908),
+            matrix_dot_idle: rgba(0xf5efe920),
+            shadow_dark: rgb(0x0a0705),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
+            contrast: false,
+            contrast_factor: 0.0,
+        }
+    }
+
+    /// `Pine`: low-glare deep forest slate palette with quiet sage-mint accent.
+    pub fn pine() -> Self {
+        let bg = rgb(0x0f1613);
+        Self {
+            mode: ThemeLook::Pine,
+            dark_factor: 1.0,
+            bg,
+            sidebar: rgb(0x131c18),
+            surface: rgb(0x17221d),
+            surface_2: rgb(0x213029),
+            card_bg: rgb(0x141d19),
+            line: rgb(0x25362e),
+            line_strong: rgb(0x3a5247),
+            fg: rgb(0xe8f0ec),
+            muted: rgb(0x8ea79c),
+            accent: rgb(0x6ec49a),
+            accent_hover: rgb(0x88d1ad),
+            on_accent: rgb(0x0c1410),
+            accent_ink: rgb(0x85d0ab),
+            accent_soft: rgb(0x182d23),
+            danger: rgb(0x85d0ab),
+            code_bg: rgb(0x0b100e),
+            code_head: rgb(0x121a16),
+            cloud: rgb(0xe8f0ec),
+            navy: rgb(0x0f1613),
+            violet: rgb(0x55a880),
+            overlay: rgba(0x050a08b8),
+            selection: rgba(0x6ec49a47),
+            glass_bg: rgba(0x0f1613e6),
+            slant_line_a: rgba(0x6ec49a1a),
+            slant_line_b: rgba(0xe8f0ec08),
+            matrix_dot_idle: rgba(0xe8f0ec20),
+            shadow_dark: rgb(0x050a08),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
+            contrast: false,
+            contrast_factor: 0.0,
+        }
+    }
+
+    /// `Arctic`: cool dusty slate-blue palette (Nord-inspired) with glacial-blue accent.
+    pub fn arctic() -> Self {
+        let bg = rgb(0x1b2029);
+        Self {
+            mode: ThemeLook::Arctic,
+            dark_factor: 1.0,
+            bg,
+            sidebar: rgb(0x161b23),
+            surface: rgb(0x222834),
+            surface_2: rgb(0x2c3442),
+            card_bg: rgb(0x202631),
+            line: rgb(0x323b4b),
+            line_strong: rgb(0x49566c),
+            fg: rgb(0xe5e9f0),
+            muted: rgb(0x9eaaba),
+            accent: rgb(0x81b6d9),
+            accent_hover: rgb(0x99c6e3),
+            on_accent: rgb(0x131820),
+            accent_ink: rgb(0x95c4e2),
+            accent_soft: rgb(0x22313f),
+            danger: rgb(0x95c4e2),
+            code_bg: rgb(0x151921),
+            code_head: rgb(0x1d222c),
+            cloud: rgb(0xe5e9f0),
+            navy: rgb(0x1b2029),
+            violet: rgb(0x6a9ec2),
+            overlay: rgba(0x0b0e14b8),
+            selection: rgba(0x81b6d947),
+            glass_bg: rgba(0x1b2029e6),
+            slant_line_a: rgba(0x81b6d91a),
+            slant_line_b: rgba(0xe5e9f00a),
+            matrix_dot_idle: rgba(0xe5e9f022),
+            shadow_dark: rgb(0x0b0e14),
+            gradient_strength: 0.0,
+            grad_stops: [bg; 5],
+            grad_stage: [bg; 5],
+            contrast: false,
+            contrast_factor: 0.0,
+        }
+    }
+
+    /// `Obsidian`: atmospheric vertical gradient dark palette built from the
+    /// `#D8DBE0` → `#8A8F98` → `#3B3F46` → `#17191D` → `#050506` metallic ramp (180°).
+    /// Full-range stops drive swatches and specular rim highlights; `grad_stage` keeps
+    /// every text surface comfortably above WCAG AA contrast while preserving the vertical sweep.
+    pub fn obsidian() -> Self {
+        Self {
+            mode: ThemeLook::Obsidian,
+            dark_factor: 1.0,
+            bg: rgb(0x17191d),
+            sidebar: rgb(0x121418),
+            surface: rgb(0x212429),
+            surface_2: rgb(0x2e3239),
+            card_bg: rgb(0x191c21),
+            line: rgb(0x363a42),
+            line_strong: rgb(0x565c66),
+            fg: rgb(0xf2f4f7),
+            muted: rgb(0xa3a8b3),
+            accent: rgb(0xd8dbe0),
+            accent_hover: rgb(0xe9ecf0),
+            on_accent: rgb(0x050506),
+            accent_ink: rgb(0xd8dbe0),
+            accent_soft: rgb(0x2c3037),
+            danger: rgb(0xd8dbe0),
+            code_bg: rgb(0x0d0e11),
+            code_head: rgb(0x1b1e23),
+            cloud: rgb(0xf2f4f7),
+            navy: rgb(0x050506),
+            violet: rgb(0x8a8f98),
+            overlay: rgba(0x050506cc),
+            selection: rgba(0xd8dbe040),
+            glass_bg: rgba(0x121418e0),
+            slant_line_a: rgba(0xd8dbe014),
+            slant_line_b: rgba(0x8a8f980a),
+            matrix_dot_idle: rgba(0xd8dbe022),
+            shadow_dark: rgb(0x050506),
+            gradient_strength: 1.0,
+            grad_stops: [
+                rgb(0xd8dbe0),
+                rgb(0x8a8f98),
+                rgb(0x3b3f46),
+                rgb(0x17191d),
+                rgb(0x050506),
+            ],
+            grad_stage: [
+                rgb(0x353940),
+                rgb(0x26292f),
+                rgb(0x17191d),
+                rgb(0x0c0d10),
+                rgb(0x050506),
+            ],
             contrast: false,
             contrast_factor: 0.0,
         }
@@ -996,6 +1467,21 @@ pub fn blend_themes(from: UtterTheme, to: UtterTheme, p: f32) -> UtterTheme {
         slant_line_b: mix(from.slant_line_b, to.slant_line_b),
         matrix_dot_idle: mix(from.matrix_dot_idle, to.matrix_dot_idle),
         shadow_dark: mix(from.shadow_dark, to.shadow_dark),
+        gradient_strength: lerp(from.gradient_strength, to.gradient_strength, t),
+        grad_stops: [
+            mix(from.grad_stops[0], to.grad_stops[0]),
+            mix(from.grad_stops[1], to.grad_stops[1]),
+            mix(from.grad_stops[2], to.grad_stops[2]),
+            mix(from.grad_stops[3], to.grad_stops[3]),
+            mix(from.grad_stops[4], to.grad_stops[4]),
+        ],
+        grad_stage: [
+            mix(from.grad_stage[0], to.grad_stage[0]),
+            mix(from.grad_stage[1], to.grad_stage[1]),
+            mix(from.grad_stage[2], to.grad_stage[2]),
+            mix(from.grad_stage[3], to.grad_stage[3]),
+            mix(from.grad_stage[4], to.grad_stage[4]),
+        ],
         contrast: if t < 0.5 { from.contrast } else { to.contrast },
         contrast_factor: lerp(from.contrast_factor, to.contrast_factor, t),
     };
@@ -1649,7 +2135,85 @@ pub fn open_external_url(url: &str, cx: &mut gpui::App) {
 mod theme_tests {
     use super::{
         ThemeLook, ThemeMode, UtterTheme, blend_themes, luminance, rgb_channels, scale_shadows,
+        spacing, typography,
     };
+
+    #[test]
+    fn typography_and_spacing_scales_are_monotonic_and_grid_aligned() {
+        let sizes: [f32; 10] = [
+            typography::MICRO,
+            typography::CAPTION,
+            typography::SM,
+            typography::MD,
+            typography::BODY,
+            typography::TITLE,
+            typography::HEADING,
+            typography::DISPLAY,
+            typography::HERO,
+            typography::SPLASH,
+        ]
+        .map(f32::from);
+        for (i, &sz) in sizes.iter().enumerate() {
+            assert_eq!(
+                sz.fract(),
+                0.0,
+                "typography step {i} ({sz}) must be integer px"
+            );
+            if i > 0 {
+                assert!(sz > sizes[i - 1], "typography must strictly increase");
+            }
+        }
+
+        let leadings = [
+            typography::LEADING_TIGHT,
+            typography::LEADING_SNUG,
+            typography::LEADING_NORMAL,
+            typography::LEADING_RELAXED,
+        ];
+        for i in 1..leadings.len() {
+            let gpui::DefiniteLength::Fraction(prev) = leadings[i - 1] else {
+                panic!("leading tokens must be relative fractions");
+            };
+            let gpui::DefiniteLength::Fraction(curr) = leadings[i] else {
+                panic!("leading tokens must be relative fractions");
+            };
+            assert!(curr > prev, "leading tiers must strictly increase");
+        }
+
+        let steps: [f32; 11] = [
+            spacing::XXS,
+            spacing::XS,
+            spacing::SM,
+            spacing::MD,
+            spacing::MD_PLUS,
+            spacing::LG,
+            spacing::XL,
+            spacing::XXL,
+            spacing::XXXL,
+            spacing::SECTION,
+            spacing::LOOSE,
+        ]
+        .map(f32::from);
+        for (i, &step) in steps.iter().enumerate() {
+            assert_eq!(
+                step.fract(),
+                0.0,
+                "spacing step {i} ({step}) must be integer px"
+            );
+            if step <= 12.0 {
+                assert_eq!(
+                    step % 2.0,
+                    0.0,
+                    "spacing <= 12 px must lie on 2 px half-grid"
+                );
+            } else {
+                assert_eq!(step % 4.0, 0.0, "spacing > 12 px must lie on 4 px grid");
+            }
+            if i > 0 {
+                assert!(step > steps[i - 1], "spacing scale must strictly increase");
+            }
+        }
+    }
 
     fn contrast_ratio(a: gpui::Rgba, b: gpui::Rgba) -> f32 {
         let la = luminance(rgb_channels(a));
@@ -1696,12 +2260,7 @@ mod theme_tests {
             contrast_ratio(cursor.on_accent, cursor.accent) >= 10.0,
             "Cursor on_accent contrast should be AAA (>= 10.0)"
         );
-        for look in [
-            ThemeLook::Light,
-            ThemeLook::Dark,
-            ThemeLook::Midnight,
-            ThemeLook::Cursor,
-        ] {
+        for look in ThemeLook::ALL {
             let t = UtterTheme::for_mode(look);
             let accent_ratio = contrast_ratio(t.on_accent, t.accent);
             assert!(
@@ -1712,13 +2271,31 @@ mod theme_tests {
     }
 
     #[test]
+    fn obsidian_gradient_stops_match_spec() {
+        let obs = UtterTheme::obsidian();
+        assert_eq!(obs.mode, ThemeLook::Obsidian);
+        assert!(obs.is_dark());
+        assert!(obs.has_gradient());
+        assert_eq!(obs.gradient_strength, 1.0);
+        assert_eq!(
+            obs.grad_stops.map(UtterTheme::hex_rgb),
+            ["#D8DBE0", "#8A8F98", "#3B3F46", "#17191D", "#050506"]
+        );
+        // Every other theme stays solid.
+        for look in ThemeLook::ALL {
+            if look != ThemeLook::Obsidian {
+                assert!(!UtterTheme::for_mode(look).has_gradient(), "{look:?}");
+            }
+        }
+        // Blending from a solid theme into Obsidian fades gradient_strength continuously.
+        let mid = blend_themes(UtterTheme::cursor(), obs, 0.5);
+        assert!((mid.gradient_strength - 0.5).abs() < 1e-4);
+        assert!(mid.has_gradient());
+    }
+
+    #[test]
     fn default_and_strong_contrast_preserve_legibility_and_boost_separation() {
-        for look in [
-            ThemeLook::Light,
-            ThemeLook::Dark,
-            ThemeLook::Midnight,
-            ThemeLook::Cursor,
-        ] {
+        for look in ThemeLook::ALL {
             let def = UtterTheme::for_mode(look).with_contrast(false);
             let strong = UtterTheme::for_mode(look).with_contrast(true);
             assert!(!def.contrast);
@@ -1763,12 +2340,7 @@ mod theme_tests {
 
     #[test]
     fn contrast_crossfade_interpolates_continuously_without_frame_zero_snap() {
-        for look in [
-            ThemeLook::Light,
-            ThemeLook::Dark,
-            ThemeLook::Midnight,
-            ThemeLook::Cursor,
-        ] {
+        for look in ThemeLook::ALL {
             let def = UtterTheme::for_mode(look).with_contrast(false);
             let strong = UtterTheme::for_mode(look).with_contrast(true);
             let mut prev_bw = def.border_width();

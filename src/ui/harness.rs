@@ -8,8 +8,7 @@ use crate::harness::fs_write::{
 };
 use crate::harness::{Decision, Effect, PermissionEngine, Scope, shared_default_registry};
 use crate::models::{Message, Role, ToolInfo};
-use crate::theme::radius;
-use crate::theme::{hover_mix, mix_shadows, scale_shadows, with_alpha};
+use crate::theme::{hover_mix, mix_shadows, radius, scale_shadows, typography, with_alpha};
 use crate::ui::animations::{HOVER_CONTROL, MotionCue};
 use crate::ui::app::{ApprovalOutcome, PendingApproval, UtterApp};
 use crate::ui::generation::GenerationStatus;
@@ -137,6 +136,7 @@ impl UtterApp {
     pub fn harness_remove_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.permission_engine
             .remove_root(std::path::Path::new(&path));
+        self.prune_workspace_shortcuts();
         self.sync_harness_settings_from_engine();
         let msg = self.settings.language.toast_folder_removed();
         self.show_toast(msg, None, cx);
@@ -366,7 +366,7 @@ impl UtterApp {
             .border_color(theme.border_strong())
             .bg(theme.surface)
             .shadow(scale_shadows(&theme.shadow_lg(), p))
-            .text_size(px(13.0))
+            .text_size(typography::MD)
             .text_color(theme.fg);
         let Some(review) = &pending.review else {
             return backdrop
@@ -439,7 +439,7 @@ impl UtterApp {
             .w(px(640.0))
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(typography::TITLE)
                     .font_weight(FontWeight::BOLD)
                     .child(warning),
             )
@@ -455,7 +455,7 @@ impl UtterApp {
                     .overflow_x_scroll()
                     .whitespace_nowrap()
                     .font_family(FONT_MONO)
-                    .text_size(px(12.0))
+                    .text_size(typography::SM)
                     .child(pending.card.target.clone()),
             )
             .child(
@@ -484,7 +484,7 @@ impl UtterApp {
                         })
                         .bg(theme.code_bg)
                         .font_family(FONT_MONO)
-                        .text_size(px(11.5))
+                        .text_size(typography::CAPTION)
                         .child(crate::ui::messages::render_styled_diff_lines(
                             &review.diff,
                             &theme,
@@ -742,6 +742,7 @@ impl UtterApp {
                                 let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
                                 let (done_tx, done_rx) = flume::bounded(jobs.len().max(1));
                                 for (msg_id, tool_name, args_run) in jobs {
+                                    let workspace = workspace_arg(&tool_name, &args_run).map(str::to_owned);
                                     let sem = sem.clone();
                                     let done_tx = done_tx.clone();
                                     let registry = registry.clone();
@@ -779,17 +780,20 @@ impl UtterApp {
                                             ),
                                         };
                                         let duration_ms = started.elapsed().as_millis() as u64;
-                                        let _ = done_tx.send((msg_id, duration_ms, res));
+                                        let _ = done_tx.send((msg_id, duration_ms, res, workspace));
                                     });
                                 }
                                 drop(done_tx);
-                                while let Ok((msg_id, duration_ms, result)) =
+                                while let Ok((msg_id, duration_ms, result, workspace)) =
                                     done_rx.recv_async().await
                                 {
                                     let still_alive = this
                                         .update(cx, |this, cx| {
                                             if !this.is_current(&chat_id, &cancel) {
                                                 return false;
+                                            }
+                                            if !result.is_error && let Some(path) = workspace {
+                                                this.remember_workspace_chat(&chat_id, path.as_ref());
                                             }
                                             if let Some(chat) = this.chat_mut(&chat_id) {
                                                 if let Some(m) = chat
@@ -1183,6 +1187,9 @@ impl UtterApp {
                         if !this.is_current(&chat_id, &cancel) {
                             return false;
                         }
+                        if !result.is_error && let Some(path) = workspace_arg(&call.name, &args) {
+                            this.remember_workspace_chat(&chat_id, path.as_ref());
+                        }
                         if let Some(chat) = this.chat_mut(&chat_id) {
                             if let Some(m) =
                                 chat.messages.iter_mut().find(|m| m.id == tool_msg_id)
@@ -1339,7 +1346,7 @@ impl UtterApp {
                 .items_center()
                 .justify_center()
                 .h(px(20.0))
-                .px(px(5.5))
+                .px_1p5()
                 .rounded(radius::XS)
                 .when(theme.contrast, |el| {
                     el.border(px(1.5)).border_color(if primary {
@@ -1354,7 +1361,7 @@ impl UtterApp {
                     theme.surface_2.into()
                 })
                 .font_family(FONT_MONO)
-                .text_size(px(10.0))
+                .text_size(typography::MICRO)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if primary {
                     theme.on_accent
@@ -1385,10 +1392,10 @@ impl UtterApp {
                 ))
                 .active(|s| s.shadow(theme.shadow_cta_active()))
                 .text_color(theme.on_accent)
-                .text_size(px(12.5))
+                .text_size(typography::MD)
                 .font_weight(FontWeight::SEMIBOLD)
                 .px_3()
-                .py(px(7.0))
+                .py_2()
                 .cursor_pointer()
                 .on_hover(cx.listener(|this, h: &bool, _, cx| {
                     this.set_hover("appr:once", *h, cx);
@@ -1420,10 +1427,10 @@ impl UtterApp {
                         .border_color(hover_mix(theme.line, theme.line_strong, hp))
                 })
                 .bg(hover_mix(theme.bg, theme.surface_2, hp))
-                .text_size(px(12.0))
+                .text_size(typography::SM)
                 .font_weight(FontWeight::MEDIUM)
                 .px_3()
-                .py(px(6.0))
+                .py_1p5()
                 .text_color(theme.fg)
                 .child(div().w(px(20.0)))
                 .child(label)
@@ -1471,7 +1478,7 @@ impl UtterApp {
         if !can_allow_session && !can_allow_always {
             actions = actions.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(typography::CAPTION)
                     .text_color(theme.muted)
                     .px_1()
                     .child(text.approval_once_only_hint().to_string()),
@@ -1492,10 +1499,10 @@ impl UtterApp {
                     ))
                 })
                 .bg(hover_mix(theme.bg, theme.danger, hp_deny * 0.08))
-                .text_size(px(12.0))
+                .text_size(typography::SM)
                 .font_weight(FontWeight::SEMIBOLD)
                 .px_3()
-                .py(px(6.0))
+                .py_1p5()
                 .text_color(theme.danger)
                 .cursor_pointer()
                 .on_hover(cx.listener(|this, h: &bool, _, cx| {
@@ -1610,7 +1617,7 @@ impl UtterApp {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(15.0))
+                                                    .text_size(typography::TITLE)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme.fg)
                                                     .child(text.approval_title().to_string()),
@@ -1627,7 +1634,7 @@ impl UtterApp {
                                                                 .truncate()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .text_size(px(11.0))
+                                                                .text_size(typography::CAPTION)
                                                                 .text_color(theme.muted)
                                                                 .child(
                                                                     text.approval_from_chat(&title),
@@ -1646,7 +1653,7 @@ impl UtterApp {
                                                                     theme.accent_soft,
                                                                     hp_jump,
                                                                 ))
-                                                                .text_size(px(10.5))
+                                                                .text_size(typography::CAPTION)
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(theme.accent_ink)
                                                                 .on_hover(cx.listener(
@@ -1699,7 +1706,7 @@ impl UtterApp {
                                             })
                                             .bg(theme.code_bg)
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
+                                            .text_size(typography::CAPTION)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if left <= 10.0 {
                                                 theme.danger
@@ -1784,7 +1791,7 @@ impl UtterApp {
                                         .border_color(with_alpha(theme.danger, 0.35))
                                 })
                                 .bg(with_alpha(theme.danger, 0.08))
-                                .text_size(px(11.5))
+                                .text_size(typography::SM)
                                 .text_color(theme.danger)
                                 .child(text.approval_bash_warning().to_string()),
                         )
@@ -1814,7 +1821,7 @@ impl UtterApp {
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .text_size(px(11.5))
+                                            .text_size(typography::SM)
                                             .child(
                                                 div()
                                                     .text_color(theme.muted)
@@ -1843,7 +1850,7 @@ impl UtterApp {
                                                 ))
                                             })
                                             .bg(hover_mix(theme.surface, theme.surface_2, hp_copy))
-                                            .text_size(px(10.5))
+                                            .text_size(typography::CAPTION)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(hover_mix(theme.muted, theme.fg, hp_copy))
                                             .on_hover(cx.listener(|this, h: &bool, _, cx| {
@@ -1883,7 +1890,7 @@ impl UtterApp {
                                             .flex_shrink_0()
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(typography::SM)
                                                     .text_color(theme.muted)
                                                     .child(text.approval_args_label().to_string()),
                                             )
@@ -1900,7 +1907,7 @@ impl UtterApp {
                                                             theme.accent_soft,
                                                             hp_toggle_diff,
                                                         ))
-                                                        .text_size(px(10.5))
+                                                        .text_size(typography::CAPTION)
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.accent_ink)
                                                         .on_hover(cx.listener(
@@ -1939,7 +1946,7 @@ impl UtterApp {
                                             .flex_1()
                                             .min_h_0()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
+                                            .text_size(typography::CAPTION)
                                             .max_h(px(260.0))
                                             .overflow_y_scroll()
                                             .overflow_x_scroll()
@@ -1956,7 +1963,7 @@ impl UtterApp {
                                             .flex_1()
                                             .min_h_0()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
+                                            .text_size(typography::CAPTION)
                                             .text_color(theme.fg)
                                             .max_h(px(260.0))
                                             .overflow_y_scroll()
@@ -2094,7 +2101,7 @@ impl UtterApp {
                         .child(
                             div()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.0))
+                                .text_size(typography::SM)
                                 .font_weight(if iter_pulse > 0.1 {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -2156,7 +2163,7 @@ impl UtterApp {
                         .child(
                             div()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.0))
+                                .text_size(typography::SM)
                                 .font_weight(if timeout_pulse > 0.1 {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -2216,8 +2223,8 @@ impl UtterApp {
                 folder_rows.push(
                     div()
                         .px_4()
-                        .py_3p5()
-                        .text_size(px(12.0))
+                        .py_3()
+                        .text_size(typography::SM)
                         .text_color(theme.muted)
                         .child(text.settings_trusted_folders_empty().to_string())
                         .into_any_element(),
@@ -2259,7 +2266,7 @@ impl UtterApp {
                                             .flex_1()
                                             .min_w_0()
                                             .font_family(crate::assets::FONT_MONO)
-                                            .text_size(px(11.5))
+                                            .text_size(typography::SM)
                                             .text_color(if active { theme.fg } else { theme.muted })
                                             .overflow_hidden()
                                             .text_ellipsis()
@@ -2271,10 +2278,10 @@ impl UtterApp {
                                             div()
                                                 .flex_none()
                                                 .px_1p5()
-                                                .py(px(1.5))
+                                                .py_0p5()
                                                 .rounded(radius::XS)
                                                 .bg(with_alpha(theme.danger, 0.12))
-                                                .text_size(px(10.0))
+                                                .text_size(typography::MICRO)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.danger)
                                                 .child(text.settings_folder_offline()),
@@ -2288,7 +2295,7 @@ impl UtterApp {
                                     .px_2()
                                     .py_1()
                                     .rounded(radius::SM)
-                                    .text_size(px(11.0))
+                                    .text_size(typography::CAPTION)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(hover_mix(
                                         theme.muted,
@@ -2411,10 +2418,10 @@ impl UtterApp {
                                         div()
                                             .flex_none()
                                             .px_1p5()
-                                            .py(px(1.5))
+                                            .py_0p5()
                                             .rounded(radius::XS)
                                             .bg(eff_bg)
-                                            .text_size(px(10.0))
+                                            .text_size(typography::MICRO)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(eff_color)
                                             .child(text.rule_effect_label(r_eff)),
@@ -2422,7 +2429,7 @@ impl UtterApp {
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
+                                            .text_size(typography::CAPTION)
                                             .text_color(theme.fg)
                                             .min_w_0()
                                             .flex_1()
@@ -2439,7 +2446,7 @@ impl UtterApp {
                                     .px_2()
                                     .py_1()
                                     .rounded(radius::SM)
-                                    .text_size(px(11.0))
+                                    .text_size(typography::CAPTION)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(hover_mix(
                                         theme.muted,
@@ -2480,7 +2487,7 @@ impl UtterApp {
                             .px_4()
                             .pt_2p5()
                             .pb_1()
-                            .text_size(px(11.0))
+                            .text_size(typography::CAPTION)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted)
                             .child(text.settings_session_rules())
@@ -2508,10 +2515,10 @@ impl UtterApp {
                                             div()
                                                 .flex_none()
                                                 .px_1p5()
-                                                .py(px(1.5))
+                                                .py_0p5()
                                                 .rounded(radius::XS)
                                                 .bg(theme.surface_2)
-                                                .text_size(px(10.0))
+                                                .text_size(typography::MICRO)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.muted)
                                                 .child(text.rule_effect_label(s_eff)),
@@ -2519,7 +2526,7 @@ impl UtterApp {
                                         .child(
                                             div()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(11.0))
+                                                .text_size(typography::CAPTION)
                                                 .text_color(theme.fg)
                                                 .min_w_0()
                                                 .flex_1()
@@ -2536,7 +2543,7 @@ impl UtterApp {
                                         .px_2()
                                         .py_1()
                                         .rounded(radius::SM)
-                                        .text_size(px(11.0))
+                                        .text_size(typography::CAPTION)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(hover_mix(
                                             theme.muted,
@@ -2631,14 +2638,14 @@ impl UtterApp {
 
         let mut mcp_inner = div()
             .px_4()
-            .py_3p5()
+            .py_3()
             .flex()
             .flex_col()
             .gap_2p5()
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(relative(1.42))
+                    .text_size(typography::SM)
+                    .line_height(typography::LEADING_SNUG)
                     .text_color(theme.muted)
                     .child(text.settings_mcp_hint().to_string()),
             )
@@ -2649,7 +2656,7 @@ impl UtterApp {
                     .px_2p5()
                     .py_1p5()
                     .font_family(FONT_MONO)
-                    .text_size(px(11.0))
+                    .text_size(typography::CAPTION)
                     .text_color(theme.muted)
                     .overflow_hidden()
                     .text_ellipsis()
@@ -2663,14 +2670,14 @@ impl UtterApp {
                     .bg(with_alpha(theme.danger, 0.1))
                     .px_3()
                     .py_2()
-                    .text_size(px(11.5))
+                    .text_size(typography::SM)
                     .text_color(theme.danger)
                     .child(cfg_err.message.clone()),
             );
         } else if mcp_snapshot.servers.is_empty() {
             mcp_inner = mcp_inner.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(typography::SM)
                     .text_color(theme.muted)
                     .child(text.settings_mcp_empty().to_string()),
             );
@@ -2742,7 +2749,7 @@ impl UtterApp {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(typography::MD)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.fg)
                                         .overflow_hidden()
@@ -2753,10 +2760,10 @@ impl UtterApp {
                                     div()
                                         .flex_shrink_0()
                                         .px_2()
-                                        .py(px(1.5))
+                                        .py_0p5()
                                         .rounded(radius::XS)
                                         .bg(badge_bg)
-                                        .text_size(px(10.0))
+                                        .text_size(typography::MICRO)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(badge_fg)
                                         .child(badge_label),
@@ -2765,7 +2772,7 @@ impl UtterApp {
                         .child(
                             div()
                                 .font_family(FONT_MONO)
-                                .text_size(px(11.0))
+                                .text_size(typography::CAPTION)
                                 .text_color(theme.muted)
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -2774,7 +2781,7 @@ impl UtterApp {
                         .when_some(detail, |el, msg| {
                             el.child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(typography::CAPTION)
                                     .text_color(if is_err { theme.danger } else { theme.muted })
                                     .child(msg),
                             )
@@ -2888,7 +2895,7 @@ where
         } else {
             hover_mix(theme.control_track_bg(), theme.surface_2, hp)
         })
-        .text_size(px(11.5))
+        .text_size(typography::SM)
         .text_color(if disabled { theme.muted } else { theme.fg })
         .opacity(if disabled { 0.45 } else { 1.0 })
         .when(!disabled, |el| {
@@ -2897,6 +2904,16 @@ where
                 .on_mouse_down(MouseButton::Left, handler)
         })
         .child(label.to_string())
+}
+
+// Only canonical arguments from successful built-in local tools identify workspaces.
+fn workspace_arg<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
+    let key = match tool {
+        "bash" => "cwd",
+        "read_file" | "list_dir" | "glob" | "grep" | "write_file" | "edit" => "path",
+        _ => return None,
+    };
+    args.get(key)?.as_str()
 }
 
 /// Read-only and web tools that may run concurrently within a single tool batch

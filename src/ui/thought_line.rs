@@ -5,8 +5,7 @@ use super::app::UtterApp;
 use super::generation::Generation;
 use super::tooltip::ControlHint;
 use crate::models::{Message, Role};
-use crate::theme::hover_mix;
-use crate::theme::radius;
+use crate::theme::{hover_mix, radius, typography};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::ops::Range;
@@ -131,11 +130,11 @@ impl UtterApp {
             .id(key.clone())
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap_2()
             .min_h(px(26.0))
             .rounded(radius::SM)
             .cursor_pointer()
-            .text_size(px(13.0))
+            .text_size(typography::MD)
             .text_color(ink)
             .role(gpui::Role::Button)
             .aria_expanded(open)
@@ -177,7 +176,7 @@ impl UtterApp {
     ) -> Div {
         let theme = self.theme();
         let text = self.settings.language;
-        let mut body = div().w_full().flex().flex_col().gap(px(5.0)).pt(px(8.0));
+        let mut body = div().w_full().flex().flex_col().gap_1p5().pt_2();
         let mut remaining = if tools { turn } else { &[] };
         while let Some(msg) = remaining.first() {
             if msg.role != Role::Tool {
@@ -185,7 +184,7 @@ impl UtterApp {
                     body = body.child(
                         div()
                             .id(msg.id.clone())
-                            .py(px(6.0))
+                            .py_1p5()
                             .child(self.response_markdown(msg, &msg.content, false, None, cx)),
                     );
                 }
@@ -211,7 +210,7 @@ impl UtterApp {
                 body = body.child(
                     div()
                         .id(action.id.clone())
-                        .when(n > 1, |el| el.pl(px(22.0)))
+                        .when(n > 1, |el| el.pl_6())
                         .child(self.render_tool_action(action, cx)),
                 );
             }
@@ -238,8 +237,8 @@ impl UtterApp {
             if !tools || self.expanded_groups.contains(&reasoning_key) {
                 body = body.children(reasoning().map(|s| {
                     div()
-                        .text_size(px(13.5))
-                        .line_height(px(21.0))
+                        .text_size(typography::MD)
+                        .line_height(typography::LEADING_NORMAL)
                         .text_color(theme.muted)
                         .child(s.to_owned())
                 }));
@@ -279,10 +278,10 @@ impl UtterApp {
             .id(SharedString::from(key.clone()))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap_1p5()
             .min_h(px(24.0))
             .rounded(radius::SM)
-            .text_size(px(13.0))
+            .text_size(typography::MD)
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink);
         if let Some(run) = run {
@@ -345,7 +344,7 @@ impl UtterApp {
                 .child(
                     div()
                         .font_family(crate::assets::FONT_MONO)
-                        .text_size(px(12.0))
+                        .text_size(typography::SM)
                         .text_color(theme.muted)
                         .child(thought_time(if animated {
                             seconds

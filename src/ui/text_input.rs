@@ -1,7 +1,6 @@
 use super::predictions::PaintMarker;
 use crate::assets::FONT_SANS;
-use crate::theme::UtterTheme;
-use crate::theme::radius;
+use crate::theme::{UtterTheme, radius, typography};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::borrow::Cow;
@@ -1566,7 +1565,7 @@ impl TextInput {
             .rounded(radius::MD)
             .font_family(FONT_SANS)
             .text_size(font_size)
-            .line_height(relative(1.5))
+            .line_height(typography::LEADING_NORMAL)
             .cursor_text()
             .child(content);
 
@@ -1824,7 +1823,14 @@ impl Focusable for TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_styled(UtterTheme::light(), window, cx, px(28.0), px(13.0), true)
+        self.render_styled(
+            UtterTheme::light(),
+            window,
+            cx,
+            px(28.0),
+            typography::MD,
+            true,
+        )
     }
 }
 

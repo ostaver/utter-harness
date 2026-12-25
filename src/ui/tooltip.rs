@@ -1,5 +1,5 @@
 use super::app::UtterApp;
-use crate::theme::radius;
+use crate::theme::{radius, typography};
 use gpui::*;
 use std::{cell::Cell, rc::Rc};
 
@@ -96,7 +96,7 @@ impl Render for Hint {
                     .text_ellipsis()
                     .px_2p5()
                     .py_1()
-                    .text_size(px(11.2))
+                    .text_size(typography::CAPTION)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg)
                     .child(label.clone()),

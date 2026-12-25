@@ -25,7 +25,7 @@ use crate::theme::{
 use crate::title::title_from;
 use crate::ui::animations::{
     BALANCED_DECOR_INTERVAL, DecorClock, DecorPacer, DnaHelixView, HoverSet, MotionCue,
-    StarBorderState, render_slant_backdrop,
+    StarBorderState, render_chrome_gradient, render_slant_backdrop, render_stage_gradient,
 };
 use crate::ui::intro::IntroState;
 use crate::ui::settings::{
@@ -586,6 +586,7 @@ pub struct UtterApp {
     pill_phase: Option<(Instant, f32)>,
     pub empty_opened_at: Instant,
     pub(super) starter_flight: Option<(usize, Instant)>,
+    pub(super) starters: super::starters::Starters,
     pub popover_opened_at: Instant,
     header_popover_opened_at: Instant,
     /// `(which, started_at)` while a header popover is animating closed.
@@ -1438,6 +1439,7 @@ impl UtterApp {
             pill_phase: None,
             empty_opened_at: now,
             starter_flight: None,
+            starters: Default::default(),
             popover_opened_at: now,
             header_popover_opened_at: now,
             popover_exit: None,
@@ -1877,7 +1879,7 @@ impl UtterApp {
         let empty_animating = self
             .active_chat()
             .is_none_or(|chat| chat.messages.is_empty())
-            && self.motion_age(self.empty_opened_at) < empty_span;
+            && self.motion_age(self.starters.row_start(self.empty_opened_at)) < empty_span;
         let toast_animating = self
             .toast
             .as_ref()
@@ -4066,19 +4068,33 @@ impl UtterApp {
                 let arg = args.trim().to_ascii_lowercase();
                 let next = match arg.as_str() {
                     "" => {
-                        // No argument: cycle through the five modes.
+                        // No argument: cycle through all theme modes.
                         match self.theme_mode {
-                            ThemeMode::Light => ThemeMode::Dark,
+                            ThemeMode::Light => ThemeMode::Paper,
+                            ThemeMode::Paper => ThemeMode::Stone,
+                            ThemeMode::Stone => ThemeMode::Dark,
                             ThemeMode::Dark => ThemeMode::Midnight,
                             ThemeMode::Midnight => ThemeMode::Cursor,
-                            ThemeMode::Cursor => ThemeMode::Auto,
+                            ThemeMode::Cursor => ThemeMode::Graphite,
+                            ThemeMode::Graphite => ThemeMode::Espresso,
+                            ThemeMode::Espresso => ThemeMode::Pine,
+                            ThemeMode::Pine => ThemeMode::Arctic,
+                            ThemeMode::Arctic => ThemeMode::Obsidian,
+                            ThemeMode::Obsidian => ThemeMode::Auto,
                             ThemeMode::Auto => ThemeMode::Light,
                         }
                     }
                     "light" => ThemeMode::Light,
+                    "paper" => ThemeMode::Paper,
+                    "stone" => ThemeMode::Stone,
                     "dark" => ThemeMode::Dark,
                     "midnight" => ThemeMode::Midnight,
                     "cursor" => ThemeMode::Cursor,
+                    "graphite" => ThemeMode::Graphite,
+                    "espresso" => ThemeMode::Espresso,
+                    "pine" => ThemeMode::Pine,
+                    "arctic" => ThemeMode::Arctic,
+                    "obsidian" => ThemeMode::Obsidian,
                     "auto" => ThemeMode::Auto,
                     _ => {
                         let msg = self.settings.language.command_theme_desc().to_string();
@@ -4089,9 +4105,16 @@ impl UtterApp {
                 let lang = self.settings.language;
                 let label = match next {
                     ThemeMode::Light => lang.theme_light(),
+                    ThemeMode::Paper => lang.theme_paper(),
+                    ThemeMode::Stone => lang.theme_stone(),
                     ThemeMode::Dark => lang.theme_dark(),
                     ThemeMode::Midnight => lang.theme_midnight(),
                     ThemeMode::Cursor => lang.theme_cursor(),
+                    ThemeMode::Graphite => lang.theme_graphite(),
+                    ThemeMode::Espresso => lang.theme_espresso(),
+                    ThemeMode::Pine => lang.theme_pine(),
+                    ThemeMode::Arctic => lang.theme_arctic(),
+                    ThemeMode::Obsidian => lang.theme_obsidian(),
                     ThemeMode::Auto => lang.theme_auto(),
                 };
                 self.set_theme_mode(next, cx);
@@ -5346,6 +5369,9 @@ impl Render for UtterApp {
             .bg(theme.sidebar)
             .text_color(theme.fg)
             .overflow_hidden()
+            .when(theme.has_gradient(), |el| {
+                el.child(render_chrome_gradient(theme))
+            })
             // Skip building & painting the entire hidden app while the opaque intro covers it
             .when(!intro_opaque, |el| {
                 el.child(
@@ -5370,8 +5396,8 @@ impl Render for UtterApp {
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
-                                .pb(px(10.0))
-                                .pr(px(10.0))
+                                .pb_2p5()
+                                .pr_2p5()
                                 .pl(stage_ml)
                                 .child(
                                     div()
@@ -5389,6 +5415,9 @@ impl Render for UtterApp {
                                         .bg(theme.bg)
                                         .shadow(theme.shadow_md())
                                         .overflow_hidden()
+                                        .when(theme.has_gradient(), |el| {
+                                            el.child(render_stage_gradient(theme))
+                                        })
                                         .when(
                                             self.active_chat()
                                                 .is_some_and(|chat| !chat.messages.is_empty()),

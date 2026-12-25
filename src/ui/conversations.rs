@@ -546,6 +546,9 @@ impl UtterApp {
             let removed = self.chats.remove(pos);
             self.chats_rev += 1;
             self.recent_chats.retain(|cid| cid != id);
+            self.settings
+                .recent_workspace_chats
+                .retain(|(_, cid)| cid != id);
             self.expanded_compaction.remove(&removed.id);
             super::markdown::evict_markdown_messages(
                 removed.messages.iter().map(|m| m.id.as_str()),

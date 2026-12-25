@@ -1,10 +1,9 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::SuggestionKind;
-use crate::theme::radius;
 use crate::theme::{
-    color_mix, ease_crossfade, ease_glide, hover_mix, mix_shadows, reveal, scale_shadows,
-    with_alpha,
+    color_mix, ease_crossfade, ease_glide, hover_mix, mix_shadows, radius, reveal, scale_shadows,
+    typography, with_alpha,
 };
 use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue};
 use crate::ui::app::{CompletionOverrides, ModalKind, ToastAction, UtterApp};
@@ -122,7 +121,7 @@ impl UtterApp {
                     .border_color(theme.border_strong())
                     .bg(theme.surface)
                     .shadow(theme.shadow_lg())
-                    .text_size(px(12.0))
+                    .text_size(typography::SM)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -156,7 +155,7 @@ impl UtterApp {
                                     &theme.shadow_cta_hover(),
                                     hp,
                                 ))
-                                .text_size(px(11.0))
+                                .text_size(typography::CAPTION)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.on_accent)
                                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -240,11 +239,11 @@ impl UtterApp {
         let search_view = ready.then(|| {
             if interactive {
                 self.book_search_input.update(cx, |ti, cx| {
-                    ti.render_styled(theme, window, cx, px(30.0), px(12.0), caret)
+                    ti.render_styled(theme, window, cx, px(30.0), typography::SM, caret)
                         .into_any_element()
                 })
             } else {
-                static_input_preview(&self.book_search_input, px(30.0), px(12.0), theme, cx)
+                static_input_preview(&self.book_search_input, px(30.0), typography::SM, theme, cx)
             }
         });
 
@@ -393,7 +392,7 @@ impl UtterApp {
                                                         div()
                                                             .min_w_0()
                                                             .truncate()
-                                                            .text_size(px(15.0))
+                                                            .text_size(typography::TITLE)
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(theme.fg)
                                                             .child(title),
@@ -403,7 +402,7 @@ impl UtterApp {
                                                             div()
                                                                 .flex_none()
                                                                 .px_2()
-                                                                .py(px(2.0))
+                                                                .py_0p5()
                                                                 .rounded(radius::XS)
                                                                 .when(theme.contrast, |el| {
                                                                     el.border_1().border_color(
@@ -412,7 +411,7 @@ impl UtterApp {
                                                                 })
                                                                 .bg(theme.accent_soft)
                                                                 .font_family(FONT_MONO)
-                                                                .text_size(px(10.0))
+                                                                .text_size(typography::MICRO)
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .text_color(theme.accent_ink)
                                                                 .child(context_label),
@@ -422,7 +421,7 @@ impl UtterApp {
                                             .when(ready, |header| {
                                                 header.child(
                                                     div()
-                                                        .text_size(px(12.0))
+                                                        .text_size(typography::SM)
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.muted)
                                                         .child(text.book_index_meta(
@@ -477,8 +476,8 @@ impl UtterApp {
                                 .items_center()
                                 .gap_2()
                                 .px_5()
-                                .py_3p5()
-                                .text_size(px(12.5))
+                                .py_3()
+                                .text_size(typography::MD)
                                 .text_color(theme.muted)
                                 .child(status)
                                 .when(matches!(readiness, BookReadiness::Failed), |row| {
@@ -596,7 +595,7 @@ impl UtterApp {
                                 .flex_1()
                                 .overflow_y_scroll()
                                 .px_5()
-                                .py_3p5()
+                                .py_3()
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -605,7 +604,7 @@ impl UtterApp {
                                         div()
                                             .py_6()
                                             .text_center()
-                                            .text_size(px(12.5))
+                                            .text_size(typography::MD)
                                             .text_color(theme.muted)
                                             .child(text.book_index_no_matches()),
                                     )
@@ -666,10 +665,12 @@ impl UtterApp {
                                                                         .max_w(px(120.0))
                                                                         .truncate()
                                                                         .px_1p5()
-                                                                        .py(px(1.0))
+                                                                        .py_0p5()
                                                                         .rounded(radius::XS)
                                                                         .bg(theme.accent_soft)
-                                                                        .text_size(px(10.0))
+                                                                        .text_size(
+                                                                            typography::MICRO,
+                                                                        )
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
@@ -683,7 +684,7 @@ impl UtterApp {
                                                                 div()
                                                                     .min_w_0()
                                                                     .truncate()
-                                                                    .text_size(px(12.5))
+                                                                    .text_size(typography::MD)
                                                                     .font_weight(FontWeight::BOLD)
                                                                     .text_color(theme.fg)
                                                                     .child(ch_title),
@@ -692,7 +693,7 @@ impl UtterApp {
                                                                 div()
                                                                     .flex_none()
                                                                     .font_family(FONT_MONO)
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(typography::CAPTION)
                                                                     .text_color(theme.muted)
                                                                     .child(text.page_range(
                                                                         start_p, end_p,
@@ -709,7 +710,7 @@ impl UtterApp {
                                                                     |t| {
                                                                         div()
                                                                         .px_1p5()
-                                                                        .py(px(1.5))
+                                                                        .py_0p5()
                                                                         .rounded(radius::XS)
                                                                         .when(
                                                                             theme.contrast,
@@ -721,7 +722,9 @@ impl UtterApp {
                                                                             },
                                                                         )
                                                                         .bg(theme.bg)
-                                                                        .text_size(px(10.5))
+                                                                        .text_size(
+                                                                            typography::CAPTION,
+                                                                        )
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
@@ -764,7 +767,7 @@ impl UtterApp {
                                                                 &theme.shadow_cta_hover(),
                                                                 study_hp,
                                                             ))
-                                                            .text_size(px(11.0))
+                                                            .text_size(typography::CAPTION)
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(theme.on_accent)
                                                             .when(can_submit, |el| {
@@ -814,7 +817,7 @@ impl UtterApp {
                                                                 theme.surface_2,
                                                                 quiz_hp,
                                                             ))
-                                                            .text_size(px(11.0))
+                                                            .text_size(typography::CAPTION)
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(theme.fg)
                                                             .when(can_submit, |el| {
@@ -910,15 +913,15 @@ impl UtterApp {
                     })
                     .child(
                         div()
-                            .text_size(px(16.0))
+                            .text_size(typography::TITLE)
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.fg)
                             .child(text.import_conflict_title()),
                     )
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .line_height(relative(1.6))
+                            .text_size(typography::MD)
+                            .line_height(typography::LEADING_NORMAL)
                             .text_color(theme.muted)
                             .child(description),
                     )
@@ -939,7 +942,7 @@ impl UtterApp {
                                     .when(theme.contrast, |el| {
                                         el.border(px(1.5)).border_color(theme.line)
                                     })
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(hover_mix(theme.muted, theme.fg, hp_cancel))
                                     .bg(hover_mix(theme.surface, theme.surface_2, hp_cancel))
@@ -966,7 +969,7 @@ impl UtterApp {
                                     .when(theme.contrast, |el| {
                                         el.border(px(1.5)).border_color(theme.line_strong)
                                     })
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .bg(hover_mix(theme.bg, theme.surface_2, hp_keep))
@@ -985,14 +988,14 @@ impl UtterApp {
                                 div()
                                     .id("import-modal-replace")
                                     .cursor_pointer()
-                                    .px_3p5()
+                                    .px_4()
                                     .py_1p5()
                                     .rounded(radius::MD)
                                     .when(theme.contrast, |el| {
                                         el.border(px(1.5)).border_color(theme.violet)
                                     })
                                     .bg(hover_mix(theme.accent, theme.accent_hover, hp_replace))
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.on_accent)
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1078,7 +1081,7 @@ impl UtterApp {
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
                     .flex_col()
-                    .gap_3p5()
+                    .gap_4()
                     .when(interactive, |el| {
                         el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     })
@@ -1125,14 +1128,14 @@ impl UtterApp {
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(10.0))
+                                                    .text_size(typography::MICRO)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme.accent_ink)
                                                     .child(eyebrow),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(15.0))
+                                                    .text_size(typography::TITLE)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme.fg)
                                                     .child(formatted.title),
@@ -1174,8 +1177,8 @@ impl UtterApp {
                     )
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .line_height(relative(1.6))
+                            .text_size(typography::MD)
+                            .line_height(typography::LEADING_NORMAL)
                             .text_color(theme.muted)
                             .child(formatted.description),
                     )
@@ -1191,7 +1194,7 @@ impl UtterApp {
                                 })
                                 .bg(theme.bg)
                                 .font_family(FONT_MONO)
-                                .text_size(px(11.0))
+                                .text_size(typography::CAPTION)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.fg)
                                 .child(abl_model.clone()),
@@ -1199,7 +1202,7 @@ impl UtterApp {
                     })
                     .child(
                         div()
-                            .pt_3p5()
+                            .pt_3()
                             .when(theme.contrast, |el| {
                                 el.border_t(px(1.5)).border_color(theme.line)
                             })
@@ -1222,7 +1225,7 @@ impl UtterApp {
                                             hp_dismiss,
                                         ))
                                     })
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(hover_mix(theme.muted, theme.fg, hp_dismiss))
                                     .bg(hover_mix(
@@ -1258,7 +1261,7 @@ impl UtterApp {
                                         ))
                                     })
                                     .bg(hover_mix(theme.bg, theme.surface_2, hp_once))
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1276,7 +1279,7 @@ impl UtterApp {
                                 div()
                                     .id("sug-modal-primary")
                                     .cursor_pointer()
-                                    .px_3p5()
+                                    .px_4()
                                     .py_1p5()
                                     .rounded(radius::MD)
                                     .when(theme.contrast, |el| {
@@ -1289,7 +1292,7 @@ impl UtterApp {
                                         hp_primary,
                                     ))
                                     .active(|s| s.shadow(theme.shadow_cta_active()))
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.on_accent)
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1424,7 +1427,7 @@ impl UtterApp {
                     .left(px(col as f32 * COL_W))
                     .top_0()
                     .font_family(FONT_MONO)
-                    .text_size(px(10.5))
+                    .text_size(typography::MICRO)
                     .text_color(theme.muted)
                     .child(label),
             );
@@ -1438,7 +1441,7 @@ impl UtterApp {
                     .flex()
                     .items_center()
                     .font_family(FONT_MONO)
-                    .text_size(px(10.5))
+                    .text_size(typography::MICRO)
                     .text_color(theme.muted)
                     .child(label),
             );
@@ -1530,7 +1533,7 @@ impl UtterApp {
                                 .w(px(76.0))
                                 .flex_none()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.0))
+                                .text_size(typography::SM)
                                 .text_color(theme.muted)
                                 .child(w.label),
                         )
@@ -1550,7 +1553,7 @@ impl UtterApp {
                                 .items_center()
                                 .gap_2()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.0))
+                                .text_size(typography::SM)
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -1607,7 +1610,7 @@ impl UtterApp {
                                 .w(px(76.0))
                                 .flex_none()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.0))
+                                .text_size(typography::SM)
                                 .text_color(theme.muted)
                                 .child(label),
                         )
@@ -1627,7 +1630,7 @@ impl UtterApp {
                                 .items_center()
                                 .gap_2()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.0))
+                                .text_size(typography::SM)
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -1699,7 +1702,7 @@ impl UtterApp {
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(13.5))
+                                            .text_size(typography::TITLE)
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme.accent_ink)
                                             .child(text.usage_modal_title()),
@@ -1707,7 +1710,7 @@ impl UtterApp {
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.5))
+                                            .text_size(typography::CAPTION)
                                             .text_color(theme.muted)
                                             .child(checked_line),
                                     ),
@@ -1735,7 +1738,7 @@ impl UtterApp {
                                             ))
                                             .bg(hover_mix(theme.bg, theme.surface_2, hp_refresh))
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
+                                            .text_size(typography::CAPTION)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.fg)
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1827,7 +1830,7 @@ impl UtterApp {
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(12.5))
+                                                    .text_size(typography::MD)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme.fg)
                                                     .child(provider_label),
@@ -1836,11 +1839,11 @@ impl UtterApp {
                                                 el.child(
                                                     div()
                                                         .px_1p5()
-                                                        .py(px(1.0))
+                                                        .py_0p5()
                                                         .rounded(radius::XS)
                                                         .bg(theme.accent_soft)
                                                         .font_family(FONT_MONO)
-                                                        .text_size(px(9.5))
+                                                        .text_size(typography::MICRO)
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(theme.accent_ink)
                                                         .child(badge),
@@ -1856,7 +1859,7 @@ impl UtterApp {
                                                 .items_center()
                                                 .gap_1()
                                                 .px_2()
-                                                .py(px(2.0))
+                                                .py_0p5()
                                                 .rounded(radius::SM)
                                                 .bg(hover_mix(
                                                     gpui::rgba(0x00000000),
@@ -1864,7 +1867,7 @@ impl UtterApp {
                                                     hp_chatgpt_link,
                                                 ))
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(10.5))
+                                                .text_size(typography::CAPTION)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.accent_ink)
                                                 .on_hover(cx.listener(
@@ -1903,7 +1906,7 @@ impl UtterApp {
                                         .pl_5()
                                         .pt_0p5()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(10.5))
+                                        .text_size(typography::CAPTION)
                                         .text_color(theme.muted)
                                         .child(usage_error.unwrap_or_else(|| {
                                             text.usage_quota_unavailable().to_string()
@@ -1931,7 +1934,7 @@ impl UtterApp {
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(13.0))
+                                                    .text_size(typography::MD)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme.accent_ink)
                                                     .child(text.usage_activity_heading()),
@@ -1939,7 +1942,7 @@ impl UtterApp {
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(12.0))
+                                                    .text_size(typography::SM)
                                                     .text_color(theme.muted)
                                                     .child(activity_meta),
                                             ),
@@ -1948,7 +1951,7 @@ impl UtterApp {
                                         el.child(
                                             div()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(11.0))
+                                                .text_size(typography::CAPTION)
                                                 .text_color(theme.muted)
                                                 .child(badge),
                                         )
@@ -1985,7 +1988,7 @@ impl UtterApp {
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(11.0))
+                                                    .text_size(typography::CAPTION)
                                                     .text_color(theme.muted)
                                                     .child(hovered_detail.unwrap_or_default()),
                                             )
@@ -1995,7 +1998,7 @@ impl UtterApp {
                                                     .items_center()
                                                     .gap_1()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(10.0))
+                                                    .text_size(typography::MICRO)
                                                     .text_color(theme.muted)
                                                     .child(text.usage_legend_less())
                                                     .child(

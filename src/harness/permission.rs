@@ -68,7 +68,7 @@ pub enum PathResolution {
     Invalid,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PermissionEngine {
     /// Canonicalized trusted folders.
     roots: Vec<PathBuf>,

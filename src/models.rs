@@ -137,7 +137,9 @@ pub struct ResponseSuggestion {
 }
 
 /// Unknown display metadata must never make a saved conversation unreadable.
-fn deserialize_display_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn deserialize_display_metadata<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: DeserializeOwned,
@@ -266,6 +268,7 @@ pub struct ActivityUsageEvent {
 /// full messages and attachments remain on disk.
 #[derive(Debug, Clone, Default)]
 pub struct UnloadedConversationMeta {
+    pub paused_goal: bool,
     pub reported_tokens: Option<u64>,
     pub activity_events: Vec<ActivityUsageEvent>,
 }
@@ -290,6 +293,10 @@ impl UnloadedConversationMeta {
                 .map(|p| (p.model.as_str(), p.usage.as_ref())),
         );
         Self {
+            paused_goal: conv
+                .goal
+                .as_ref()
+                .is_some_and(|g| g.status == crate::goal::Status::Paused),
             reported_tokens,
             activity_events,
         }
@@ -395,6 +402,11 @@ pub struct Settings {
     /// Local welcome screen only; never part of model instructions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub greeting_name: String,
+    #[serde(default)]
+    pub time_of_day_greeting: bool,
+    /// Local shortcuts, most recently used workspace first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_workspace_chats: Vec<(std::path::PathBuf, String)>,
     #[serde(default)]
     pub abliterated: bool,
 
@@ -565,6 +577,8 @@ impl Default for Settings {
             temperature: 0.7,
             system_prompt: String::new(),
             greeting_name: String::new(),
+            time_of_day_greeting: false,
+            recent_workspace_chats: Vec::new(),
             abliterated: false,
             provider_mode: None,
             chatgpt_host_id: String::new(),
