@@ -2,32 +2,34 @@
 
 Read before changing layout, typography, color, icons or motion. For GPUI event handling, layering and frame scheduling, see [Frontend](docs/FRONTEND.md).
 
-Keep the workspace quiet and precise. Use space and type weight to group content, surface contrast to separate it and directional shadows to show depth. With Contrast off (the default), draw no border strokes, outlines, rings or hairline dividers on any element. Reserve strong contrast for reading, focus and the next action. No decorative gradients, neon halos, glossy blur or multicolor status badges.
+Keep the workspace quiet and precise. Use space and type weight to group content, subtle hairlines and surface contrast to separate it, and directional shadows to show depth. In **Default** contrast, framed surfaces, cards, inputs, modals, and dividers use quiet `1 px` hairlines (`UtterTheme::hairline`); **Strong** contrast steps up edge weight (`1.5 px`), brightens secondary text, strengthens elevated controls, and adds accent focus rings. Reserve strong contrast for reading, focus and the next action. No decorative gradients, neon halos, glossy blur or multicolor status badges.
 
 ## Color tokens
 
-Use `UtterTheme` from [theme.rs](src/theme.rs), not hex literals in views. The four anchors are **Blurple** `#635bff` for action, focus and selection; **Violet** `#533afd` for hover and emphasis; **Navy** `#0a2540` for ink, depth and dark backgrounds; **Cloud** `#f6f9fc` for light backgrounds, highlights and dark-mode ink.
+Use `UtterTheme` from [theme.rs](src/theme.rs), not hex literals in views. The classic Utter palettes anchor on **Blurple** `#635bff`, **Violet** `#533afd`, **Navy** `#0a2540`, and **Cloud** `#f6f9fc`. **Cursor** adds a matte obsidian dark palette (`#101010` background, `#ffffff` foreground, `#ffc799` warm peach accent). Always paint text and icons sitting on solid `accent` fills with `on_accent` (`#f6f9fc` on Blurple, `#101010` on Cursor peach) rather than hardcoding white.
 
-`Auto` follows system appearance. Midnight is a deeper Navy, not neutral black. These are the resolved token values (hex):
+`Auto` follows system appearance. Midnight is a deeper Navy, and Cursor is neutral obsidian black. These are the resolved Default-contrast token values (hex):
 
-| Token | Light | Dark | Midnight |
-|---|---|---|---|
-| `bg` | `f6f9fc` | `0a2540` | `05121f` |
-| `sidebar` | `edf2f7` | `071c31` | `030d18` |
-| `surface` | `fafcfe` | `102f4d` | `0a1c30` |
-| `surface_2` | `e4ebf3` | `183a5c` | `122741` |
-| `line` | `c7d3e0` | `284c6e` | `1d3a57` |
-| `line_strong` | `9fb1c4` | `41688d` | `33526f` |
-| `fg` | `0a2540` | `f6f9fc` | `f6f9fc` |
-| `muted` | `465d75` | `9eb3c8` | `8da3ba` |
-| `accent` | `635bff` | `635bff` | `635bff` |
-| `accent_hover` | `533afd` | `533afd` | `533afd` |
-| `accent_ink`, `danger` | `533afd` | `b2aeff` | `b2aeff` |
-| `accent_soft` | `e6e6fe` | `1b316a` | `14224e` |
-| `code_bg` | `edf2f7` | `071b30` | `020a14` |
-| `code_head` | `e2e9f2` | `0d2945` | `081a2e` |
+| Token | Light | Dark | Midnight | Cursor |
+|---|---|---|---|---|
+| `bg` | `f6f9fc` | `0a2540` | `05121f` | `101010` |
+| `sidebar` | `edf2f7` | `071c31` | `030d18` | `171717` |
+| `surface` | `fafcfe` | `102f4d` | `0a1c30` | `1b1b1b` |
+| `surface_2` | `e4ebf3` | `183a5c` | `122741` | `282828` |
+| `card_bg` | `fafcfe` | `102f4d` | `0a1c30` | `101010` |
+| `line` | `c7d3e0` | `284c6e` | `1d3a57` | `272727` |
+| `line_strong` | `9fb1c4` | `41688d` | `33526f` | `3f3f3f` |
+| `fg` | `0a2540` | `f6f9fc` | `f6f9fc` | `ffffff` |
+| `muted` | `465d75` | `9eb3c8` | `8da3ba` | `969696` |
+| `accent` | `635bff` | `635bff` | `635bff` | `ffc799` |
+| `accent_hover` | `533afd` | `533afd` | `533afd` | `ffd6b3` |
+| `on_accent` | `f6f9fc` | `f6f9fc` | `f6f9fc` | `101010` |
+| `accent_ink`, `danger` | `533afd` | `b2aeff` | `b2aeff` | `ffc799` |
+| `accent_soft` | `e6e6fe` | `1b316a` | `14224e` | `281f17` |
+| `code_bg` | `edf2f7` | `071b30` | `020a14` | `0b0b0b` |
+| `code_head` | `e2e9f2` | `0d2945` | `081a2e` | `161616` |
 
-Even destructive controls stay in the accent family. Only [syntax](src/ui/syntax.rs) and unified diffs (`diff_add()` / `diff_del()` on `UtterTheme`) may use muted semantic tints. Blend shadows (in premultiplied RGBA), canvas colors and syntax continuously with `dark_factor` (Light 0, Dark and Midnight 1); never switch rendering on `is_dark()`. Use `with_alpha` for opacity and premultiplied mixes for fades, especially to transparent. `color_mix(a, b, t)` weights **a** by `t`; `hover_mix(from, to, t)` weights **to**.
+Even destructive controls stay in the accent family. Only [syntax](src/ui/syntax.rs) and unified diffs (`diff_add()` / `diff_del()` on `UtterTheme`) may use muted semantic tints. Blend shadows (in premultiplied RGBA), canvas colors and syntax continuously with `dark_factor` (Light 0; Dark, Midnight and Cursor 1); never switch rendering on `is_dark()`. Use `with_alpha` for opacity and premultiplied mixes for fades, especially to transparent. `color_mix(a, b, t)` weights **a** by `t`; `hover_mix(from, to, t)` weights **to**.
 
 ## Type and marks
 
@@ -41,11 +43,11 @@ Use the [bundled fonts and artwork](src/assets.rs), including for Cyrillic. `FON
 
 The frameless titlebar is 38 px high and hosts the "Utter Harness" mark, folder tabs (when open) and window controls. Allow 280 px for the expanded sidebar and 56 px for the header directly beneath the titlebar. Align reading and composer columns at a maximum of 768 px. Let wide Markdown tables scroll horizontally.
 
-Use 4–5 px corners for chips, keycaps and close buttons; 6–7 px for controls, cards and popovers; 8–9 px for tabs and emblems. Reserve `rounded_full` for details like dots and inset accent bars.
+Use 4–5 px corners for chips, keycaps and close buttons; 6–8 px for controls and popovers; 10–12 px for grouped settings cards, the composer, and modal dialogs. Reserve `rounded_full` for pill capsules, circular send/stop controls, dots, and inset accent bars.
 
-Separate surfaces by fill (`bg`, `surface`, `surface_2`, `code_bg`) and elevation: `shadow_sm`, `shadow_md` or `shadow_lg`, with the subtle top sheen and Navy drop. Use the dedicated CTA and pill variants for their states. Show hover, selection and open state through the fill, and focus with `focus_fill`, which tints the resting fill toward `accent_soft`.
+Separate surfaces by fill (`bg`, `surface`, `surface_2`, `card_bg`, `code_bg`), structural hairlines (`hairline()`), and elevation (`shadow_sm`, `shadow_md`, `shadow_lg`). Use the dedicated CTA and pill variants for their states. Show hover, selection and open state through fill and border weight, and focus with `focus_fill`, which tints the resting fill toward `accent_soft` in Default contrast.
 
-**Settings → Contrast** (`UtterTheme::contrast`) adds edges back. Gate every stroke on it: 1.5 px `line` or `line_strong` edges, accent for focused inputs, and `shadow_composer_focus` for a crisp 1 px accent ring on medium elevation. With Contrast on, `focus_fill` keeps the resting fill and the edge carries focus. The main stage border (`stage_border`) and the stroked active folder tab share device-pixel snapping.
+**Settings → Appearance → Contrast** (`Default` vs `Strong`, `UtterTheme::with_contrast`) scales border weight (`1.0 px` → `1.5 px`), strengthens `hairline()` / `line` / `line_strong`, lifts `muted` ink closer to `fg`, increases `surface_2` control separation, and adds `shadow_composer_focus` for a crisp 1 px accent ring on medium elevation. In Strong contrast, `focus_fill` keeps the resting fill and the edge carries focus. The main stage border (`stage_border`) and the stroked active folder tab share device-pixel snapping in both Default and Strong modes.
 
 ## Motion language
 

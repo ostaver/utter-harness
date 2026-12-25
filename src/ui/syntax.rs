@@ -586,7 +586,7 @@ fn color_for(kind: TokenKind, theme: UtterTheme) -> (Hsla, FontWeight, FontStyle
     match kind {
         TokenKind::Plain => (theme.fg.into(), FontWeight::NORMAL, FontStyle::Normal),
         TokenKind::Keyword => (
-            color_mix(rgb(0x9b95ff), theme.accent_ink, df).into(),
+            theme.accent_ink.into(),
             FontWeight::SEMIBOLD,
             FontStyle::Normal,
         ),
@@ -617,7 +617,7 @@ fn color_for(kind: TokenKind, theme: UtterTheme) -> (Hsla, FontWeight, FontStyle
             FontStyle::Normal,
         ),
         TokenKind::Punct => (
-            color_mix(rgb(0x8fa8c2), rgb(0x5b7086), df).into(),
+            color_mix(theme.fg, theme.muted, 0.32).into(),
             FontWeight::NORMAL,
             FontStyle::Normal,
         ),

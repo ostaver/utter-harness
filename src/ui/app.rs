@@ -417,6 +417,20 @@ fn apply_message_edit(
 /// suffix. Returns `(tokens, has_measured_usage)`: when `has_measured_usage` is
 /// false, callers add the current baseline system prompt + tool schema estimate
 /// so fresh chats do not display a misleading `0%`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    pub total: usize,
+    pub instructions_and_tools: usize,
+    pub conversation: usize,
+    pub limit: Option<u64>,
+}
+
+fn split_context_tokens(total: usize, baseline: usize) -> (usize, usize) {
+    let instructions_and_tools = baseline.min(total);
+    let conversation = total.saturating_sub(instructions_and_tools);
+    (instructions_and_tools, conversation)
+}
+
 fn context_tokens(chat: &Conversation, skip: Option<&str>, replace: Option<&str>) -> (usize, bool) {
     let mut chars = 0usize;
     for msg in chat.messages.iter().rev() {
@@ -485,6 +499,9 @@ pub struct UtterApp {
     pub active_id: Option<String>,
     pub settings: Settings,
     pub theme_mode: ThemeMode,
+    /// Most recently chosen explicit dark theme (`Dark`, `Midnight`, or `Cursor`)
+    /// so the Appearance Light/Dark switch and sidebar toggle restore it.
+    pub last_dark_theme: ThemeMode,
     pub synced_titlebar_theme: Option<ThemeLook>,
     /// Cached OS light/dark appearance; drives `ThemeMode::Auto` resolution.
     pub system_dark: bool,
@@ -524,7 +541,6 @@ pub struct UtterApp {
     pub(super) tab_motion: super::tabs::TabMotion,
     pub dna_helix: Entity<DnaHelixView>,
     pub dna_pulse_seq: u64,
-    pub(super) prev_reasoning_effort: Option<String>,
     pub(super) slash_tab_consumed: bool,
     pub star_border: StarBorderState,
     /// Animated phase age, independent of the status pill's real elapsed counter.
@@ -594,6 +610,7 @@ pub struct UtterApp {
     pub settings_open: bool,
     pub settings_ui: SettingsUiState,
     pub model_dropdown_open: bool,
+    pub theme_dropdown_open: bool,
     pub details_open: bool,
     pub book_index_open: bool,
     pub usage_open: bool,
@@ -971,6 +988,7 @@ impl UtterApp {
                     this.settings_search_query = val.clone();
                     if !val.trim().is_empty() {
                         this.model_dropdown_open = false;
+                        this.theme_dropdown_open = false;
                         this.settings_ui.cancel_reset();
                     }
                     cx.notify();
@@ -1225,7 +1243,16 @@ impl UtterApp {
 
         let motion = persisted.settings.motion;
         let tab_motion = super::tabs::TabMotion::new(&open_tabs, false, active_id.as_deref());
-        let initial_theme = UtterTheme::for_mode(persisted.theme.resolve(system_dark));
+        let initial_theme = UtterTheme::for_mode(persisted.theme.resolve(system_dark))
+            .with_contrast(persisted.settings.contrast);
+        let last_dark_theme = persisted
+            .last_dark_theme
+            .filter(|m| m.is_dark_preset())
+            .unwrap_or(if persisted.theme.is_dark_preset() {
+                persisted.theme
+            } else {
+                ThemeMode::Dark
+            });
         let dna_helix = cx.new(|_| DnaHelixView::new(initial_theme, motion));
         let mut app = Self {
             rt,
@@ -1241,6 +1268,7 @@ impl UtterApp {
             active_id,
             settings: persisted.settings,
             theme_mode: persisted.theme,
+            last_dark_theme,
             synced_titlebar_theme: Some(persisted.theme.resolve(system_dark)),
             system_dark,
             sidebar_collapsed: persisted.sidebar_collapsed,
@@ -1266,7 +1294,6 @@ impl UtterApp {
             tab_motion,
             dna_helix,
             dna_pulse_seq: 0,
-            prev_reasoning_effort: None,
             slash_tab_consumed: false,
             star_border: StarBorderState::new(),
             pill_phase: None,
@@ -1292,7 +1319,7 @@ impl UtterApp {
             expanded_groups: HashSet::new(),
             done_pill_state: None,
             hovers,
-            theme_from: UtterTheme::for_mode(persisted.theme.resolve(system_dark)),
+            theme_from: initial_theme,
             theme_anim: 1.0,
             theme_blend: None,
             models: Vec::new(),
@@ -1322,6 +1349,7 @@ impl UtterApp {
             settings_open: false,
             settings_ui: SettingsUiState::default(),
             model_dropdown_open: false,
+            theme_dropdown_open: false,
             details_open: false,
             book_index_open: false,
             usage_open: false,
@@ -1379,11 +1407,7 @@ impl UtterApp {
             intro: (!persisted.intro_seen).then(|| IntroState::new(now, motion)),
         };
 
-        app.composer_motion.settle(
-            false,
-            app.settings.reasoning_effort == "max",
-            app.settings.abliterated,
-        );
+        app.composer_motion.settle(false);
         if app.intro.is_some() {
             // Intro navigation (Enter / arrows / Esc) is handled by the root key listener
             window.focus(&app.root_focus, cx);
@@ -1443,27 +1467,28 @@ impl UtterApp {
         if decor_live && body_visible && star_live {
             self.star_border.tick(dt);
         }
+        self.hovers.update(cx, |h, _| h.tick(dt, motion));
+        let mut transitioning = motion.approach(Theme, &mut self.theme_anim, true, dt);
+        self.theme_blend = transitioning.then(|| {
+            blend_themes(
+                self.theme_from,
+                UtterTheme::for_mode(self.theme_look()).with_contrast(self.settings.contrast),
+                ease_crossfade(self.theme_anim),
+            )
+        });
         let current_theme = self.theme();
         let pulse_seq = self.dna_pulse_seq;
-        self.dna_helix.update(cx, |helix, _| {
-            helix.sync(
+        self.dna_helix.update(cx, |helix, cx| {
+            if helix.sync(
                 current_theme,
                 motion,
                 streaming,
                 helix_visible && body_visible,
                 decor_live,
                 pulse_seq,
-            );
-        });
-
-        self.hovers.update(cx, |h, _| h.tick(dt, motion));
-        let mut transitioning = motion.approach(Theme, &mut self.theme_anim, true, dt);
-        self.theme_blend = transitioning.then(|| {
-            blend_themes(
-                self.theme_from,
-                UtterTheme::for_mode(self.theme_look()),
-                ease_crossfade(self.theme_anim),
-            )
+            ) {
+                cx.notify();
+            }
         });
         transitioning |= self.advance_tail_glide(now);
         let tip_target = self.hovered_pill.is_some();
@@ -1542,14 +1567,10 @@ impl UtterApp {
 
         let settings_animating = self.advance_settings_motion(window, dt, now, cx);
         let slash_animating = self.slash_palette.advance(now, motion);
-        let composer_animating = self.composer_motion.advance(
-            motion,
-            now,
-            dt,
-            self.slash_palette.is_open(),
-            self.settings.reasoning_effort == "max",
-            self.settings.abliterated,
-        ) || slash_animating;
+        let composer_animating =
+            self.composer_motion
+                .advance(motion, now, dt, self.slash_palette.is_open())
+                || slash_animating;
         let chrome_animating = self.advance_chrome_selection(now);
         let tabs_animating = self.advance_tab_motion(now);
         let header_animating = self.popover_exit.is_some()
@@ -1756,11 +1777,7 @@ impl UtterApp {
             self.new_tab_pending,
             self.active_id.as_deref(),
         );
-        self.composer_motion.settle(
-            self.slash_palette.is_open(),
-            self.settings.reasoning_effort == "max",
-            self.settings.abliterated,
-        );
+        self.composer_motion.settle(self.slash_palette.is_open());
         self.snap_intro_motion();
         self.message_appeared_at.clear();
         self.reply_reveal = None;
@@ -2026,11 +2043,9 @@ impl UtterApp {
     }
 
     pub fn theme(&self) -> UtterTheme {
-        let mut theme = self
-            .theme_blend
-            .unwrap_or_else(|| UtterTheme::for_mode(self.theme_look()));
-        theme.contrast = self.settings.contrast;
-        theme
+        self.theme_blend.unwrap_or_else(|| {
+            UtterTheme::for_mode(self.theme_look()).with_contrast(self.settings.contrast)
+        })
     }
 
     fn retarget_theme(&mut self) {
@@ -2058,6 +2073,7 @@ impl UtterApp {
             sidebar_collapsed: self.sidebar_collapsed,
             intro_seen: self.intro_seen,
             open_tabs: self.open_tabs.clone(),
+            last_dark_theme: Some(self.last_dark_theme),
         };
         crate::storage::save_state_ordered(state);
     }
@@ -2338,6 +2354,25 @@ impl UtterApp {
         };
         self.context_estimate = Some((self.chats_rev, slot, baseline, tokens));
         tokens
+    }
+
+    pub fn context_breakdown(&mut self) -> ContextBreakdown {
+        let active_skill = self
+            .active_id
+            .as_deref()
+            .and_then(|id| self.chats.iter().find(|c| c.id == id))
+            .and_then(|c| c.skill)
+            .or(self.pending_skill);
+        let baseline = self.estimate_baseline_system_tokens(active_skill);
+        let total = self.estimate_chat_tokens();
+        let limit = self.effective_context_window();
+        let (instructions_and_tools, conversation) = split_context_tokens(total, baseline);
+        ContextBreakdown {
+            total,
+            instructions_and_tools,
+            conversation,
+            limit,
+        }
     }
 
     pub fn show_toast(
@@ -2645,7 +2680,12 @@ impl UtterApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.retarget_theme();
-        self.theme_mode = self.theme_mode.quick_toggle(self.system_dark);
+        let next = self.theme_mode.quick_toggle(self.system_dark);
+        self.theme_mode = if next == ThemeMode::Dark && self.last_dark_theme.is_dark_preset() {
+            self.last_dark_theme
+        } else {
+            next
+        };
         self.persist();
         cx.notify();
     }
@@ -2653,7 +2693,14 @@ impl UtterApp {
     /// Explicit theme selection (settings control, intro wizard). Crossfades
     /// from the currently resolved look.
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        let dark_changed = mode.is_dark_preset() && self.last_dark_theme != mode;
+        if mode.is_dark_preset() {
+            self.last_dark_theme = mode;
+        }
         if self.theme_mode == mode {
+            if dark_changed {
+                self.persist();
+            }
             return;
         }
         if self.theme_look() != mode.resolve(self.system_dark) {
@@ -2678,6 +2725,7 @@ impl UtterApp {
         if self.settings.contrast == on {
             return;
         }
+        self.retarget_theme();
         self.settings.contrast = on;
         self.persist();
         cx.notify();
@@ -2729,6 +2777,9 @@ impl UtterApp {
         let previous_language = self.settings.language;
         let previous_harness_enabled = self.settings.harness_enabled;
         let previous_temp = self.settings.temperature as f32;
+        if self.settings.contrast != Settings::default().contrast {
+            self.retarget_theme();
+        }
         let api_key = self.settings.api_key.clone();
         let api_base = self.settings.api_base_url.clone();
         let abl_key = self.settings.abl_api_key.clone();
@@ -3269,6 +3320,7 @@ impl UtterApp {
             && !self.slash_palette.is_open()
             && !self.prediction_ui.is_open()
             && !self.model_dropdown_open
+            && !self.theme_dropdown_open
             && !self.details_open
             && !self.thread_find_open
             && self.renaming_chat_id.is_none()
@@ -3451,17 +3503,19 @@ impl UtterApp {
                 let arg = args.trim().to_ascii_lowercase();
                 let next = match arg.as_str() {
                     "" => {
-                        // No argument: cycle through the four modes.
+                        // No argument: cycle through the five modes.
                         match self.theme_mode {
                             ThemeMode::Light => ThemeMode::Dark,
                             ThemeMode::Dark => ThemeMode::Midnight,
-                            ThemeMode::Midnight => ThemeMode::Auto,
+                            ThemeMode::Midnight => ThemeMode::Cursor,
+                            ThemeMode::Cursor => ThemeMode::Auto,
                             ThemeMode::Auto => ThemeMode::Light,
                         }
                     }
                     "light" => ThemeMode::Light,
                     "dark" => ThemeMode::Dark,
                     "midnight" => ThemeMode::Midnight,
+                    "cursor" => ThemeMode::Cursor,
                     "auto" => ThemeMode::Auto,
                     _ => {
                         let msg = self.settings.language.command_theme_desc().to_string();
@@ -3474,6 +3528,7 @@ impl UtterApp {
                     ThemeMode::Light => lang.theme_light(),
                     ThemeMode::Dark => lang.theme_dark(),
                     ThemeMode::Midnight => lang.theme_midnight(),
+                    ThemeMode::Cursor => lang.theme_cursor(),
                     ThemeMode::Auto => lang.theme_auto(),
                 };
                 self.set_theme_mode(next, cx);
@@ -4063,6 +4118,7 @@ impl UtterApp {
         self.settings_ui
             .select_tab_animated(tab, Instant::now(), self.settings.motion);
         self.model_dropdown_open = false;
+        self.theme_dropdown_open = false;
         self.pending_settings_search_focus = false;
         self.pending_settings_focus = true;
         if tab == SettingsTab::Usage && self.usage_checked_instant.is_none() && !self.usage_checking
@@ -4093,6 +4149,7 @@ impl UtterApp {
         });
         self.details_open = false;
         self.model_dropdown_open = false;
+        self.theme_dropdown_open = false;
         self.prediction_ui.close();
         self.close_slash_palette();
         self.pending_settings_search_focus = false;
@@ -4111,6 +4168,7 @@ impl UtterApp {
         let was_open = self.settings_open;
         self.settings_open = false;
         self.model_dropdown_open = false;
+        self.theme_dropdown_open = false;
         self.temp_slider_dragging = false;
         self.pending_settings_focus = false;
         self.pending_settings_search_focus = false;
@@ -4131,6 +4189,7 @@ impl UtterApp {
     pub fn close_settings_silent(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.model_dropdown_open = false;
+        self.theme_dropdown_open = false;
         self.temp_slider_dragging = false;
         self.pending_settings_focus = false;
         self.pending_settings_search_focus = false;
@@ -4169,6 +4228,7 @@ impl UtterApp {
         self.close_settings_silent(cx);
         self.details_open = false;
         self.model_dropdown_open = false;
+        self.theme_dropdown_open = false;
         self.usage_open = true;
         self.usage_hovered_day = None;
         let now = Instant::now();
@@ -4389,13 +4449,14 @@ impl UtterApp {
             self.close_slash_palette();
         } else {
             match dismiss_step_with_search(
-                self.model_dropdown_open,
+                self.model_dropdown_open || self.theme_dropdown_open,
                 self.settings_ui.confirm_reset,
                 !self.settings_search_query.trim().is_empty(),
                 self.settings_open,
             ) {
                 SettingsDismissStep::CloseModelDropdown => {
                     self.model_dropdown_open = false;
+                    self.theme_dropdown_open = false;
                 }
                 SettingsDismissStep::CancelResetConfirm => {
                     self.settings_ui.cancel_reset();
@@ -4528,6 +4589,7 @@ impl UtterApp {
             }
             if self.settings_open && norm_key.as_ref() == "f" {
                 self.model_dropdown_open = false;
+                self.theme_dropdown_open = false;
                 self.settings_ui.cancel_reset();
                 self.settings_search_input
                     .update(cx, |ti, _| ti.buffer.select_all());
@@ -4543,6 +4605,7 @@ impl UtterApp {
             && !ks.modifiers.alt
             && !ks.modifiers.shift
             && !self.model_dropdown_open
+            && !self.theme_dropdown_open
             && self.settings_search_query.trim().is_empty()
             && !self.any_text_input_focused(window, cx)
         {
@@ -4712,7 +4775,7 @@ impl Render for UtterApp {
                         .child({
                             let stage_tl = self.tab_motion.stage_tl_radius_with_sidebar(sb_eased);
                             let stage_r = super::tabs::STAGE_RADIUS;
-                            let stage_b = super::tabs::stage_border(theme.contrast);
+                            let stage_b = super::tabs::stage_border(theme.contrast_factor);
                             div()
                                 .flex()
                                 .flex_1()
@@ -4731,7 +4794,7 @@ impl Render for UtterApp {
                                         .rounded_tr(px(stage_r))
                                         .rounded_b(px(stage_r))
                                         .when(stage_b > 0.0, |el| {
-                                            el.border(px(stage_b)).border_color(theme.line)
+                                            el.border(px(stage_b)).border_color(theme.hairline())
                                         })
                                         .bg(theme.bg)
                                         .shadow(theme.shadow_md())
@@ -4850,6 +4913,7 @@ impl Drop for UtterApp {
             sidebar_collapsed: self.sidebar_collapsed,
             intro_seen: self.intro_seen,
             open_tabs: self.open_tabs.clone(),
+            last_dark_theme: Some(self.last_dark_theme),
         };
         if let Err(error) = crate::storage::save_state_now(&state) {
             // Native dialogs belong to main, after the GPUI event loop and
@@ -4910,6 +4974,13 @@ mod selection_tests {
 
         let empty = self::chat("empty");
         assert_eq!(super::context_tokens(&empty, None, None), (0, false));
+    }
+
+    #[test]
+    fn context_breakdown_clamps_baseline_and_sums_to_total() {
+        assert_eq!(super::split_context_tokens(1_200, 300), (300, 900));
+        assert_eq!(super::split_context_tokens(200, 500), (200, 0));
+        assert_eq!(super::split_context_tokens(0, 400), (0, 0));
     }
 
     #[test]

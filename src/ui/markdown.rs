@@ -1805,9 +1805,8 @@ pub(super) fn render_markdown<C: AppContext>(
                     .pr(px(10.0))
                     .py(px(7.0))
                     .bg(theme.code_head)
-                    .when(theme.contrast, |el| {
-                        el.border_b(px(1.5)).border_color(theme.line)
-                    })
+                    .border_b(px(theme.border_width()))
+                    .border_color(theme.hairline())
                     .child(
                         div()
                             .font_family(FONT_MONO)
@@ -1850,9 +1849,8 @@ pub(super) fn render_markdown<C: AppContext>(
                     .flex_col()
                     .w_full()
                     .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line)
-                    })
+                    .border(px(theme.border_width()))
+                    .border_color(theme.hairline())
                     .bg(theme.code_bg)
                     .shadow(theme.shadow_sm())
                     .overflow_hidden()

@@ -19,12 +19,13 @@ pub(super) const STAGE_RADIUS: f32 = 18.0;
 /// Index of the flush-left folder tab aligned with the main stage's left edge.
 pub(super) const LEFTMOST_TAB: usize = 0;
 
-/// Outer border thickness shared by the main stage and active folder tab in contrast mode.
+/// Outer border thickness shared by the main stage and active folder tab in Strong contrast.
 pub(super) const STAGE_BORDER: f32 = 1.5;
 
-/// Stage / active folder tab border width: `STAGE_BORDER` with contrast on, none otherwise.
-pub(super) fn stage_border(contrast: bool) -> f32 {
-    if contrast { STAGE_BORDER } else { 0.0 }
+/// Stage / active folder tab border width: `1.0` subtle hairline in Default, `1.5` in Strong,
+/// interpolated smoothly across contrast transitions.
+pub(super) fn stage_border(contrast_factor: f32) -> f32 {
+    1.0 + (STAGE_BORDER - 1.0) * contrast_factor.clamp(0.0, 1.0)
 }
 
 /// Extra fill/overlap below the stage's top edge to cover inset sheen across DPI scales.
@@ -762,14 +763,10 @@ impl UtterApp {
         let theme = self.theme();
         let motion = self.settings.motion;
         let strip_p = self.tab_motion.strip_visibility();
-        let border = stage_border(theme.contrast);
+        let border = stage_border(theme.contrast_factor);
         let fillet_pad = tab_fillet_pad(border);
         let tab_mb = TAB_INACTIVE_MB + border + STAGE_SEAM_OVERLAP;
-        let stroke = if theme.contrast {
-            theme.line
-        } else {
-            gpui::rgba(0x00000000)
-        };
+        let stroke = theme.hairline();
         let full_overlay_h = TAB_STRIP_HEIGHT + border + STAGE_SEAM_OVERLAP;
 
         let scroll = window.use_state(cx, |_, _| TabScroll::default());

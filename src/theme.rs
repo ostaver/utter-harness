@@ -11,6 +11,8 @@ pub enum ThemeMode {
     Dark,
     /// Deeper navy variant of the dark palette (same hue family).
     Midnight,
+    /// Matte obsidian neutral dark palette with crisp white ink and warm peach accent.
+    Cursor,
     /// Follows the OS light/dark appearance.
     Auto,
 }
@@ -21,7 +23,7 @@ impl ThemeMode {
     pub fn quick_toggle(self, system_dark: bool) -> Self {
         match self {
             Self::Light => Self::Dark,
-            Self::Dark | Self::Midnight => Self::Light,
+            Self::Dark | Self::Midnight | Self::Cursor => Self::Light,
             Self::Auto => {
                 if system_dark {
                     Self::Light
@@ -31,6 +33,11 @@ impl ThemeMode {
             }
         }
     }
+
+    /// True when this explicit mode is one of the dark theme presets.
+    pub fn is_dark_preset(self) -> bool {
+        matches!(self, Self::Dark | Self::Midnight | Self::Cursor)
+    }
 }
 
 /// A concrete palette look — `ThemeMode::Auto` resolves to one of these.
@@ -39,6 +46,7 @@ pub enum ThemeLook {
     Light,
     Dark,
     Midnight,
+    Cursor,
 }
 
 impl ThemeMode {
@@ -48,6 +56,7 @@ impl ThemeMode {
             Self::Light => ThemeLook::Light,
             Self::Dark => ThemeLook::Dark,
             Self::Midnight => ThemeLook::Midnight,
+            Self::Cursor => ThemeLook::Cursor,
             Self::Auto => {
                 if system_dark {
                     ThemeLook::Dark
@@ -61,11 +70,11 @@ impl ThemeMode {
 
 impl ThemeLook {
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::Dark | Self::Midnight)
+        matches!(self, Self::Dark | Self::Midnight | Self::Cursor)
     }
 }
 
-/// Strict 4-color Blurple / Violet / Navy / Cloud palette matching Utter's `global.css`.
+/// Color token palette for Utter's themes (Light, Dark, Midnight, Cursor).
 #[derive(Debug, Clone, Copy)]
 pub struct UtterTheme {
     pub mode: ThemeLook,
@@ -75,12 +84,16 @@ pub struct UtterTheme {
     pub sidebar: Rgba,
     pub surface: Rgba,
     pub surface_2: Rgba,
+    /// Grouped settings card fill (blends cleanly across themes).
+    pub card_bg: Rgba,
     pub line: Rgba,
     pub line_strong: Rgba,
     pub fg: Rgba,
     pub muted: Rgba,
     pub accent: Rgba,
     pub accent_hover: Rgba,
+    /// High-contrast foreground ink painted on top of solid `accent` fills.
+    pub on_accent: Rgba,
     pub accent_ink: Rgba,
     pub accent_soft: Rgba,
     pub danger: Rgba,
@@ -95,8 +108,13 @@ pub struct UtterTheme {
     pub slant_line_a: Rgba,
     pub slant_line_b: Rgba,
     pub matrix_dot_idle: Rgba,
-    /// Settings → Contrast: draw `line` edges, dividers and focus rings.
+    /// Base RGB for dark-mode drop shadows (deep Navy for Navy themes, neutral black for Cursor).
+    pub shadow_dark: Rgba,
+    /// Settings → Contrast: `false` = Default (subtle hairlines), `true` = Strong (crisp edges,
+    /// stronger focus rings, boosted secondary text and control separation).
     pub contrast: bool,
+    /// Continuous `0.0` (Default) ..= `1.0` (Strong) factor for smooth contrast crossfades.
+    pub contrast_factor: f32,
 }
 
 impl UtterTheme {
@@ -105,6 +123,7 @@ impl UtterTheme {
             ThemeLook::Light => Self::light(),
             ThemeLook::Dark => Self::dark(),
             ThemeLook::Midnight => Self::midnight(),
+            ThemeLook::Cursor => Self::cursor(),
         }
     }
 
@@ -120,12 +139,14 @@ impl UtterTheme {
             sidebar: rgb(0xedf2f7),
             surface: rgb(0xfafcfe),
             surface_2: rgb(0xe4ebf3),
+            card_bg: rgb(0xfafcfe),
             line: rgb(0xc7d3e0),
             line_strong: rgb(0x9fb1c4),
             fg: rgb(0x0a2540),
             muted: rgb(0x465d75),
             accent: rgb(0x635bff),
             accent_hover: rgb(0x533afd),
+            on_accent: rgb(0xf6f9fc),
             accent_ink: rgb(0x533afd),
             accent_soft: rgb(0xe6e6fe),
             danger: rgb(0x533afd),
@@ -140,7 +161,9 @@ impl UtterTheme {
             slant_line_a: rgba(0x635bff24),
             slant_line_b: rgba(0x533afd0f),
             matrix_dot_idle: rgba(0x0a254021),
+            shadow_dark: rgb(0x030c18),
             contrast: false,
+            contrast_factor: 0.0,
         }
     }
 
@@ -152,12 +175,14 @@ impl UtterTheme {
             sidebar: rgb(0x071c31),
             surface: rgb(0x102f4d),
             surface_2: rgb(0x183a5c),
+            card_bg: rgb(0x102f4d),
             line: rgb(0x284c6e),
             line_strong: rgb(0x41688d),
             fg: rgb(0xf6f9fc),
             muted: rgb(0x9eb3c8),
             accent: rgb(0x635bff),
             accent_hover: rgb(0x533afd),
+            on_accent: rgb(0xf6f9fc),
             accent_ink: rgb(0xb2aeff),
             accent_soft: rgb(0x1b316a),
             danger: rgb(0xb2aeff),
@@ -172,7 +197,9 @@ impl UtterTheme {
             slant_line_a: rgba(0x635bff3d),
             slant_line_b: rgba(0xf6f9fc0f),
             matrix_dot_idle: rgba(0xf6f9fc24),
+            shadow_dark: rgb(0x030c18),
             contrast: false,
+            contrast_factor: 0.0,
         }
     }
 
@@ -187,12 +214,14 @@ impl UtterTheme {
             sidebar: rgb(0x030d18),
             surface: rgb(0x0a1c30),
             surface_2: rgb(0x122741),
+            card_bg: rgb(0x0a1c30),
             line: rgb(0x1d3a57),
             line_strong: rgb(0x33526f),
             fg: rgb(0xf6f9fc),
             muted: rgb(0x8da3ba),
             accent: rgb(0x635bff),
             accent_hover: rgb(0x533afd),
+            on_accent: rgb(0xf6f9fc),
             accent_ink: rgb(0xb2aeff),
             accent_soft: rgb(0x14224e),
             danger: rgb(0xb2aeff),
@@ -207,18 +236,129 @@ impl UtterTheme {
             slant_line_a: rgba(0x635bff3d),
             slant_line_b: rgba(0xf6f9fc0d),
             matrix_dot_idle: rgba(0xf6f9fc20),
+            shadow_dark: rgb(0x030c18),
             contrast: false,
+            contrast_factor: 0.0,
         }
     }
 
-    /// Borderless focus cue: tints `base` halfway toward `accent_soft` at full focus `p`.
-    /// With contrast on, focus shows through the edge instead and the fill stays `base`.
-    pub fn focus_fill(&self, base: Rgba, p: f32) -> Rgba {
-        if self.contrast {
-            base
-        } else {
-            hover_mix(base, self.accent_soft, 0.5 * p)
+    /// `Cursor`: matte obsidian (`#101010`) neutral dark palette with crisp `#FFFFFF` ink
+    /// and warm peach (`#FFC799`) accent.
+    pub fn cursor() -> Self {
+        Self {
+            mode: ThemeLook::Cursor,
+            dark_factor: 1.0,
+            bg: rgb(0x101010),
+            sidebar: rgb(0x171717),
+            surface: rgb(0x1b1b1b),
+            surface_2: rgb(0x282828),
+            card_bg: rgb(0x101010),
+            line: rgb(0x272727),
+            line_strong: rgb(0x3f3f3f),
+            fg: rgb(0xffffff),
+            muted: rgb(0x969696),
+            accent: rgb(0xffc799),
+            accent_hover: rgb(0xffd6b3),
+            on_accent: rgb(0x101010),
+            accent_ink: rgb(0xffc799),
+            accent_soft: rgb(0x281f17),
+            danger: rgb(0xffc799),
+            code_bg: rgb(0x0b0b0b),
+            code_head: rgb(0x161616),
+            cloud: rgb(0xffffff),
+            navy: rgb(0x101010),
+            violet: rgb(0xe8a873),
+            overlay: rgba(0x000000b8),
+            selection: rgba(0xffc79947),
+            glass_bg: rgba(0x101010e6),
+            slant_line_a: rgba(0xffc79914),
+            slant_line_b: rgba(0xffffff08),
+            matrix_dot_idle: rgba(0xffffff20),
+            shadow_dark: rgb(0x000000),
+            contrast: false,
+            contrast_factor: 0.0,
         }
+    }
+
+    /// Applies **Default** (`strong == false`) or **Strong** (`strong == true`) contrast
+    /// adjustments continuously to border, secondary-text, and elevated-control tokens.
+    pub fn with_contrast(mut self, strong: bool) -> Self {
+        self.contrast = strong;
+        self.contrast_factor = if strong { 1.0 } else { 0.0 };
+        if strong {
+            self.muted = hover_mix(self.muted, self.fg, 0.32);
+            self.line = hover_mix(self.line, self.line_strong, 0.85);
+            self.line_strong = hover_mix(self.line_strong, self.fg, 0.22);
+            let surface_target = color_mix(self.fg, self.navy, self.dark_factor);
+            self.surface_2 = hover_mix(self.surface_2, surface_target, 0.05);
+        }
+        self
+    }
+
+    /// Border width for framed containers and controls: `1.0` in Default, `1.5` in Strong,
+    /// smoothly interpolated across contrast transitions.
+    pub fn border_width(&self) -> f32 {
+        1.0 + 0.5 * self.contrast_factor.clamp(0.0, 1.0)
+    }
+
+    /// Subtle structural hairline in Default contrast; full `line` in Strong contrast.
+    pub fn hairline(&self) -> Rgba {
+        color_mix(
+            self.line,
+            self.bg,
+            lerp(0.68, 1.0, self.contrast_factor.clamp(0.0, 1.0)),
+        )
+    }
+
+    /// Emphasized edge color for active/hovered controls and modal frames.
+    pub fn border_strong(&self) -> Rgba {
+        hover_mix(
+            self.line,
+            self.line_strong,
+            self.contrast_factor.clamp(0.0, 1.0),
+        )
+    }
+
+    /// Recessed track fill for segmented pill selectors and dropdown triggers.
+    pub fn control_track_bg(&self) -> Rgba {
+        let dark_track = color_mix(self.bg, self.surface, 0.60);
+        let light_track = color_mix(self.surface_2, self.bg, 0.68);
+        color_mix(dark_track, light_track, self.dark_factor)
+    }
+
+    /// Elevated neutral fill for active segmented pills and sidebar nav pills.
+    pub fn control_active_bg(&self) -> Rgba {
+        let cf = self.contrast_factor.clamp(0.0, 1.0);
+        let dark_base = hover_mix(self.surface, self.surface_2, lerp(0.84, 1.0, cf));
+        let dark_active = hover_mix(dark_base, self.fg, 0.035 * cf);
+        let light_active = self.surface;
+        color_mix(dark_active, light_active, self.dark_factor)
+    }
+
+    /// Subtle elevation shadow for grouped settings cards (flat matte bordered containers
+    /// in dark themes without a pale top-edge sheen streak; gentle depth in Light).
+    pub fn settings_card_shadow(&self) -> Vec<BoxShadow> {
+        let light_weight = (1.0 - self.dark_factor.clamp(0.0, 1.0)) * 0.45;
+        if light_weight <= 0.001 {
+            Vec::new()
+        } else {
+            scale_shadows(&self.shadow_sm_light(), light_weight)
+        }
+    }
+
+    /// Uppercase `#RRGGBB` hex readout for palette swatch previews.
+    pub fn hex_rgb(c: Rgba) -> String {
+        let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    /// Soft focus cue: gently tints `base` toward `accent_soft` in Default contrast;
+    /// in Strong contrast, focus shows through the crisp edge instead and the fill stays `base`.
+    pub fn focus_fill(&self, base: Rgba, p: f32) -> Rgba {
+        let weight = 0.18 * p * (1.0 - self.contrast_factor.clamp(0.0, 1.0));
+        hover_mix(base, self.accent_soft, weight)
     }
 
     pub fn accent_soft_border(&self) -> Hsla {
@@ -235,7 +375,7 @@ impl UtterTheme {
 
     fn card_sheen(&self) -> BoxShadow {
         BoxShadow {
-            color: color_mix(rgba(0xf6f9fc14), rgba(0xf6f9fce6), self.dark_factor).into(),
+            color: with_alpha(self.cloud, lerp(0.90, 0.08, self.dark_factor)),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(0.0),
             spread_radius: px(0.0),
@@ -277,14 +417,14 @@ impl UtterTheme {
         vec![
             self.card_sheen(),
             BoxShadow {
-                color: rgba(0x030c1873).into(),
+                color: with_alpha(self.shadow_dark, 0.45),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: rgba(0x030c186b).into(),
+                color: with_alpha(self.shadow_dark, 0.42),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(6.0),
                 spread_radius: px(-2.0),
@@ -329,14 +469,14 @@ impl UtterTheme {
         vec![
             self.card_sheen(),
             BoxShadow {
-                color: rgba(0x030c1880).into(),
+                color: with_alpha(self.shadow_dark, 0.50),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: rgba(0x030c189e).into(),
+                color: with_alpha(self.shadow_dark, 0.62),
                 offset: point(px(0.0), px(14.0)),
                 blur_radius: px(28.0),
                 spread_radius: px(-10.0),
@@ -381,14 +521,14 @@ impl UtterTheme {
         vec![
             self.card_sheen(),
             BoxShadow {
-                color: rgba(0x030c188c).into(),
+                color: with_alpha(self.shadow_dark, 0.55),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: rgba(0x030c18c7).into(),
+                color: with_alpha(self.shadow_dark, 0.78),
                 offset: point(px(0.0), px(26.0)),
                 blur_radius: px(52.0),
                 spread_radius: px(-14.0),
@@ -435,24 +575,24 @@ impl UtterTheme {
         ]
     }
 
-    fn shadow_cta_dark() -> Vec<BoxShadow> {
+    fn shadow_cta_dark(&self) -> Vec<BoxShadow> {
         vec![
             BoxShadow {
-                color: rgba(0xf6f9fc38).into(),
+                color: with_alpha(self.cloud, 0.22),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
                 inset: true,
             },
             BoxShadow {
-                color: rgba(0x040e1cb3).into(),
+                color: with_alpha(self.shadow_dark, 0.70),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: rgba(0x040e1ca6).into(),
+                color: with_alpha(self.shadow_dark, 0.65),
                 offset: point(px(0.0), px(6.0)),
                 blur_radius: px(14.0),
                 spread_radius: px(-6.0),
@@ -467,9 +607,9 @@ impl UtterTheme {
         if t <= 0.0 {
             Self::shadow_cta_light()
         } else if t >= 1.0 {
-            Self::shadow_cta_dark()
+            self.shadow_cta_dark()
         } else {
-            mix_shadows(&Self::shadow_cta_light(), &Self::shadow_cta_dark(), t)
+            mix_shadows(&Self::shadow_cta_light(), &self.shadow_cta_dark(), t)
         }
     }
 
@@ -499,24 +639,24 @@ impl UtterTheme {
         ]
     }
 
-    fn shadow_cta_hover_dark() -> Vec<BoxShadow> {
+    fn shadow_cta_hover_dark(&self) -> Vec<BoxShadow> {
         vec![
             BoxShadow {
-                color: rgba(0xf6f9fc47).into(),
+                color: with_alpha(self.cloud, 0.28),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
                 inset: true,
             },
             BoxShadow {
-                color: rgba(0x040e1cc7).into(),
+                color: with_alpha(self.shadow_dark, 0.78),
                 offset: point(px(0.0), px(3.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: rgba(0x040e1cb8).into(),
+                color: with_alpha(self.shadow_dark, 0.72),
                 offset: point(px(0.0), px(10.0)),
                 blur_radius: px(22.0),
                 spread_radius: px(-8.0),
@@ -531,21 +671,28 @@ impl UtterTheme {
         if t <= 0.0 {
             Self::shadow_cta_hover_light()
         } else if t >= 1.0 {
-            Self::shadow_cta_hover_dark()
+            self.shadow_cta_hover_dark()
         } else {
             mix_shadows(
                 &Self::shadow_cta_hover_light(),
-                &Self::shadow_cta_hover_dark(),
+                &self.shadow_cta_hover_dark(),
                 t,
             )
         }
     }
 
     pub fn shadow_pill_active(&self) -> Vec<BoxShadow> {
-        let drop_col = color_mix(rgba(0x02081478), rgba(0x0a254038), self.dark_factor);
+        let drop_col = color_mix(
+            Rgba {
+                a: 0.47,
+                ..self.shadow_dark
+            },
+            rgba(0x0a254038),
+            self.dark_factor,
+        );
         vec![
             BoxShadow {
-                color: rgba(0xf6f9fc33).into(),
+                color: with_alpha(self.cloud, 0.20),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
@@ -563,10 +710,17 @@ impl UtterTheme {
 
     /// Active Violet pill shadow (`.composer-pill[data-tone="violet"][data-active="true"]`).
     pub fn shadow_pill_violet_active(&self) -> Vec<BoxShadow> {
-        let drop_col = color_mix(rgba(0x02081482), rgba(0x0a254042), self.dark_factor);
+        let drop_col = color_mix(
+            Rgba {
+                a: 0.51,
+                ..self.shadow_dark
+            },
+            rgba(0x0a254042),
+            self.dark_factor,
+        );
         vec![
             BoxShadow {
-                color: rgba(0xf6f9fc33).into(),
+                color: with_alpha(self.cloud, 0.20),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
@@ -595,7 +749,7 @@ impl UtterTheme {
 
     pub fn shadow_pill_ink(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
-            color: rgba(0x635bff73).into(),
+            color: with_alpha(self.accent, 0.45),
             offset: point(px(0.0), px(2.0)),
             blur_radius: px(0.0),
             spread_radius: px(0.0),
@@ -606,7 +760,15 @@ impl UtterTheme {
     /// `--shadow-cta-active` from `global.css`: crisp tactile pressed state.
     pub fn shadow_cta_active(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
-            color: color_mix(rgba(0x040e1c73), rgba(0x0a25403d), self.dark_factor).into(),
+            color: color_mix(
+                Rgba {
+                    a: 0.45,
+                    ..self.shadow_dark
+                },
+                rgba(0x0a25403d),
+                self.dark_factor,
+            )
+            .into(),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
@@ -616,10 +778,23 @@ impl UtterTheme {
 
     /// Tactile keyboard shortcut keycap shadow (`.kbd-key` in `global.css`).
     pub fn shadow_kbd_key(&self) -> Vec<BoxShadow> {
-        let drop_col = color_mix(rgba(0x02081488), rgba(0x0a254047), self.dark_factor);
+        let on_accent_lum = luminance(rgb_channels(self.on_accent));
+        let drop_alpha = lerp(0.16, 0.50, on_accent_lum);
+        let top_alpha = lerp(0.08, 0.24, on_accent_lum);
+        let drop_col = color_mix(
+            Rgba {
+                a: drop_alpha,
+                ..self.shadow_dark
+            },
+            Rgba {
+                a: drop_alpha * 0.9,
+                ..rgb(0x0a2540)
+            },
+            self.dark_factor,
+        );
         vec![
             BoxShadow {
-                color: rgba(0xf6f9fc3d).into(),
+                color: with_alpha(self.cloud, top_alpha),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(0.0),
                 spread_radius: px(0.0),
@@ -784,12 +959,14 @@ pub fn blend_themes(from: UtterTheme, to: UtterTheme, p: f32) -> UtterTheme {
         sidebar: mix(from.sidebar, to.sidebar),
         surface: mix(from.surface, to.surface),
         surface_2: mix(from.surface_2, to.surface_2),
+        card_bg: mix(from.card_bg, to.card_bg),
         line: mix(from.line, to.line),
         line_strong: mix(from.line_strong, to.line_strong),
         fg: mix(from.fg, to.fg),
         muted: mix(from.muted, to.muted),
         accent: mix(from.accent, to.accent),
         accent_hover: mix(from.accent_hover, to.accent_hover),
+        on_accent: mix(from.on_accent, to.on_accent),
         accent_ink: mix(from.accent_ink, to.accent_ink),
         accent_soft: mix(from.accent_soft, to.accent_soft),
         danger: mix(from.danger, to.danger),
@@ -804,7 +981,9 @@ pub fn blend_themes(from: UtterTheme, to: UtterTheme, p: f32) -> UtterTheme {
         slant_line_a: mix(from.slant_line_a, to.slant_line_a),
         slant_line_b: mix(from.slant_line_b, to.slant_line_b),
         matrix_dot_idle: mix(from.matrix_dot_idle, to.matrix_dot_idle),
-        contrast: to.contrast,
+        shadow_dark: mix(from.shadow_dark, to.shadow_dark),
+        contrast: if t < 0.5 { from.contrast } else { to.contrast },
+        contrast_factor: lerp(from.contrast_factor, to.contrast_factor, t),
     };
     if from.dark_factor != to.dark_factor {
         let levels = [
@@ -812,6 +991,7 @@ pub fn blend_themes(from: UtterTheme, to: UtterTheme, p: f32) -> UtterTheme {
             blended.sidebar,
             blended.surface,
             blended.surface_2,
+            blended.card_bg,
             blended.code_bg,
             blended.code_head,
             blended.accent_soft,
@@ -1224,7 +1404,15 @@ pub fn open_external_url(url: &str, cx: &mut gpui::App) {
 
 #[cfg(test)]
 mod theme_tests {
-    use super::{UtterTheme, scale_shadows};
+    use super::{
+        ThemeLook, ThemeMode, UtterTheme, blend_themes, luminance, rgb_channels, scale_shadows,
+    };
+
+    fn contrast_ratio(a: gpui::Rgba, b: gpui::Rgba) -> f32 {
+        let la = luminance(rgb_channels(a));
+        let lb = luminance(rgb_channels(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
 
     #[test]
     fn scale_shadows_scales_alpha_preserving_geometry() {
@@ -1246,5 +1434,128 @@ mod theme_tests {
         let clamped_hi = scale_shadows(&base, 4.0);
         assert_eq!(clamped_neg[0].color.a, 0.0);
         assert!((clamped_hi[0].color.a - base[0].color.a).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cursor_theme_matches_exact_anchors_and_high_contrast_on_accent() {
+        let cursor = UtterTheme::cursor();
+        assert_eq!(cursor.mode, ThemeLook::Cursor);
+        assert!(cursor.is_dark());
+        assert_eq!(UtterTheme::hex_rgb(cursor.bg), "#101010");
+        assert_eq!(UtterTheme::hex_rgb(cursor.fg), "#FFFFFF");
+        assert_eq!(UtterTheme::hex_rgb(cursor.accent), "#FFC799");
+        assert_eq!(UtterTheme::hex_rgb(cursor.on_accent), "#101010");
+        assert!(ThemeMode::Cursor.is_dark_preset());
+        assert!(!ThemeMode::Light.is_dark_preset());
+        assert!(!ThemeMode::Auto.is_dark_preset());
+
+        assert!(
+            contrast_ratio(cursor.on_accent, cursor.accent) >= 10.0,
+            "Cursor on_accent contrast should be AAA (>= 10.0)"
+        );
+        for look in [
+            ThemeLook::Light,
+            ThemeLook::Dark,
+            ThemeLook::Midnight,
+            ThemeLook::Cursor,
+        ] {
+            let t = UtterTheme::for_mode(look);
+            let accent_ratio = contrast_ratio(t.on_accent, t.accent);
+            assert!(
+                accent_ratio >= 4.4,
+                "{look:?} on_accent contrast too low: {accent_ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_and_strong_contrast_preserve_legibility_and_boost_separation() {
+        for look in [
+            ThemeLook::Light,
+            ThemeLook::Dark,
+            ThemeLook::Midnight,
+            ThemeLook::Cursor,
+        ] {
+            let def = UtterTheme::for_mode(look).with_contrast(false);
+            let strong = UtterTheme::for_mode(look).with_contrast(true);
+            assert!(!def.contrast);
+            assert!(strong.contrast);
+            assert_eq!(def.border_width(), 1.0);
+            assert_eq!(strong.border_width(), 1.5);
+
+            // Strong contrast increases muted text contrast and border separation against `bg`.
+            assert!(
+                contrast_ratio(strong.muted, strong.bg) > contrast_ratio(def.muted, def.bg),
+                "{look:?} strong muted should have higher contrast against bg"
+            );
+            assert!(
+                contrast_ratio(strong.hairline(), strong.bg)
+                    > contrast_ratio(def.hairline(), def.bg),
+                "{look:?} strong hairline should have higher contrast against bg"
+            );
+
+            // Every ink stays readable across every surface in both Default and Strong modes.
+            for t in [def, strong] {
+                for ink in [t.fg, t.muted, t.accent_ink] {
+                    for surface in [
+                        t.bg,
+                        t.sidebar,
+                        t.surface,
+                        t.surface_2,
+                        t.card_bg,
+                        t.control_track_bg(),
+                        t.control_active_bg(),
+                    ] {
+                        let ratio = contrast_ratio(ink, surface);
+                        assert!(
+                            ratio >= 4.5,
+                            "{look:?} contrast={} ink/surface ratio {ratio:.2} < 4.5",
+                            t.contrast
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_crossfade_interpolates_continuously_without_frame_zero_snap() {
+        for look in [
+            ThemeLook::Light,
+            ThemeLook::Dark,
+            ThemeLook::Midnight,
+            ThemeLook::Cursor,
+        ] {
+            let def = UtterTheme::for_mode(look).with_contrast(false);
+            let strong = UtterTheme::for_mode(look).with_contrast(true);
+            let mut prev_bw = def.border_width();
+            let mut prev_cf = def.contrast_factor;
+            let mut prev_hairline = contrast_ratio(def.hairline(), def.bg);
+
+            for step in 1..=16 {
+                let p = step as f32 / 16.0;
+                let mid = blend_themes(def, strong, p);
+                assert!(mid.contrast_factor > prev_cf, "{look:?} step {step}");
+                assert!(mid.border_width() > prev_bw, "{look:?} step {step}");
+                let hairline_ratio = contrast_ratio(mid.hairline(), mid.bg);
+                assert!(
+                    hairline_ratio >= prev_hairline - 1e-4,
+                    "{look:?} hairline contrast regressed at p={p}: {hairline_ratio} < {prev_hairline}"
+                );
+                if step == 1 {
+                    // Frame 1 must stay near Default instead of jumping straight to Strong.
+                    assert!(
+                        mid.border_width() < 1.1,
+                        "{look:?} frame 1 snapped border_width={}",
+                        mid.border_width()
+                    );
+                }
+                prev_bw = mid.border_width();
+                prev_cf = mid.contrast_factor;
+                prev_hairline = hairline_ratio;
+            }
+            assert!((prev_bw - 1.5).abs() < 1e-5);
+            assert!((prev_cf - 1.0).abs() < 1e-5);
+        }
     }
 }

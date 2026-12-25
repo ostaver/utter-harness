@@ -1,6 +1,6 @@
 use crate::assets::FONT_MONO;
 use crate::models::SkillId;
-use crate::theme::{ease_glide, hover_mix, scale_shadows};
+use crate::theme::{ease_glide, hover_mix, scale_shadows, with_alpha};
 use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue, render_ostaver_wordmark};
 use crate::ui::app::{PopoverExit, UtterApp};
 use crate::ui::icons::Icon;
@@ -48,7 +48,7 @@ impl UtterApp {
         let stage_tl = self
             .tab_motion
             .stage_tl_radius_with_sidebar(ease_glide(self.sidebar_anim));
-        let stage_b = super::tabs::stage_border(theme.contrast);
+        let stage_b = super::tabs::stage_border(theme.contrast_factor);
         let inner_tr = super::tabs::STAGE_RADIUS - stage_b;
         let inner_tl = (stage_tl - stage_b).max(0.0);
         let clear = gpui::rgba(0x00000000);
@@ -61,9 +61,8 @@ impl UtterApp {
             .gap_2()
             .rounded_tl(px(inner_tl))
             .rounded_tr(px(inner_tr))
-            .when(theme.contrast, |el| {
-                el.border_b(px(1.5)).border_color(theme.line)
-            })
+            .border_b(px(theme.border_width()))
+            .border_color(theme.hairline())
             .bg(theme.glass_bg)
             .px(px(20.0))
             // Smoothly animated collapsed sidebar controls (`collapsed-controls-in`)
@@ -284,15 +283,19 @@ impl UtterApp {
                             .items_center()
                             .gap_1p5()
                             .rounded(px(7.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(hover_mix(
-                                    hover_mix(theme.line, theme.accent, details_p),
-                                    theme.accent,
-                                    hp_details,
-                                ))
-                            })
+                            .border(px(theme.border_width()))
+                            .border_color(hover_mix(
+                                hover_mix(
+                                    clear,
+                                    theme.border_strong(),
+                                    hp_details
+                                        * (0.55 + 0.45 * theme.contrast_factor.clamp(0.0, 1.0)),
+                                ),
+                                theme.accent,
+                                details_p,
+                            ))
                             .bg(hover_mix(
-                                hover_mix(theme.surface, theme.surface_2, hp_details),
+                                hover_mix(clear, theme.surface_2, hp_details),
                                 theme.accent_soft,
                                 details_p,
                             ))
@@ -354,47 +357,322 @@ impl UtterApp {
         TITLEBAR_HEIGHT + self.tab_strip_height() + 56.0 + 8.0
     }
 
-    pub(super) fn context_hint_body(&self, used: usize) -> Div {
+    pub(super) fn context_hint_body(&mut self) -> Div {
         let theme = self.theme();
         let text = self.settings.language;
-        let limit = self.effective_context_window();
-        let tokens = |n: Option<u64>| {
-            n.map(|n| format!("{n} {}", text.tokens_unit()))
-                .unwrap_or_else(|| text.unavailable().to_string())
+        let breakdown = self.context_breakdown();
+        let limit = breakdown.limit;
+        let model = self.effective_model().to_owned();
+        let fmt = crate::usage::format_compact_tokens;
+
+        let pct = limit
+            .filter(|&w| w > 0)
+            .map(|w| (breakdown.total as f64 * 100.0 / w as f64).clamp(0.0, 100.0))
+            .unwrap_or(0.0);
+
+        let instr_color = theme.fg;
+        let conv_color = if limit.is_some() && pct >= 75.0 {
+            theme.accent
+        } else {
+            hover_mix(theme.muted, theme.fg, 0.35)
         };
-        let body = div()
-            .w(px(320.0))
-            .p_3()
+
+        let (instr_frac, conv_frac) = match limit.filter(|&w| w > 0) {
+            Some(max) => {
+                let mut i_f =
+                    (breakdown.instructions_and_tools as f32 / max as f32).clamp(0.0, 1.0);
+                if breakdown.instructions_and_tools > 0 && i_f < 0.02 {
+                    i_f = 0.02;
+                }
+                let c_f = (breakdown.conversation as f32 / max as f32).clamp(0.0, 1.0 - i_f);
+                (i_f, c_f)
+            }
+            None if breakdown.total > 0 => {
+                let scale = 0.35;
+                let i_f =
+                    (breakdown.instructions_and_tools as f32 / breakdown.total as f32) * scale;
+                let c_f = (breakdown.conversation as f32 / breakdown.total as f32) * scale;
+                (i_f, c_f)
+            }
+            None => (0.0, 0.0),
+        };
+
+        let headline_left = match limit {
+            Some(_) => text.context_percent_used(pct),
+            None => format!("{} {}", fmt(breakdown.total as u64), text.tokens_unit()),
+        };
+        let headline_right = match limit {
+            Some(max) => text.context_of_limit(&fmt(breakdown.total as u64), &fmt(max)),
+            None => model.clone(),
+        };
+        let free_label = match limit {
+            Some(max) => fmt(max.saturating_sub(breakdown.total as u64)),
+            None => text.unavailable().to_string(),
+        };
+
+        let legend_row = |dot: Div, label: &'static str, value: String, muted_val: bool| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div().flex().items_center().gap_2().child(dot).child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .child(label),
+                    ),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if muted_val { theme.muted } else { theme.fg })
+                        .child(value),
+                )
+        };
+
+        let context_section = div()
+            .px_3p5()
+            .py_3()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .child(detail_row_mono(
-                theme,
-                text.model(),
-                self.effective_model().to_owned(),
-            ))
-            .child(detail_row_mono(theme, text.context_window(), tokens(limit)))
-            .child(detail_row_mono(
-                theme,
-                text.context_used(),
-                tokens(Some(used as u64)),
-            ))
-            .child(detail_row_mono(
-                theme,
-                text.context_remaining(),
-                tokens(limit.map(|n| n.saturating_sub(used as u64))),
-            ))
-            .when(theme.contrast, |el| {
-                el.child(div().h(px(1.0)).my_1().bg(theme.line))
-            })
+            .gap_2()
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted)
+                    .child(text.context_window()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.fg)
+                            .child(headline_left),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .text_color(theme.muted)
+                            .child(headline_right),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(theme.surface_2)
+                    .overflow_hidden()
+                    .flex()
+                    .when(instr_frac > 0.0, |el| {
+                        el.child(div().h_full().w(relative(instr_frac)).bg(instr_color))
+                    })
+                    .when(conv_frac > 0.0, |el| {
+                        el.child(div().h_full().w(relative(conv_frac)).bg(conv_color))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .pt_0p5()
+                    .child(legend_row(
+                        div()
+                            .size(px(7.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(instr_color),
+                        text.context_instructions_tools(),
+                        fmt(breakdown.instructions_and_tools as u64),
+                        false,
+                    ))
+                    .child(legend_row(
+                        div()
+                            .size(px(7.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(conv_color),
+                        text.context_conversation(),
+                        fmt(breakdown.conversation as u64),
+                        false,
+                    ))
+                    .child(legend_row(
+                        div()
+                            .size(px(7.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .border(px(1.5))
+                            .border_color(theme.muted),
+                        text.context_free(),
+                        free_label,
+                        limit.is_none(),
+                    )),
+            );
+
+        let now_unix = chrono::Utc::now().timestamp();
+        let quota_header = self
+            .usage_quota
+            .as_ref()
+            .map(|q| q.provider_label.clone())
+            .unwrap_or(model);
+        let quota_windows = self
+            .usage_quota
+            .as_ref()
+            .map(|q| q.windows.clone())
+            .unwrap_or_default();
+
+        let mut usage_section = div()
+            .px_3p5()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted)
+                    .child(text.settings_tab_usage()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg)
-                    .child(text.session_details()),
+                    .child(quota_header),
             );
-        self.session_rows(body, self.active_chat().map_or(0, |c| c.messages.len()))
+
+        if !quota_windows.is_empty() {
+            for w in quota_windows {
+                let rem = w.remaining_percent();
+                let reset_text = w.format_reset(now_unix).map(|cd| text.usage_resets_in(&cd));
+                let ring_fill: Hsla = if rem == 0 {
+                    with_alpha(theme.muted, 0.30)
+                } else if rem <= 20 {
+                    theme.accent.into()
+                } else {
+                    theme.diff_add().into()
+                };
+                usage_section = usage_section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.muted)
+                                        .child(w.label),
+                                )
+                                .when_some(reset_text, |el, rs| {
+                                    el.child(
+                                        div().text_size(px(11.0)).text_color(theme.muted).child(rs),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if rem <= 10 {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.fg
+                                        })
+                                        .child(text.usage_percent_left(rem)),
+                                )
+                                .child(super::composer::render_progress_ring(
+                                    14.0,
+                                    1.8,
+                                    rem as f32 / 100.0,
+                                    with_alpha(theme.muted, 0.30),
+                                    ring_fill,
+                                )),
+                        ),
+                );
+            }
+        } else {
+            let activity = self.activity_summary();
+            let local_rows = [
+                (
+                    text.usage_window_5h(),
+                    activity.rolling_5h.requests,
+                    activity.rolling_5h.tokens,
+                ),
+                (
+                    text.usage_window_7d(),
+                    activity.rolling_7d.requests,
+                    activity.rolling_7d.tokens,
+                ),
+            ];
+            for (label, reqs, toks) in local_rows {
+                usage_section = usage_section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.muted)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .child(format!(
+                                    "{} · {}",
+                                    text.usage_requests_count(reqs),
+                                    fmt(toks)
+                                )),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .w(px(304.0))
+            .flex()
+            .flex_col()
+            .child(context_section)
+            .child(div().w_full().h(px(1.0)).bg(theme.hairline()))
+            .child(usage_section)
     }
 
     fn session_rows<P: ParentElement + FluentBuilder>(&self, panel: P, msg_count: usize) -> P {
@@ -521,10 +799,9 @@ impl UtterApp {
                 px(560.0).min(window.viewport_size().height - px(self.popover_anchor_top() + 12.0)),
             )
             .overflow_y_scroll()
-            .rounded(px(7.0))
-            .when(theme.contrast, |el| {
-                el.border(px(1.5)).border_color(theme.line_strong)
-            })
+            .rounded(px(12.0))
+            .border(px(theme.border_width()))
+            .border_color(theme.border_strong())
             .bg(theme.surface)
             .p_4()
             .shadow(scale_shadows(&theme.shadow_lg(), p))

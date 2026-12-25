@@ -1952,13 +1952,24 @@ fn test_motion_theme_crossfade_keeps_workspace_ink_legible() {
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
-    for dark in [UtterTheme::dark(), UtterTheme::midnight()] {
+    for dark in [
+        UtterTheme::dark(),
+        UtterTheme::midnight(),
+        UtterTheme::cursor(),
+        UtterTheme::cursor().with_contrast(true),
+    ] {
         let light = UtterTheme::light();
         for (from, to) in [(light, dark), (dark, light)] {
             for frame in 1..64 {
                 let theme = blend_themes(from, to, frame as f32 / 64.0);
                 for ink in [theme.fg, theme.muted, theme.accent_ink] {
-                    for surface in [theme.bg, theme.sidebar, theme.surface, theme.surface_2] {
+                    for surface in [
+                        theme.bg,
+                        theme.sidebar,
+                        theme.surface,
+                        theme.surface_2,
+                        theme.card_bg,
+                    ] {
                         let (y, z) = (luma(ink), luma(surface));
                         let ratio = (y.max(z) + 0.05) / (y.min(z) + 0.05);
                         assert!(ratio >= 4.0, "lost ink contrast at frame {frame}: {ratio}");
@@ -2311,28 +2322,45 @@ fn test_theme_modes_and_new_settings() {
     assert_eq!(ThemeMode::Auto.resolve(true), ThemeLook::Dark);
     assert_eq!(ThemeMode::Auto.resolve(false), ThemeLook::Light);
     assert_eq!(ThemeMode::Midnight.resolve(false), ThemeLook::Midnight);
+    assert_eq!(ThemeMode::Cursor.resolve(false), ThemeLook::Cursor);
     assert_eq!(ThemeMode::Light.resolve(true), ThemeLook::Light);
 
     // Quick toggle always lands on an explicit mode.
     assert_eq!(ThemeMode::Dark.quick_toggle(false), ThemeMode::Light);
     assert_eq!(ThemeMode::Midnight.quick_toggle(false), ThemeMode::Light);
+    assert_eq!(ThemeMode::Cursor.quick_toggle(false), ThemeMode::Light);
     assert_eq!(ThemeMode::Auto.quick_toggle(true), ThemeMode::Light);
     assert_eq!(ThemeMode::Auto.quick_toggle(false), ThemeMode::Dark);
 
-    // Midnight is a distinct dark palette in the same family.
+    // Midnight is a distinct dark palette in the same family; Cursor is neutral obsidian + warm peach.
     let mid = UtterTheme::midnight();
     let dark = UtterTheme::dark();
+    let cursor = UtterTheme::cursor();
     assert!(mid.is_dark());
     assert_eq!(mid.mode, ThemeLook::Midnight);
     assert_ne!(mid.bg, dark.bg);
     assert_eq!(mid.accent, dark.accent);
     assert_eq!(mid.dark_factor, dark.dark_factor);
+    assert!(cursor.is_dark());
+    assert_eq!(cursor.mode, ThemeLook::Cursor);
+    assert_eq!(UtterTheme::hex_rgb(cursor.bg), "#101010");
+    assert_eq!(UtterTheme::hex_rgb(cursor.fg), "#FFFFFF");
+    assert_eq!(UtterTheme::hex_rgb(cursor.accent), "#FFC799");
+    assert_eq!(cursor.dark_factor, dark.dark_factor);
 
     // Persisted preference serializes to the lowercase slug.
     assert_eq!(serde_json::to_string(&ThemeMode::Auto).unwrap(), "\"auto\"");
     assert_eq!(
         serde_json::to_string(&ThemeMode::Midnight).unwrap(),
         "\"midnight\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ThemeMode::Cursor).unwrap(),
+        "\"cursor\""
+    );
+    assert_eq!(
+        serde_json::from_str::<ThemeMode>("\"cursor\"").unwrap(),
+        ThemeMode::Cursor
     );
     // Legacy persisted values still deserialize.
     assert_eq!(

@@ -354,10 +354,9 @@ impl UtterApp {
             .p_4()
             .max_w(relative(0.94))
             .max_h(relative(0.94))
-            .rounded(px(7.0))
-            .when(theme.contrast, |el| {
-                el.border(px(1.5)).border_color(theme.line_strong)
-            })
+            .rounded(px(12.0))
+            .border(px(theme.border_width()))
+            .border_color(theme.border_strong())
             .bg(theme.surface)
             .shadow(scale_shadows(&theme.shadow_lg(), p))
             .text_size(px(13.0))
@@ -1331,20 +1330,24 @@ impl UtterApp {
                 .rounded(px(4.5))
                 .when(theme.contrast, |el| {
                     el.border(px(1.5)).border_color(if primary {
-                        with_alpha(theme.cloud, 0.34)
+                        with_alpha(theme.on_accent, 0.34)
                     } else {
                         theme.line_strong.into()
                     })
                 })
                 .bg(if primary {
-                    with_alpha(theme.cloud, 0.14)
+                    with_alpha(theme.on_accent, 0.14)
                 } else {
                     theme.surface_2.into()
                 })
                 .font_family(FONT_MONO)
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if primary { theme.cloud } else { theme.muted })
+                .text_color(if primary {
+                    theme.on_accent
+                } else {
+                    theme.muted
+                })
                 .child(key.to_string())
         };
 
@@ -1368,7 +1371,7 @@ impl UtterApp {
                     hp_once,
                 ))
                 .active(|s| s.shadow(theme.shadow_cta_active()))
-                .text_color(theme.cloud)
+                .text_color(theme.on_accent)
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .px_3()
@@ -1545,10 +1548,9 @@ impl UtterApp {
                     .w(px(540.0))
                     .max_w(relative(0.92))
                     .max_h(relative(0.88))
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line_strong)
-                    })
+                    .rounded(px(12.0))
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
                     .bg(theme.surface)
                     .shadow(scale_shadows(&theme.shadow_lg(), appr_p))
                     .overflow_hidden()
@@ -2714,10 +2716,9 @@ impl UtterApp {
                         .flex_col()
                         .gap_1()
                         .rounded(px(7.0))
-                        .bg(theme.bg)
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(theme.line)
-                        })
+                        .bg(theme.control_track_bg())
+                        .border(px(theme.border_width()))
+                        .border_color(theme.hairline())
                         .px_3()
                         .py_2()
                         .child(
@@ -2863,17 +2864,16 @@ where
         .justify_center()
         .size(px(22.0))
         .rounded(px(5.0))
-        .when(theme.contrast, |el| {
-            el.border(px(1.5)).border_color(if disabled {
-                theme.line
-            } else {
-                hover_mix(theme.line_strong, theme.accent, hp * 0.7)
-            })
+        .border(px(theme.border_width()))
+        .border_color(if disabled {
+            theme.hairline()
+        } else {
+            hover_mix(theme.border_strong(), theme.accent, hp * 0.7)
         })
         .bg(if disabled {
-            theme.bg
+            theme.control_track_bg()
         } else {
-            hover_mix(theme.bg, theme.surface_2, hp)
+            hover_mix(theme.control_track_bg(), theme.surface_2, hp)
         })
         .text_size(px(11.5))
         .text_color(if disabled { theme.muted } else { theme.fg })

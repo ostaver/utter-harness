@@ -47,7 +47,7 @@ impl UtterApp {
         let stage_left_gap = (left_gutter_w - stage_left).max(0.0);
         let tabs_visible = self.tab_motion.is_visible();
 
-        let overlay_h = TITLEBAR_HEIGHT + stage_border(theme.contrast) + STAGE_SEAM_OVERLAP;
+        let overlay_h = TITLEBAR_HEIGHT + stage_border(theme.contrast_factor) + STAGE_SEAM_OVERLAP;
 
         #[cfg(not(target_os = "macos"))]
         let window_controls = {

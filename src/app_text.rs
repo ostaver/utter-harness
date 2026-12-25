@@ -134,7 +134,9 @@ labels! {
     model => "model", "Model";
     context_window => "context.window", "Context window";
     context_used => "context.used", "Context used";
-    context_remaining => "context.remaining", "Context remaining";
+    context_instructions_tools => "context.instructions_tools", "Instructions and tools";
+    context_conversation => "context.conversation", "Conversation";
+    context_free => "context.free", "Free";
     session_tokens => "session.tokens", "Reported tokens";
     cached_input => "session.cached_input", "Cached input tokens";
     uncached_input => "session.uncached_input", "Uncached input tokens";
@@ -152,10 +154,11 @@ labels! {
     theme_light => "theme.light", "Light";
     theme_dark => "theme.dark", "Dark";
     theme_midnight => "theme.midnight", "Midnight";
+    theme_cursor => "theme.cursor", "Cursor";
     theme_auto => "theme.auto", "Auto";
     settings_contrast => "settings.contrast", "Contrast";
-    contrast_off => "contrast.off", "Off";
-    contrast_on => "contrast.on", "On";
+    contrast_default => "contrast.default", "Default";
+    contrast_strong => "contrast.strong", "Strong";
     settings_send_on_enter => "settings.send_on_enter", "Send message";
     settings_send_on_enter_desc => "settings.send_on_enter.desc", "Choose which key sends a message in the chat composer.";
     settings_predictions => "settings.predictions", "Predict my next message";
@@ -171,7 +174,7 @@ labels! {
     command_switch_desc => "command.switch_desc", "Switch model for this session only: /switch [model|reset]";
     command_effort_desc => "command.effort_desc", "Set reasoning effort: auto, low, medium, high, max";
     command_usage_desc => "command.usage_desc", "Show session, workspace and provider usage";
-    command_theme_desc => "command.theme_desc", "Switch theme: light, dark, midnight, auto";
+    command_theme_desc => "command.theme_desc", "Switch theme: light, dark, midnight, cursor, auto";
     command_rename_desc => "command.rename_desc", "Rename this chat: /rename <title>";
     command_stats_desc => "command.stats_desc", "Show chat and prediction usage";
     command_settings_desc => "command.settings_desc", "Open Settings: /settings [section or search]";
@@ -207,8 +210,6 @@ labels! {
     abliterated => "abliterated", "Abliterated";
     attach_tooltip => "attach.tooltip", "Attach PDF, EPUB, DOCX, PPTX, images, Markdown, or text";
     commands_tooltip => "commands.tooltip", "Slash commands & skills (/)";
-    deep_think_tooltip => "deep.think_tooltip", "Set reasoning effort to Max";
-    abliterated_tooltip => "abliterated.tooltip", "Switch to an abliterated model (UNCENSORED)";
     editing_banner => "editing.banner", "Editing message — sending will replace it and later replies.";
     cancel => "cancel", "Cancel";
     copy => "copy", "Copy";
@@ -287,6 +288,7 @@ labels! {
     intro_appearance => "intro.appearance", "Appearance";
     intro_light => "intro.theme.light", "Light";
     intro_dark => "intro.theme.dark", "Dark";
+    intro_cursor => "intro.theme.cursor", "Cursor";
     intro_demo_prompt => "intro.demo_prompt", "What is a black hole, in one sentence?";
     intro_demo_answer => "intro.demo_answer", "A region of space where gravity is so strong that nothing, not even light, can escape it.";
     intro_api_key => "intro.api_key", "API key";
@@ -400,7 +402,8 @@ labels! {
     settings_group_interface => "settings.group.interface", "Interface";
     settings_group_input => "settings.group.input", "Input Box";
     settings_group_application => "settings.group.application", "Application";
-    settings_group_surfaces => "settings.group.surfaces", "Surfaces";
+    settings_group_appearance => "settings.group.appearance", "Appearance";
+    settings_group_palette => "settings.group.palette", "Theme Palette";
     settings_group_default_model => "settings.group.default_model", "Default Model";
     settings_group_generation => "settings.group.generation", "Generation & Reasoning";
     settings_group_primary_provider => "settings.group.primary_provider", "Primary Connection";
@@ -419,9 +422,15 @@ labels! {
     theme_light_desc => "theme.light.desc", "Crisp Cloud surfaces with Navy ink.";
     theme_dark_desc => "theme.dark.desc", "Deep Navy workspace with Blurple focus.";
     theme_midnight_desc => "theme.midnight.desc", "Deeper Navy surfaces for low-light rooms.";
+    theme_cursor_desc => "theme.cursor.desc", "Matte obsidian surfaces with white ink and warm peach accent.";
     theme_auto_desc => "theme.auto.desc", "Follows your system appearance automatically.";
-    settings_theme_desc => "settings.theme.desc", "Switch between Light, Dark, Midnight, or follow system appearance.";
-    settings_contrast_desc => "settings.contrast.desc", "Draw hairline edges, dividers, and crisp focus rings around surfaces.";
+    settings_theme_desc => "settings.theme.desc", "Choose system, light, or dark appearance.";
+    settings_theme_preset => "settings.theme.preset", "Preset";
+    settings_theme_preset_desc => "settings.theme.preset.desc", "Select the active color palette preset.";
+    settings_theme_bg => "settings.theme.bg", "Background";
+    settings_theme_fg => "settings.theme.fg", "Foreground";
+    settings_theme_accent => "settings.theme.accent", "Accent";
+    settings_contrast_desc => "settings.contrast.desc", "Strengthen borders, dividers, control separation, and secondary text contrast.";
     settings_reasoning_desc => "settings.reasoning.desc", "Controls how deeply reasoning models think before replying.";
     settings_temperature_desc => "settings.temperature.desc", "Higher values increase variety. Double-click the slider to reset to 0.7.";
     settings_abliterated_desc => "settings.abliterated.desc", "Route completions through the configured abliterated model.";
@@ -572,6 +581,7 @@ impl Language {
         }
     }
 
+    #[cfg(test)]
     pub fn context_readout(self, used: usize, window: Option<u64>) -> String {
         let Some(limit) = window.filter(|&n| n > 0) else {
             return phrase!(self, "context.count", "{used} tokens", used);
@@ -590,6 +600,34 @@ impl Language {
             let pct_str = format!("{percent:.1}");
             phrase!(self, "context.ratio", "{pct_str}%/{limit}", pct_str, limit)
         }
+    }
+
+    pub fn context_percent_used(self, pct: f64) -> String {
+        let clamped = pct.clamp(0.0, 100.0);
+        let pct_str = if clamped > 0.0 && clamped < 1.0 {
+            format!("{clamped:.1}")
+        } else {
+            format!("{:.0}", clamped.round())
+        };
+        phrase!(self, "context.percent_used", "{pct_str}% used", pct_str)
+    }
+
+    pub fn context_of_limit(self, used: &str, limit: &str) -> String {
+        phrase!(
+            self,
+            "context.of_limit",
+            "{used} of {limit} tokens",
+            used,
+            limit
+        )
+    }
+
+    pub fn usage_percent_left(self, pct: u8) -> String {
+        phrase!(self, "usage.percent_left", "{pct}% left", pct)
+    }
+
+    pub fn usage_resets_in(self, countdown: &str) -> String {
+        phrase!(self, "usage.resets_in", "Resets in {countdown}", countdown)
     }
 
     pub fn prediction_more(self, count: usize) -> String {

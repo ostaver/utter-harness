@@ -117,9 +117,8 @@ impl UtterApp {
                     .pr_2p5()
                     .py_2p5()
                     .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line_strong)
-                    })
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
                     .bg(theme.surface)
                     .shadow(theme.shadow_lg())
                     .text_size(px(12.0))
@@ -158,7 +157,7 @@ impl UtterApp {
                                 ))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.cloud)
+                                .text_color(theme.on_accent)
                                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                     this.set_hover("toast:action", *hovered, cx);
                                 }))
@@ -328,10 +327,9 @@ impl UtterApp {
                         .max(px(280.0))
                         .min(px(620.0)),
                     )
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line_strong)
-                    })
+                    .rounded(px(12.0))
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
                     .bg(theme.surface)
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
@@ -375,7 +373,7 @@ impl UtterApp {
                                                 svg()
                                                     .path("icons/book-open.svg")
                                                     .size(px(17.0))
-                                                    .text_color(theme.cloud),
+                                                    .text_color(theme.on_accent),
                                             ),
                                     )
                                     .child(
@@ -767,7 +765,7 @@ impl UtterApp {
                                                             ))
                                                             .text_size(px(11.0))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(theme.cloud)
+                                                            .text_color(theme.on_accent)
                                                             .when(can_submit, |el| {
                                                                 el.on_hover(cx.listener(
                                                                 move |this, hovered: &bool, _, cx| {
@@ -897,10 +895,9 @@ impl UtterApp {
                     .max_w(relative(0.92))
                     .max_h(relative(0.88))
                     .overflow_y_scroll()
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line_strong)
-                    })
+                    .rounded(px(12.0))
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
                     .bg(theme.surface)
                     .p_5()
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
@@ -996,7 +993,7 @@ impl UtterApp {
                                     .bg(hover_mix(theme.accent, theme.accent_hover, hp_replace))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.cloud)
+                                    .text_color(theme.on_accent)
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         this.set_hover("import:replace", *hovered, cx);
                                     }))
@@ -1072,10 +1069,9 @@ impl UtterApp {
                     .max_w(relative(0.92))
                     .max_h(relative(0.88))
                     .overflow_y_scroll()
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line_strong)
-                    })
+                    .rounded(px(12.0))
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
                     .bg(theme.surface)
                     .p_5()
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
@@ -1294,7 +1290,7 @@ impl UtterApp {
                                     .active(|s| s.shadow(theme.shadow_cta_active()))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.cloud)
+                                    .text_color(theme.on_accent)
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         this.set_hover("sug:primary", *hovered, cx);
                                     }))
@@ -1676,10 +1672,9 @@ impl UtterApp {
                         .max(px(300.0))
                         .min(px(520.0)),
                     )
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line_strong)
-                    })
+                    .rounded(px(12.0))
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
                     .bg(theme.surface)
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .p_5()
@@ -1731,13 +1726,12 @@ impl UtterApp {
                                             .px_2p5()
                                             .py_1()
                                             .rounded(px(6.0))
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    theme.line,
-                                                    theme.accent,
-                                                    hp_refresh,
-                                                ))
-                                            })
+                                            .border(px(theme.border_width()))
+                                            .border_color(hover_mix(
+                                                theme.hairline(),
+                                                theme.accent,
+                                                hp_refresh,
+                                            ))
                                             .bg(hover_mix(theme.bg, theme.surface_2, hp_refresh))
                                             .font_family(FONT_MONO)
                                             .text_size(px(11.0))
@@ -1803,10 +1797,9 @@ impl UtterApp {
                     // Provider quota block
                     .child(
                         div()
-                            .rounded(px(7.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line)
-                            })
+                            .rounded(px(9.0))
+                            .border(px(theme.border_width()))
+                            .border_color(theme.hairline())
                             .bg(theme.code_bg)
                             .px_4()
                             .py_3()
@@ -1962,10 +1955,9 @@ impl UtterApp {
                             )
                             .child(
                                 div()
-                                    .rounded(px(7.0))
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(theme.line)
-                                    })
+                                    .rounded(px(9.0))
+                                    .border(px(theme.border_width()))
+                                    .border_color(theme.hairline())
                                     .bg(theme.code_bg)
                                     .px_4()
                                     .py_3()

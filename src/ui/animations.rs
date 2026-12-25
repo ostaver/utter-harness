@@ -1181,7 +1181,17 @@ impl DnaHelixView {
         visible: bool,
         decor_live: bool,
         pulse_seq: u64,
-    ) {
+    ) -> bool {
+        let visual_changed = self.theme.mode != theme.mode
+            || self.theme.accent != theme.accent
+            || self.theme.fg != theme.fg
+            || (self.theme.dark_factor - theme.dark_factor).abs() > 1e-4
+            || (self.theme.contrast_factor - theme.contrast_factor).abs() > 1e-4
+            || self.motion != motion
+            || self.active != active
+            || self.visible != visible
+            || self.decor_live != decor_live
+            || self.pulse_seq != pulse_seq;
         self.theme = theme;
         if self.motion != motion {
             self.motion = motion;
@@ -1204,6 +1214,7 @@ impl DnaHelixView {
         if !decor_live || !visible {
             self.pacer.cancel();
         }
+        visual_changed
     }
 }
 
@@ -1523,35 +1534,24 @@ pub fn render_matrix_pill(
     shimmer: bool,
 ) -> impl IntoElement {
     let df = theme.dark_factor.clamp(0.0, 1.0);
+    let to_rgb = |c: Rgba| [c.r * 255.0, c.g * 255.0, c.b * 255.0];
 
-    let (dot_light, b_light, dot_dark, b_dark) = match phase {
+    let (dot_c, border_color) = match phase {
         AgentPhase::Thinking => (
-            [99.0, 91.0, 255.0],
-            rgba(0x635bffa6),
-            [160.0, 156.0, 255.0],
-            rgba(0x635bffb8),
+            hover_mix(theme.accent, theme.accent_ink, 0.45 * df),
+            with_alpha(theme.accent, lerp(0.65, 0.72, df)),
         ),
         AgentPhase::Reasoning => (
-            [83.0, 58.0, 253.0],
-            rgba(0x533afdad),
-            [130.0, 118.0, 255.0],
-            rgba(0xb2aeff94),
+            hover_mix(theme.violet, theme.accent_ink, 0.72 * df),
+            with_alpha(hover_mix(theme.violet, theme.accent_ink, df), 0.62),
         ),
         AgentPhase::Writing => (
-            [99.0, 91.0, 255.0],
-            rgba(0x635bffb8),
-            [178.0, 174.0, 255.0],
-            rgba(0x635bffc7),
+            hover_mix(theme.accent, theme.accent_ink, df),
+            with_alpha(theme.accent, lerp(0.72, 0.78, df)),
         ),
-        AgentPhase::Done => (
-            [10.0, 37.0, 64.0],
-            rgba(0x0a25405c),
-            [246.0, 249.0, 252.0],
-            rgba(0xf6f9fc52),
-        ),
+        AgentPhase::Done => (theme.fg, with_alpha(theme.fg, lerp(0.36, 0.32, df))),
     };
-    let dot_rgb = mix_rgb(dot_light, dot_dark, df);
-    let border_color: Hsla = color_mix(b_dark, b_light, df).into();
+    let dot_rgb = to_rgb(dot_c);
 
     let dot = hsla_from_rgb(dot_rgb[0], dot_rgb[1], dot_rgb[2], 1.0);
     let grid = matrix_grid(theme, phase, phase_elapsed_s, dot, 1.0);
@@ -1746,7 +1746,12 @@ fn paint_star_border(theme: UtterTheme, star: &StarBorderState, orbit: bool) -> 
                             point(px(ox + hx - bloom_r), px(oy + hy - bloom_r)),
                             size(px(bloom_r * 2.0), px(bloom_r * 2.0)),
                         ),
-                        hsla_from_rgb(246.0, 249.0, 252.0, 0.16 * glow * strength),
+                        hsla_from_rgb(
+                            head_rgb[0],
+                            head_rgb[1],
+                            head_rgb[2],
+                            0.16 * glow * strength,
+                        ),
                     )
                     .corner_radii(px(bloom_r)),
                 );
@@ -1759,7 +1764,12 @@ fn paint_star_border(theme: UtterTheme, star: &StarBorderState, orbit: bool) -> 
                             point(px(ox + hx - core_r), px(oy + hy - core_r)),
                             size(px(core_r * 2.0), px(core_r * 2.0)),
                         ),
-                        hsla_from_rgb(246.0, 249.0, 252.0, (0.95 * strength).min(1.0)),
+                        hsla_from_rgb(
+                            head_rgb[0],
+                            head_rgb[1],
+                            head_rgb[2],
+                            (0.95 * strength).min(1.0),
+                        ),
                     )
                     .corner_radii(px(core_r)),
                 );
@@ -1772,7 +1782,12 @@ fn paint_star_border(theme: UtterTheme, star: &StarBorderState, orbit: bool) -> 
                 if let Ok(path) = h_pb.build() {
                     window.paint_path(
                         path,
-                        hsla_from_rgb(246.0, 249.0, 252.0, (0.78 * strength).min(1.0)),
+                        hsla_from_rgb(
+                            head_rgb[0],
+                            head_rgb[1],
+                            head_rgb[2],
+                            (0.78 * strength).min(1.0),
+                        ),
                     );
                 }
                 let mut v_pb = PathBuilder::stroke(px(0.95));
@@ -1781,7 +1796,12 @@ fn paint_star_border(theme: UtterTheme, star: &StarBorderState, orbit: bool) -> 
                 if let Ok(path) = v_pb.build() {
                     window.paint_path(
                         path,
-                        hsla_from_rgb(246.0, 249.0, 252.0, (0.78 * strength).min(1.0)),
+                        hsla_from_rgb(
+                            head_rgb[0],
+                            head_rgb[1],
+                            head_rgb[2],
+                            (0.78 * strength).min(1.0),
+                        ),
                     );
                 }
             };

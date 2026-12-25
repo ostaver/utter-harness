@@ -22,18 +22,10 @@ mod prediction;
 pub(super) use prediction::PredictionUi;
 mod stagger;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PillTone {
-    Accent,
-    Ink,
-}
-
 #[derive(Clone, Copy)]
 enum ToolbarPill {
     Attach,
     Slash,
-    Deep,
-    Abl,
 }
 
 #[derive(Default)]
@@ -44,7 +36,7 @@ struct PillTrack {
 
 #[derive(Default)]
 pub(super) struct ComposerMotion {
-    pills: [PillTrack; 4],
+    pills: [PillTrack; 2],
 }
 
 const SLASH_COUNT: usize = SLASH_COMMANDS.len();
@@ -354,24 +346,16 @@ fn pill_press(mode: MotionMode, age: f32) -> f32 {
 }
 
 impl ComposerMotion {
-    pub(super) fn settle(&mut self, slash: bool, deep: bool, abl: bool) {
-        for (track, target) in self.pills.iter_mut().zip([false, slash, deep, abl]) {
+    pub(super) fn settle(&mut self, slash: bool) {
+        for (track, target) in self.pills.iter_mut().zip([false, slash]) {
             track.selection = if target { 1.0 } else { 0.0 };
             track.pressed_at = None;
         }
     }
 
-    pub(super) fn advance(
-        &mut self,
-        mode: MotionMode,
-        now: Instant,
-        dt: f32,
-        slash: bool,
-        deep: bool,
-        abl: bool,
-    ) -> bool {
+    pub(super) fn advance(&mut self, mode: MotionMode, now: Instant, dt: f32, slash: bool) -> bool {
         let mut animating = false;
-        for (track, target) in self.pills.iter_mut().zip([false, slash, deep, abl]) {
+        for (track, target) in self.pills.iter_mut().zip([false, slash]) {
             animating |= mode.approach(MotionCue::ComposerPill, &mut track.selection, target, dt);
             if let Some(at) = track.pressed_at {
                 if now.saturating_duration_since(at).as_secs_f32()
@@ -399,8 +383,6 @@ impl ToolbarPill {
         match self {
             Self::Attach => "cmp:pill:attach",
             Self::Slash => "cmp:pill:slash",
-            Self::Deep => "cmp:pill:deep",
-            Self::Abl => "cmp:pill:abl",
         }
     }
 
@@ -408,8 +390,6 @@ impl ToolbarPill {
         match self {
             Self::Attach => "attach",
             Self::Slash => "slash",
-            Self::Deep => "deep",
-            Self::Abl => "abl",
         }
     }
 }
@@ -577,7 +557,7 @@ impl UtterApp {
         let pill_tooltip = |pill: ToolbarPill, text, align_right| PillTooltip {
             text,
             presentation: (active_tip_pill == Some(pill.tooltip_key()) && tip_alpha > 0.01)
-                .then(|| (tip_alpha, px(36.0 - tip_rest * mode.travel(4.0, 2.0)))),
+                .then(|| (tip_alpha, px(52.0 - tip_rest * mode.travel(4.0, 2.0)))),
             align_right,
         };
         let ost_hover_p = if mode.expressive() {
@@ -593,8 +573,6 @@ impl UtterApp {
         let goal_mode = self.is_goal_mode();
         let book_readiness = self.book_readiness(cx);
         let books = book_readiness.books();
-        let deep_think = self.settings.reasoning_effort == "max";
-        let abl_enabled = self.env.abliterated_enabled(&self.settings);
 
         let focus_p = if mode.animated() {
             ease_in_out(self.composer_focus_anim)
@@ -603,10 +581,11 @@ impl UtterApp {
         } else {
             0.0
         };
-        let composer_shadow = if theme.contrast && focus_p > 0.0 {
+        let ring_strength = theme.contrast_factor.clamp(0.0, 1.0) * focus_p;
+        let composer_shadow = if ring_strength > 0.005 {
             let mut shadows = theme.shadow_composer_focus();
-            // The focus shadow inserts a crisp ring before the normal elevation.
-            shadows[1].color.a *= focus_p;
+            // Scale the focus ring smoothly across contrast and focus transitions.
+            shadows[1].color.a *= ring_strength * 0.48;
             shadows
         } else {
             theme.shadow_md()
@@ -629,7 +608,7 @@ impl UtterApp {
             .px_6()
             .pt_2()
             // Reserve bottom clearance so the composer never overlaps footer controls on narrow widths.
-            .pb(px(44.0))
+            .pb(px(40.0))
             .rounded_b(px(16.5))
             .bg(theme.bg)
             // Soft `.composer-fade` top gradient dissolving messages into the composer
@@ -662,9 +641,9 @@ impl UtterApp {
                             div()
                                 .id("scroll-bottom-btn")
                                 .occlude()
+                                .hint(text.scroll_to_bottom(), cx)
                                 .when(keyboard_enabled && scrolled_up, |el| el.tab_index(0))
                                 .role(Role::Button)
-                                .aria_label(text.scroll_to_bottom())
                                 .cursor_pointer()
                                 .absolute()
                                 .top(px(-46.0 + scroll_btn_rest * mode.travel(6.0, 2.0)))
@@ -675,10 +654,8 @@ impl UtterApp {
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(7.0))
-                                .when(theme.contrast, |el| {
-                                    el.border(px(1.5))
-                                        .border_color(hover_mix(theme.line_strong, theme.accent, hp))
-                                })
+                                .border(px(theme.border_width()))
+                                .border_color(hover_mix(theme.border_strong(), theme.accent, hp))
                                 .bg(hover_mix(theme.surface, theme.surface_2, hp))
                                 .shadow(theme.shadow_md())
                                 .active(|s| s.shadow(theme.shadow_sm()))
@@ -758,9 +735,9 @@ impl UtterApp {
                         let rest = 1.0 - panel_p;
                         let mask = palette.mask();
                         let border = if is_open {
-                            hover_mix(theme.line_strong, theme.accent, rest * 0.55)
+                            hover_mix(theme.border_strong(), theme.accent, rest * 0.45)
                         } else {
-                            theme.line_strong
+                            theme.border_strong()
                         };
                         let stagger = palette.cascade.and_then(|(at, rows)| {
                             (mode.expressive() && rows == ALL_SLASH_ROWS)
@@ -808,8 +785,9 @@ impl UtterApp {
                                     })
                                 })
                                 .opacity(panel_p)
-                                .rounded(px(7.0))
-                                .when(theme.contrast, |el| el.border(px(1.5)).border_color(border))
+                                .rounded(px(10.0))
+                                .border(px(theme.border_width()))
+                                .border_color(border)
                                 .bg(theme.surface)
                                 .shadow(theme.shadow_lg())
                                 .overflow_hidden()
@@ -823,8 +801,9 @@ impl UtterApp {
                                         .justify_between()
                                         .px_3()
                                         .py_2()
-                                        .rounded_t(px(5.5))
-                                        .when(theme.contrast, |el| el.border_b(px(1.5)).border_color(theme.line))
+                                        .rounded_t(px(8.5))
+                                        .border_b(px(theme.border_width()))
+                                        .border_color(theme.hairline())
                                         .bg(theme.slash_head_bg())
                                         .font_family(FONT_MONO)
                                         .text_size(px(10.0))
@@ -1047,7 +1026,7 @@ impl UtterApp {
                                                                         .child(icon.render(
                                                                             px(15.0),
                                                                             if selected {
-                                                                                theme.cloud
+                                                                                theme.on_accent
                                                                             } else {
                                                                                 theme.fg
                                                                             },
@@ -1124,15 +1103,20 @@ impl UtterApp {
                                 ),
                         )
                     })
-                    // Main `.composer-card`: focus tints the fill toward `accent_soft` over shadow-md;
-                    // contrast mode draws the 1.5px stroke and focus ring instead.
+                    // Main `.composer-card`: subtle hairline in Default, crisp 1.5px stroke and focus ring in Strong.
                     .child(
                         div()
-                            .rounded(px(7.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5))
-                                    .border_color(hover_mix(theme.line, theme.accent, focus_p))
-                            })
+                            .rounded(px(12.0))
+                            .border(px(theme.border_width()))
+                            .border_color(hover_mix(
+                                theme.hairline(),
+                                hover_mix(
+                                    theme.border_strong(),
+                                    theme.accent,
+                                    0.42 + 0.58 * theme.contrast_factor.clamp(0.0, 1.0),
+                                ),
+                                focus_p,
+                            ))
                             .bg(theme.focus_fill(theme.surface, focus_p))
                             .shadow(composer_shadow)
                             .p_2()
@@ -1207,7 +1191,7 @@ impl UtterApp {
                                                         .rounded(px(6.0))
                                                         .when(theme.contrast, |el| el.border(px(1.5)).border_color(theme.violet))
                                                         .bg(theme.accent)
-                                                        .child(Icon::Book.render(px(14.0), theme.cloud, hp_bi)),
+                                                        .child(Icon::Book.render(px(14.0), theme.on_accent, hp_bi)),
                                                 )
                                                 .child(
                                                     div()
@@ -1430,7 +1414,7 @@ impl UtterApp {
                                                         .bg(theme.accent)
                                                         .child(Icon::Bolt.render(
                                                             px(14.0),
-                                                            theme.cloud,
+                                                            theme.on_accent,
                                                             0.0,
                                                         )),
                                                 )
@@ -1617,15 +1601,14 @@ impl UtterApp {
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap_2()
-                                            // Attach icon pill
+                                            .gap_1()
+                                            // Attach icon button (no resting background, hover reveal)
                                             .child(self.render_toolbar_pill(
                                                 ToolbarPill::Attach,
                                                 "attach-pill",
                                                 Icon::Attach,
                                                 None,
                                                 None,
-                                                PillTone::Accent,
                                                 pill_tooltip(ToolbarPill::Attach, text.attach_tooltip(), false),
                                                 keyboard_enabled,
                                                 theme,
@@ -1633,14 +1616,13 @@ impl UtterApp {
                                                 |this, _, _, cx| this.pick_attachments(cx),
                                                 cx,
                                             ))
-                                            // Slash icon pill
+                                            // Slash icon button (no resting background, accent when open)
                                             .child(self.render_toolbar_pill(
                                                 ToolbarPill::Slash,
                                                 "slash-pill",
                                                 Icon::Slash,
                                                 None,
                                                 Some(self.slash_palette.is_open()),
-                                                PillTone::Accent,
                                                 pill_tooltip(ToolbarPill::Slash, text.commands_tooltip(), false),
                                                 keyboard_enabled,
                                                 theme,
@@ -1665,191 +1647,156 @@ impl UtterApp {
                                                     cx.notify();
                                                 },
                                                 cx,
-                                            ))
-                                            // Deep Think pill (solid Blurple when active)
-                                            .child(self.render_toolbar_pill(
-                                                ToolbarPill::Deep,
-                                                "deep-think-pill",
-                                                Icon::Atom,
-                                                Some(text.deep_think()),
-                                                Some(deep_think),
-                                                PillTone::Accent,
-                                                pill_tooltip(ToolbarPill::Deep, text.deep_think_tooltip(), false),
-                                                keyboard_enabled,
-                                                theme,
-                                                now,
-                                                |this, _, _, cx| {
-                                                    if this.settings.reasoning_effort == "max" {
-                                                        this.settings.reasoning_effort = this
-                                                            .prev_reasoning_effort
-                                                            .take()
-                                                            .unwrap_or_default();
-                                                    } else {
-                                                        let prev = this.settings.reasoning_effort.clone();
-                                                        this.prev_reasoning_effort =
-                                                            (!prev.is_empty()).then_some(prev);
-                                                        this.settings.reasoning_effort =
-                                                            "max".to_string();
-                                                    }
-                                                    this.persist();
-                                                    cx.notify();
-                                                },
-                                                cx,
-                                            ))
-                                            // Abliterated pill (inverted ink when active)
-                                            .when(abl_enabled, |el| {
-                                                el.child(self.render_toolbar_pill(
-                                                    ToolbarPill::Abl,
-                                                    "abliterated-pill",
-                                                    Icon::Bolt,
-                                                    Some(text.abliterated()),
-                                                    Some(self.settings.abliterated),
-                                                    PillTone::Ink,
-                                                    pill_tooltip(ToolbarPill::Abl, text.abliterated_tooltip(), true),
-                                                    keyboard_enabled,
-                                                    theme,
-                                                    now,
-                                                    |this, _, _, cx| {
-                                                        this.settings.abliterated =
-                                                            !this.settings.abliterated;
-                                                        this.persist();
-                                                        cx.notify();
-                                                    },
-                                                    cx,
-                                                ))
-                                            }),
+                                            )),
                                     )
-                                    // Send CTA (with real 60fps StarBorder orbiting light!) or Stop button
-                                    .child(if self.streaming() {
-                                        let stop_hp = self.hover_p("cmp:stop", HOVER_CONTROL, cx);
+                                    // Right controls: inline Context Window ring + Send / Stop squircle
+                                    .child(
                                         div()
-                                            .id("stop-btn")
-                                            .when(keyboard_enabled, |el| el.tab_index(0))
-                                            .role(Role::Button)
-                                            .aria_label(text.stop())
-                                            .cursor_pointer()
-                                            .relative()
                                             .flex()
-                                            .size(px(36.0))
                                             .items_center()
-                                            .justify_center()
-                                            .rounded(px(7.0))
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5))
-                                                    .border_color(hover_mix(theme.line_strong, theme.accent, stop_hp))
-                                                    .active(|s| s.border_color(theme.accent_ink))
+                                            .gap_1p5()
+                                            .when(used > 0 || limit.is_some(), |el| {
+                                                let hp_ctx = self.hover_p("cmp:context", HOVER_ICON, cx);
+                                                let ratio = limit.map(|max| used as f32 / max as f32);
+                                                let ring_frac = match ratio {
+                                                    Some(r) => r.clamp(if used > 0 { 0.04 } else { 0.0 }, 1.0),
+                                                    None => if used > 0 { 0.25 } else { 0.0 },
+                                                };
+                                                let track_color = with_alpha(theme.muted, 0.30);
+                                                let fill_color: Hsla = match ratio {
+                                                    Some(r) if r >= 0.90 => theme.danger.into(),
+                                                    Some(r) if r >= 0.75 => theme.accent.into(),
+                                                    _ => hover_mix(theme.muted, theme.fg, 0.72 + 0.28 * hp_ctx).into(),
+                                                };
+                                                let border_alpha = 0.55 + 0.45 * theme.contrast_factor.clamp(0.0, 1.0);
+                                                el.child(
+                                                    div()
+                                                        .id("context-usage")
+                                                        .context_hint(text.context_window(), cx)
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .size(px(32.0))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(7.0))
+                                                        .border(px(theme.border_width()))
+                                                        .border_color(hover_mix(
+                                                            gpui::rgba(0x00000000),
+                                                            theme.border_strong(),
+                                                            hp_ctx * border_alpha,
+                                                        ))
+                                                        .bg(hover_mix(
+                                                            gpui::rgba(0x00000000),
+                                                            theme.surface_2,
+                                                            hp_ctx,
+                                                        ))
+                                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                            this.set_hover("cmp:context", *hovered, cx);
+                                                        }))
+                                                        .child(render_progress_ring(
+                                                            16.0,
+                                                            2.0,
+                                                            ring_frac,
+                                                            track_color,
+                                                            fill_color,
+                                                        )),
+                                                )
                                             })
-                                            .bg(hover_mix(theme.surface_2, theme.fg, stop_hp))
-                                            .focus_visible(|s| {
-                                                if theme.contrast {
-                                                    s.shadow(theme.shadow_composer_focus())
-                                                } else {
-                                                    s.bg(theme.accent_soft)
-                                                }
-                                            })
-                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                this.set_hover("cmp:stop", *hovered, cx);
-                                            }))
-                                            .on_mouse_down(MouseButton::Left, keep_composer_focus)
-                                            .on_click(cx.listener(|this, ev, window, cx| {
-                                                this.stop_generation(cx);
-                                                this.restore_composer_focus_on_key_click(ev, window, cx);
-                                            }))
-                                            .when(
-                                                mode.expressive()
-                                                    && (self.star_border.flash > 0.01
-                                                        || !self.star_border.pulses.is_empty()),
-                                                |el| el.child(render_star_border_pulse(theme, &self.star_border)),
-                                            )
-                                            .child(Icon::Stop.render(px(15.0), hover_mix(theme.fg, theme.bg, stop_hp), stop_hp))
-                                    } else {
-                                        let send_hover_p = self.hover_p("cmp:send", HOVER_CONTROL, cx);
-                                        // `:hover:not(:disabled)` — no crossfade while disabled
-                                        let send_hp = if can_send { send_hover_p } else { 0.0 };
-                                        div()
-                                            .id("send-btn")
-                                            .role(Role::Button)
-                                            .aria_label(text.send())
-                                            .relative()
-                                            .flex()
-                                            .size(px(36.0))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(7.0))
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5))
-                                                    .border_color(hover_mix(theme.violet, theme.accent, send_hp))
-                                            })
-                                            .bg(hover_mix(theme.accent, theme.accent_hover, send_hp))
-                                            .when(can_send, |el| {
-                                                el.when(keyboard_enabled, |el| el.tab_index(0))
+                                            .child(if self.streaming() {
+                                                let stop_hp = self.hover_p("cmp:stop", HOVER_CONTROL, cx);
+                                                div()
+                                                    .id("stop-btn")
+                                                    .hint(text.stop(), cx)
+                                                    .when(keyboard_enabled, |el| el.tab_index(0))
+                                                    .role(Role::Button)
                                                     .cursor_pointer()
-                                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                        this.set_hover("cmp:send", *hovered, cx);
-                                                        this.star_border.set_hovered(*hovered && this.settings.motion.expressive());
-                                                    }))
-                                                    .shadow(mix_shadows(
-                                                        &theme.shadow_cta(),
-                                                        &theme.shadow_cta_hover(),
-                                                        send_hp,
-                                                    ))
-                                                    .active(|s| s.shadow(theme.shadow_cta_active()))
+                                                    .relative()
+                                                    .flex()
+                                                    .size(px(36.0))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(7.0))
+                                                    .border(px(theme.border_width()))
+                                                    .border_color(hover_mix(theme.border_strong(), theme.accent, stop_hp))
+                                                    .active(|s| s.border_color(theme.accent_ink))
+                                                    .bg(hover_mix(theme.surface_2, theme.fg, stop_hp))
                                                     .focus_visible(|s| {
                                                         if theme.contrast {
                                                             s.shadow(theme.shadow_composer_focus())
                                                         } else {
-                                                            s.bg(theme.accent_hover).shadow(theme.shadow_cta_hover())
+                                                            s.bg(theme.accent_soft)
                                                         }
                                                     })
+                                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                        this.set_hover("cmp:stop", *hovered, cx);
+                                                    }))
                                                     .on_mouse_down(MouseButton::Left, keep_composer_focus)
                                                     .on_click(cx.listener(|this, ev, window, cx| {
-                                                        this.send_current_input(cx);
+                                                        this.stop_generation(cx);
                                                         this.restore_composer_focus_on_key_click(ev, window, cx);
                                                     }))
-                                                    .when(mode.expressive(), |el| {
-                                                        el.child(render_star_border(theme, &self.star_border))
+                                                    .when(
+                                                        mode.expressive()
+                                                            && (self.star_border.flash > 0.01
+                                                                || !self.star_border.pulses.is_empty()),
+                                                        |el| el.child(render_star_border_pulse(theme, &self.star_border)),
+                                                    )
+                                                    .child(Icon::Stop.render(px(15.0), hover_mix(theme.fg, theme.bg, stop_hp), stop_hp))
+                                            } else {
+                                                let send_hover_p = self.hover_p("cmp:send", HOVER_CONTROL, cx);
+                                                // `:hover:not(:disabled)` — no crossfade while disabled
+                                                let send_hp = if can_send { send_hover_p } else { 0.0 };
+                                                div()
+                                                    .id("send-btn")
+                                                    .hint(text.send(), cx)
+                                                    .role(Role::Button)
+                                                    .relative()
+                                                    .flex()
+                                                    .size(px(36.0))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(7.0))
+                                                    .when(theme.contrast, |el| {
+                                                        el.border(px(1.5))
+                                                            .border_color(hover_mix(theme.violet, theme.accent, send_hp))
                                                     })
-                                            })
-                                            .when(!can_send, |el| el.opacity(0.38))
-                                            .child(Icon::Send.render(px(16.0), theme.cloud, send_hp))
-                                    }),
+                                                    .bg(hover_mix(theme.accent, theme.accent_hover, send_hp))
+                                                    .when(can_send, |el| {
+                                                        el.when(keyboard_enabled, |el| el.tab_index(0))
+                                                            .cursor_pointer()
+                                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                                this.set_hover("cmp:send", *hovered, cx);
+                                                                this.star_border.set_hovered(*hovered && this.settings.motion.expressive());
+                                                            }))
+                                                            .shadow(mix_shadows(
+                                                                &theme.shadow_cta(),
+                                                                &theme.shadow_cta_hover(),
+                                                                send_hp,
+                                                            ))
+                                                            .active(|s| s.shadow(theme.shadow_cta_active()))
+                                                            .focus_visible(|s| {
+                                                                if theme.contrast {
+                                                                    s.shadow(theme.shadow_composer_focus())
+                                                                } else {
+                                                                    s.bg(theme.accent_hover).shadow(theme.shadow_cta_hover())
+                                                                }
+                                                            })
+                                                            .on_mouse_down(MouseButton::Left, keep_composer_focus)
+                                                            .on_click(cx.listener(|this, ev, window, cx| {
+                                                                this.send_current_input(cx);
+                                                                this.restore_composer_focus_on_key_click(ev, window, cx);
+                                                            }))
+                                                            .when(mode.expressive(), |el| {
+                                                                el.child(render_star_border(theme, &self.star_border))
+                                                            })
+                                                    })
+                                                    .when(!can_send, |el| el.opacity(0.38))
+                                                    .child(Icon::Send.render(px(16.0), theme.on_accent, send_hp))
+                                            }),
+                                    ),
                             ),
                     ),
             )
-            .when(used > 0 || limit.is_some(), |el| {
-                el.child(
-                    div()
-                        .id("context-usage")
-                        .context_hint(text.context_used(), cx)
-                        .absolute()
-                        .bottom_3()
-                        .left_4()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_color(theme.muted)
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(1.0))
-                                .children((0..3).map(|i| {
-                                    let fill = limit.map_or(0.0, |max| {
-                                        (3.0 * used as f32 / max as f32 - i as f32).clamp(0.0, 1.0)
-                                    });
-                                    div()
-                                        .w(px(3.0))
-                                        .h(px(10.0))
-                                        .rounded(px(0.5))
-                                        .overflow_hidden()
-                                        .bg(with_alpha(theme.muted, 0.3))
-                                        .child(div().h_full().w(relative(fill)).bg(theme.muted))
-                                })),
-                        )
-                        .child(div().max_w(px(116.0)).truncate().child(text.context_readout(used, limit))),
-                )
-            })
             // Bottom-right Powered by OSTAVER animated 7-letter vector wordmark (`md:absolute md:right-4 md:bottom-3`)
             .child(
                 div()
@@ -1895,7 +1842,6 @@ impl UtterApp {
         icon: Icon,
         label: Option<&'static str>,
         active: Option<bool>,
-        tone: PillTone,
         tooltip: PillTooltip,
         keyboard_enabled: bool,
         theme: crate::theme::UtterTheme,
@@ -1909,49 +1855,29 @@ impl UtterApp {
             selection,
             press,
         } = self.toolbar_pill_paint(pill, now, cx);
-        let (on_bg, on_fg) = match tone {
-            PillTone::Accent => (
-                hover_mix(theme.accent, theme.accent_hover, hover),
-                theme.cloud,
-            ),
-            PillTone::Ink => (theme.fg, theme.bg),
-        };
+        let clear = gpui::rgba(0x00000000);
+        let on_bg = hover_mix(theme.accent, theme.accent_hover, hover);
+        let on_fg = theme.on_accent;
         let pressure = press.max(0.0);
-        let bg = hover_mix(
-            hover_mix(theme.bg, theme.surface_2, hover),
-            on_bg,
-            selection,
+        let cf = theme.contrast_factor.clamp(0.0, 1.0);
+        let bg = hover_mix(hover_mix(clear, theme.surface_2, hover), on_bg, selection);
+        let idle_border = hover_mix(clear, theme.border_strong(), hover * (0.55 + 0.45 * cf));
+        let on_border = hover_mix(theme.violet, theme.accent, hover);
+        let border = hover_mix(
+            hover_mix(idle_border, on_border, selection),
+            theme.accent_ink,
+            pressure * 0.34,
         );
-        let border = theme.contrast.then(|| {
-            let on_border = match tone {
-                PillTone::Accent => hover_mix(theme.violet, theme.accent, hover),
-                PillTone::Ink => hover_mix(theme.fg, theme.accent, hover),
-            };
-            hover_mix(
-                hover_mix(
-                    hover_mix(theme.line, theme.accent, hover * 0.70),
-                    on_border,
-                    selection,
-                ),
-                theme.accent_ink,
-                pressure * 0.34,
-            )
-        });
         let fg = hover_mix(hover_mix(theme.muted, theme.fg, hover), on_fg, selection);
-        let lift = hover * mode.travel(1.5, 0.0);
-        let glyph_scale = 1.0 + hover * mode.travel(0.09, 0.0) - press * mode.travel(0.13, 0.06);
-        let tuck = pressure * mode.travel(2.0, 1.0);
-        let elevation = (selection + hover * mode.travel(0.36, 0.15) * (1.0 - selection))
-            * (1.0 - pressure * 0.75);
-        let shadow = (elevation > 0.0).then(|| {
-            let mut stack = match tone {
-                PillTone::Accent => theme.shadow_pill_active(),
-                PillTone::Ink => theme.shadow_pill_ink(),
-            };
+        let glyph_scale = 1.0 + hover * mode.travel(0.05, 0.0) - press * mode.travel(0.10, 0.05);
+        let tuck = pressure * mode.travel(1.2, 0.6);
+        let elevation = selection * (1.0 - pressure * 0.75);
+        let shadow = (elevation > 0.01).then(|| {
+            let mut stack = theme.shadow_pill_active();
             for layer in &mut stack {
                 layer.color.a *= elevation;
                 if !layer.inset {
-                    layer.offset.y += px(lift - tuck);
+                    layer.offset.y += px(-tuck);
                 }
             }
             stack
@@ -1983,7 +1909,8 @@ impl UtterApp {
                     .min_h(px(32.0))
                     .gap(px(6.5))
                     .rounded(px(7.0))
-                    .when_some(border, |el, border| el.border(px(1.5)).border_color(border))
+                    .border(px(theme.border_width()))
+                    .border_color(border)
                     .bg(bg)
                     .px(if is_icon_only { px(7.0) } else { px(11.5) })
                     .py(px(6.0))
@@ -2027,7 +1954,7 @@ impl UtterApp {
                     .child(
                         div()
                             .relative()
-                            .top(px(tuck - lift))
+                            .top(px(tuck))
                             .size(px(15.0))
                             .flex_shrink_0()
                             .flex()
@@ -2036,27 +1963,26 @@ impl UtterApp {
                             .child(icon.render(px(15.0 * glyph_scale), fg, hover.max(selection))),
                     )
                     .when_some(label, |el, text| {
-                        el.child(div().relative().top(px(tuck - lift)).child(text))
+                        el.child(div().relative().top(px(tuck)).child(text))
                     }),
             )
-            // Floating tooltip positioned above the pill so it never clips off the bottom edge,
-            // at priority 1 (below modals/popovers).
-            .when_some(tooltip.presentation, |el, (alpha, bottom)| {
+            // Floating tooltip positioned cleanly in the footer strip below the composer
+            // so it never obscures typed draft text, at priority 1 (below modals/popovers).
+            .when_some(tooltip.presentation, |el, (alpha, top_offset)| {
                 el.child(
                     deferred(
                         div()
                             .absolute()
                             .when(tooltip.align_right, |d| d.right_0())
                             .when(!tooltip.align_right, |d| d.left_0())
-                            .bottom(bottom)
+                            .top(top_offset)
                             .opacity(alpha)
                             .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
                             .rounded(px(7.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line_strong)
-                            })
+                            .border(px(theme.border_width()))
+                            .border_color(theme.border_strong())
                             .bg(theme.surface)
                             .shadow(theme.shadow_md())
                             .text_size(px(11.2))
@@ -2069,6 +1995,65 @@ impl UtterApp {
             })
             .into_any_element()
     }
+}
+
+/// Crisp anti-aliased circular progress ring drawn clockwise from 12 o'clock.
+pub(super) fn render_progress_ring(
+    diameter: f32,
+    stroke: f32,
+    frac: f32,
+    track: Hsla,
+    fill: Hsla,
+) -> impl IntoElement {
+    let clamped = frac.clamp(0.0, 1.0);
+    div().size(px(diameter)).flex_shrink_0().child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                use std::f32::consts::{FRAC_PI_2, TAU};
+                let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                let r = ((f32::from(bounds.size.width).min(f32::from(bounds.size.height))
+                    - stroke)
+                    * 0.5)
+                    .max(1.0);
+
+                let steps = 40usize;
+                let mut track_pb = PathBuilder::stroke(px(stroke));
+                for i in 0..=steps {
+                    let a = -FRAC_PI_2 + TAU * (i as f32 / steps as f32);
+                    let p = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
+                    if i == 0 {
+                        track_pb.move_to(p);
+                    } else {
+                        track_pb.line_to(p);
+                    }
+                }
+                if let Ok(path) = track_pb.build() {
+                    window.paint_path(path, track);
+                }
+
+                if clamped > 0.001 {
+                    let arc_steps = ((steps as f32 * clamped).ceil() as usize).max(2);
+                    let mut arc_pb = PathBuilder::stroke(px(stroke));
+                    for i in 0..=arc_steps {
+                        let t = (i as f32 / arc_steps as f32) * clamped;
+                        let a = -FRAC_PI_2 + TAU * t;
+                        let p = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
+                        if i == 0 {
+                            arc_pb.move_to(p);
+                        } else {
+                            arc_pb.line_to(p);
+                        }
+                    }
+                    if let Ok(path) = arc_pb.build() {
+                        window.paint_path(path, fill);
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
 }
 
 #[cfg(test)]
@@ -2191,35 +2176,21 @@ mod motion_tests {
         let now = Instant::now();
         let full = MotionMode::Full;
         let mut motion = ComposerMotion::default();
-        let deep = ToolbarPill::Deep as usize;
-        motion.pills[deep].pressed_at = Some(now);
-        assert!(motion.advance(
-            full,
-            now + Duration::from_millis(70),
-            0.07,
-            true,
-            true,
-            false
-        ));
-        let selected = motion.pills[deep].selection;
+        let slash = ToolbarPill::Slash as usize;
+        motion.pills[slash].pressed_at = Some(now);
+        assert!(motion.advance(full, now + Duration::from_millis(70), 0.07, true));
+        let selected = motion.pills[slash].selection;
         assert!(selected > 0.0 && selected < 1.0);
         assert!(pill_press(full, 0.07) > 0.9);
-        assert!(motion.advance(
-            full,
-            now + Duration::from_millis(90),
-            0.02,
-            false,
-            false,
-            false
-        ));
+        assert!(motion.advance(full, now + Duration::from_millis(90), 0.02, false));
         assert!(
-            motion.pills[deep].selection < selected,
+            motion.pills[slash].selection < selected,
             "reverse from the current paint"
         );
-        motion.settle(false, true, false);
-        assert!(!motion.advance(MotionMode::None, now, 0.0, false, true, false));
-        assert_eq!(motion.pills[deep].selection, 1.0);
-        assert!(!motion.advance(full, now, 0.0, false, true, false));
+        motion.settle(true);
+        assert!(!motion.advance(MotionMode::None, now, 0.0, true));
+        assert_eq!(motion.pills[slash].selection, 1.0);
+        assert!(!motion.advance(full, now, 0.0, true));
         assert_eq!(pill_press(MotionMode::None, 0.07), 0.0);
     }
 }

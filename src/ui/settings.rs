@@ -155,7 +155,7 @@ pub struct SettingsUiState {
     folders_dim_p: f32,
     search_mode_p: f32,
     search_clear_p: f32,
-    selections: [Option<MotionTrack>; 4],
+    selections: [Option<MotionTrack>; 6],
     toggle_tracks: HashMap<&'static str, MotionTrack>,
     card_select: HashMap<&'static str, f32>,
     pill_active: HashMap<&'static str, f32>,
@@ -164,6 +164,7 @@ pub struct SettingsUiState {
     predictions_expand: f32,
     predictions_h: Rc<Cell<f32>>,
     model_menu_p: f32,
+    theme_menu_p: f32,
     override_banner_p: f32,
     override_banner_label: Option<String>,
     override_banner_h: Rc<Cell<f32>>,
@@ -177,6 +178,8 @@ pub struct SettingsUiState {
     temp_drag_p: f32,
     initialized_live: bool,
     body_scroll: ScrollHandle,
+    body_viewport_bottom: Rc<Cell<f32>>,
+    scroll_theme_menu_into_view: Rc<Cell<bool>>,
 }
 
 impl Default for SettingsUiState {
@@ -203,7 +206,7 @@ impl Default for SettingsUiState {
             folders_dim_p: 1.0,
             search_mode_p: 0.0,
             search_clear_p: 0.0,
-            selections: [None; 4],
+            selections: [None; 6],
             toggle_tracks: HashMap::new(),
             card_select: HashMap::new(),
             pill_active: HashMap::new(),
@@ -212,6 +215,7 @@ impl Default for SettingsUiState {
             predictions_expand: 0.0,
             predictions_h: Rc::new(Cell::new(0.0)),
             model_menu_p: 0.0,
+            theme_menu_p: 0.0,
             override_banner_p: 0.0,
             override_banner_label: None,
             override_banner_h: Rc::new(Cell::new(0.0)),
@@ -225,6 +229,8 @@ impl Default for SettingsUiState {
             temp_drag_p: 0.0,
             initialized_live: false,
             body_scroll: ScrollHandle::default(),
+            body_viewport_bottom: Rc::new(Cell::new(0.0)),
+            scroll_theme_menu_into_view: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -258,6 +264,8 @@ impl SettingsUiState {
         self.search_mode_p = 0.0;
         self.search_clear_p = 0.0;
         self.model_menu_p = 0.0;
+        self.theme_menu_p = 0.0;
+        self.scroll_theme_menu_into_view.set(false);
         self.reset_confirm_p = 0.0;
         self.temp_drag_p = 0.0;
         self.temp_display = None;
@@ -409,6 +417,7 @@ impl SettingsUiState {
                 self.nav_pill_h = None;
             }
             self.body_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.scroll_theme_menu_into_view.set(false);
         }
         self.active_tab = tab;
         self.confirm_reset = false;
@@ -600,6 +609,8 @@ impl SettingsUiState {
         self.temp_display = None;
         self.temp_drag_p = 0.0;
         self.model_menu_p = 0.0;
+        self.theme_menu_p = 0.0;
+        self.scroll_theme_menu_into_view.set(false);
         self.reset_confirm_p = 0.0;
         self.initialized_live = false;
         self.last_search_sig.clear();
@@ -612,18 +623,28 @@ enum Selector {
     SendKey,
     Contrast,
     Reasoning,
+    Motion,
+    ThemeGroup,
 }
 
 impl Selector {
     fn min_item_w(self, language: Language) -> f32 {
         match self {
             Self::Language => 92.0,
-            Self::SendKey => 98.0,
+            Self::SendKey => match language {
+                Language::English => 98.0,
+                Language::DevTerms => 0.0,
+            },
             Self::Contrast => match language {
-                Language::English => 60.0,
-                Language::DevTerms => 114.0,
+                Language::English => 74.0,
+                Language::DevTerms => 136.0,
             },
             Self::Reasoning => 0.0,
+            Self::Motion => match language {
+                Language::English => 84.0,
+                Language::DevTerms => 0.0,
+            },
+            Self::ThemeGroup => 34.0,
         }
     }
 }
@@ -744,14 +765,14 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Appearance,
             title: text.settings_theme(),
             description: text.settings_theme_desc(),
-            keywords: "theme palette light dark midnight auto system color appearance",
+            keywords: "theme palette preset cursor light dark midnight auto system color appearance background foreground accent",
         },
         SettingsSearchEntry {
             id: "contrast",
             tab: SettingsTab::Appearance,
             title: text.settings_contrast(),
             description: text.settings_contrast_desc(),
-            keywords: "contrast borders strokes hairlines outlines dividers edges focus ring",
+            keywords: "contrast default strong borders strokes hairlines outlines dividers edges focus ring",
         },
         SettingsSearchEntry {
             id: "motion",
@@ -1012,7 +1033,7 @@ fn render_animated_check_badge(
     };
     let check_p = checkmark_stroke_progress(s, motion);
     let disc_c = theme.accent;
-    let check_c = theme.cloud;
+    let check_c = theme.on_accent;
 
     div().size(px(size_px)).flex_shrink_0().relative().child(
         canvas(
@@ -1230,6 +1251,7 @@ impl UtterApp {
                 0.0
             };
             self.settings_ui.model_menu_p = if self.model_dropdown_open { 1.0 } else { 0.0 };
+            self.settings_ui.theme_menu_p = if self.theme_dropdown_open { 1.0 } else { 0.0 };
             self.settings_ui.override_banner_p = if self.session_model_override.is_some() {
                 1.0
             } else {
@@ -1391,6 +1413,12 @@ impl UtterApp {
             dt,
         );
         running |= mode.approach(
+            MotionCue::SettingsDropdown,
+            &mut ui.theme_menu_p,
+            self.theme_dropdown_open,
+            dt,
+        );
+        running |= mode.approach(
             MotionCue::SettingsAccordion,
             &mut ui.override_banner_p,
             self.session_model_override.is_some(),
@@ -1420,6 +1448,7 @@ impl UtterApp {
             ("theme:light", self.theme_mode == ThemeMode::Light),
             ("theme:dark", self.theme_mode == ThemeMode::Dark),
             ("theme:midnight", self.theme_mode == ThemeMode::Midnight),
+            ("theme:cursor", self.theme_mode == ThemeMode::Cursor),
             ("theme:auto", self.theme_mode == ThemeMode::Auto),
             ("motion:full", self.settings.motion == MotionMode::Full),
             (
@@ -1538,7 +1567,7 @@ impl UtterApp {
         running || tracks_running
     }
 
-    /// Compact segmented pill selector with sliding Blurple highlight.
+    /// Compact segmented pill selector with sliding neutral elevated capsule highlight.
     fn inline_selector<T: Copy + PartialEq + 'static, const N: usize>(
         &mut self,
         group: Selector,
@@ -1565,6 +1594,11 @@ impl UtterApp {
                     t.sample(Instant::now(), mode, MotionCue::SettingsSelection)
                 })
         });
+        let pill_border = hover_mix(
+            theme.border_strong(),
+            theme.fg,
+            0.14 * theme.contrast_factor.clamp(0.0, 1.0),
+        );
 
         let mut row = div().relative().flex().when_some(position, |row, x| {
             row.child(
@@ -1574,13 +1608,16 @@ impl UtterApp {
                     .bottom_0()
                     .left(relative(x / N as f32))
                     .w(relative(1.0 / N as f32))
-                    .px(px(1.5))
+                    .px(px(1.0))
                     .child(
                         div()
                             .size_full()
-                            .rounded(px(5.0))
-                            .bg(theme.accent)
-                            .shadow(theme.shadow_sm()),
+                            .when(compact_reasoning, |el| el.rounded(px(5.0)))
+                            .when(!compact_reasoning, |el| el.rounded_full())
+                            .border_1()
+                            .border_color(pill_border)
+                            .bg(theme.control_active_bg())
+                            .shadow(scale_shadows(&theme.shadow_sm(), 0.72)),
                     ),
             )
         });
@@ -1598,17 +1635,24 @@ impl UtterApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .mx(px(if compact_reasoning { 1.0 } else { 1.5 }))
+                    .mx(px(1.0))
                     .py(px(5.0))
-                    .px(px(if compact_reasoning { 4.0 } else { 10.0 }))
-                    .rounded(px(5.0))
-                    .bg(with_alpha(theme.surface_2, hp * (1.0 - coverage)))
+                    .px(px(if compact_reasoning {
+                        4.0
+                    } else if N >= 3 {
+                        8.0
+                    } else {
+                        11.0
+                    }))
+                    .when(compact_reasoning, |el| el.rounded(px(5.0)))
+                    .when(!compact_reasoning, |el| el.rounded_full())
+                    .bg(with_alpha(theme.surface_2, hp * 0.65 * (1.0 - coverage)))
                     .text_size(px(if compact_reasoning { 10.0 } else { 11.5 }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .whitespace_nowrap()
                     .text_color(hover_mix(
                         hover_mix(theme.muted, theme.fg, hp),
-                        theme.cloud,
+                        theme.fg,
                         ink,
                     ))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1622,6 +1666,8 @@ impl UtterApp {
                             }
                             cx.stop_propagation();
                             this.pending_settings_focus = true;
+                            this.model_dropdown_open = false;
+                            this.theme_dropdown_open = false;
                             if let Some(from) = selected
                                 && from != index
                                 && mode.animated()
@@ -1643,11 +1689,125 @@ impl UtterApp {
         }
         div()
             .p(px(2.5))
-            .rounded(px(7.0))
-            .when(theme.contrast, |el| {
-                el.border(px(1.5)).border_color(theme.line)
-            })
-            .bg(theme.bg)
+            .when(compact_reasoning, |el| el.rounded(px(7.0)))
+            .when(!compact_reasoning, |el| el.rounded_full())
+            .border(px(theme.border_width()))
+            .border_color(theme.hairline())
+            .bg(theme.control_track_bg())
+            .child(row)
+    }
+
+    /// Compact icon-only segmented pill selector (used for Auto / Light / Dark appearance).
+    fn inline_icon_selector<T: Copy + PartialEq + 'static, const N: usize>(
+        &mut self,
+        group: Selector,
+        current: impl Into<Option<T>>,
+        choices: [(T, &'static str, &'static str, &'static str); N],
+        select: fn(&mut Self, T, &mut Context<Self>),
+        theme: UtterTheme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let min_item_w = group.min_item_w(self.settings.language);
+        let slot = group as usize;
+        let selected = current
+            .into()
+            .and_then(|v| choices.iter().position(|(c, _, _, _)| *c == v));
+        let mode = self.settings.motion;
+        let track = self.settings_ui.selections[slot];
+        let position = selected.map(|index| {
+            let target = index as f32;
+            track
+                .filter(|t| t.to_value() == target)
+                .map_or(target, |t| {
+                    t.sample(Instant::now(), mode, MotionCue::SettingsSelection)
+                })
+        });
+        let pill_border = hover_mix(
+            theme.border_strong(),
+            theme.fg,
+            0.14 * theme.contrast_factor.clamp(0.0, 1.0),
+        );
+
+        let mut row = div().relative().flex().when_some(position, |row, x| {
+            row.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(x / N as f32))
+                    .w(relative(1.0 / N as f32))
+                    .px(px(1.0))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(pill_border)
+                            .bg(theme.control_active_bg())
+                            .shadow(scale_shadows(&theme.shadow_sm(), 0.72)),
+                    ),
+            )
+        });
+        for (index, (value, id, icon_path, hint)) in choices.into_iter().enumerate() {
+            let hp = self.hover_p(id, HOVER_CONTROL, cx);
+            let coverage = position.map_or(0.0, |x| (1.0 - (x - index as f32).abs()).max(0.0));
+            let ink = ((coverage - 0.4) * 5.0).clamp(0.0, 1.0);
+            row = row.child(
+                div()
+                    .id(id)
+                    .modal_hint(hint, cx)
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(min_item_w))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .mx(px(1.0))
+                    .rounded_full()
+                    .bg(with_alpha(theme.surface_2, hp * 0.65 * (1.0 - coverage)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(id, *hovered, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.settings_open {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            this.pending_settings_focus = true;
+                            this.model_dropdown_open = false;
+                            this.theme_dropdown_open = false;
+                            if let Some(from) = selected
+                                && from != index
+                                && mode.animated()
+                            {
+                                this.settings_ui.selections[slot] = Some(MotionTrack::retarget(
+                                    track.filter(|t| t.to_value() == from as f32),
+                                    from as f32,
+                                    index as f32,
+                                    Instant::now(),
+                                    mode,
+                                    MotionCue::SettingsSelection,
+                                ));
+                            }
+                            select(this, value, cx);
+                        }),
+                    )
+                    .child(svg().path(icon_path).size(px(14.0)).text_color(hover_mix(
+                        hover_mix(theme.muted, theme.fg, hp),
+                        theme.fg,
+                        ink,
+                    ))),
+            );
+        }
+        div()
+            .p(px(2.5))
+            .rounded_full()
+            .border(px(theme.border_width()))
+            .border_color(theme.hairline())
+            .bg(theme.control_track_bg())
             .child(row)
     }
 
@@ -1692,6 +1852,8 @@ impl UtterApp {
                     }
                     cx.stop_propagation();
                     this.pending_settings_focus = true;
+                    this.model_dropdown_open = false;
+                    this.theme_dropdown_open = false;
                     let next = !on;
                     this.settings_ui.start_toggle(
                         id,
@@ -1711,7 +1873,11 @@ impl UtterApp {
                     .w(px(38.0))
                     .h(px(21.0))
                     .rounded_full()
-                    .bg(hover_mix(theme.line_strong, theme.accent, t))
+                    .bg(hover_mix(
+                        hover_mix(theme.surface_2, theme.line_strong, 0.45),
+                        theme.accent,
+                        t,
+                    ))
                     .when(theme.contrast, |el| {
                         el.border_1()
                             .border_color(hover_mix(theme.line_strong, theme.violet, t))
@@ -1724,7 +1890,7 @@ impl UtterApp {
                             .w(px(knob_w))
                             .h(px(16.0))
                             .rounded_full()
-                            .bg(theme.cloud)
+                            .bg(hover_mix(theme.cloud, theme.on_accent, t))
                             .shadow(mix_shadows(
                                 &theme.shadow_sm(),
                                 &theme.shadow_md(),
@@ -1868,10 +2034,9 @@ impl UtterApp {
                     .opacity(p)
                     .w(modal_w)
                     .h(modal_h)
-                    .rounded(px(9.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line_strong)
-                    })
+                    .rounded(px(12.0))
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
                     .bg(theme.bg)
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
@@ -1883,8 +2048,9 @@ impl UtterApp {
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.pending_settings_focus = true;
-                                if this.model_dropdown_open {
+                                if this.model_dropdown_open || this.theme_dropdown_open {
                                     this.model_dropdown_open = false;
+                                    this.theme_dropdown_open = false;
                                 }
                                 cx.notify();
                             }),
@@ -1975,21 +2141,40 @@ impl UtterApp {
                                     ),
                             )
                             // Scrollable pane body
-                            .child(
+                            .child({
+                                let viewport_bottom = self.settings_ui.body_viewport_bottom.clone();
                                 div()
-                                    .id("settings-tab-body")
-                                    .track_scroll(&self.settings_ui.body_scroll)
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scroll()
-                                    .px_6()
-                                    .pb_5()
-                                    .pt_0p5()
                                     .flex()
                                     .flex_col()
-                                    .gap_4()
-                                    .child(body_content),
-                            ),
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                viewport_bottom.set(f32::from(bounds.bottom()));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-tab-body")
+                                            .track_scroll(&self.settings_ui.body_scroll)
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .px_6()
+                                            .pb_5()
+                                            .pt_0p5()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_4()
+                                            .child(body_content),
+                                    )
+                            }),
                     ),
             )
     }
@@ -2085,21 +2270,9 @@ impl UtterApp {
                             .h(px(pill_h))
                             .opacity(pill_alpha)
                             .rounded(px(7.0))
-                            .bg(theme.surface)
-                            .shadow(scale_shadows(&theme.shadow_sm(), pill_alpha))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line_strong)
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(3.5))
-                                    .top(px(5.5))
-                                    .bottom(px(5.5))
-                                    .w(px(3.0))
-                                    .rounded_full()
-                                    .bg(theme.accent),
-                            ),
+                            .bg(theme.control_active_bg())
+                            .border(px(theme.border_width()))
+                            .border_color(theme.hairline()),
                     )
                 })
             });
@@ -2183,21 +2356,17 @@ impl UtterApp {
                         .px_2p5()
                         .py(px(5.5))
                         .rounded(px(7.0))
-                        .when(fallback_active, |el| el.shadow(theme.shadow_sm()))
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(if fallback_active {
-                                theme.line_strong
-                            } else {
-                                hover_mix(gpui::rgba(0x00000000), theme.line, hp * (1.0 - active_p))
-                            })
+                        .when(fallback_active, |el| {
+                            el.border(px(theme.border_width()))
+                                .border_color(theme.hairline())
                         })
                         .bg(if fallback_active {
-                            theme.surface
+                            theme.control_active_bg()
                         } else {
                             hover_mix(
                                 gpui::rgba(0x00000000),
-                                theme.surface,
-                                hp * 0.72 * (1.0 - active_p),
+                                theme.surface_2,
+                                hp * 0.52 * (1.0 - active_p),
                             )
                         })
                         .opacity(dim_p)
@@ -2228,18 +2397,6 @@ impl UtterApp {
                             .absolute()
                             .inset_0(),
                         )
-                        .when(fallback_active, |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .left(px(3.5))
-                                    .top(px(5.5))
-                                    .bottom(px(5.5))
-                                    .w(px(3.0))
-                                    .rounded_full()
-                                    .bg(theme.accent),
-                            )
-                        })
                         .child(
                             div()
                                 .flex_1()
@@ -2247,7 +2404,6 @@ impl UtterApp {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .pl(px(4.0 * active_p))
                                 .child(
                                     svg()
                                         .path(tab.icon_path())
@@ -2255,7 +2411,7 @@ impl UtterApp {
                                         .flex_shrink_0()
                                         .text_color(hover_mix(
                                             hover_mix(theme.muted, theme.fg, hp),
-                                            theme.accent_ink,
+                                            theme.fg,
                                             active_p,
                                         )),
                                 )
@@ -2464,32 +2620,33 @@ impl UtterApp {
             .flex_shrink_0()
             .h_full()
             .bg(theme.sidebar)
-            .when(theme.contrast, |el| {
-                el.border_r(px(1.5)).border_color(theme.line)
-            })
+            .border_r(px(theme.border_width()))
+            .border_color(theme.hairline())
             .flex()
             .flex_col()
             // Search box
             .child(
-                div().flex_shrink_0().px_3().pt_2p5().pb_1p5().child(
+                div().flex_shrink_0().px_3().pt_3().pb_1p5().child(
                     div()
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .pl_2p5()
+                        .pl_3()
                         .pr_1p5()
-                        .rounded(px(7.0))
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(hover_mix(
-                                theme.line,
-                                theme.accent,
-                                search_focus_p,
-                            ))
-                        })
-                        .bg(theme.focus_fill(theme.surface, search_focus_p))
+                        .rounded_full()
+                        .border(px(theme.border_width()))
+                        .border_color(hover_mix(theme.hairline(), theme.accent, search_focus_p))
+                        .bg(theme.focus_fill(
+                            color_mix(
+                                hover_mix(theme.sidebar, theme.surface_2, 0.72),
+                                theme.surface,
+                                theme.dark_factor,
+                            ),
+                            search_focus_p,
+                        ))
                         .child(Icon::Search.render(
                             px(13.5),
-                            hover_mix(theme.muted, theme.accent_ink, search_focus_p),
+                            hover_mix(theme.muted, theme.fg, search_focus_p),
                             search_focus_p,
                         ))
                         .child(div().flex_1().min_w_0().child(search_view))
@@ -2549,9 +2706,8 @@ impl UtterApp {
                     .flex_shrink_0()
                     .px_2p5()
                     .py_2()
-                    .when(theme.contrast, |el| {
-                        el.border_t(px(1.5)).border_color(theme.line)
-                    })
+                    .border_t(px(theme.border_width()))
+                    .border_color(theme.hairline())
                     .child(
                         div()
                             .id("settings-identity-card")
@@ -2561,8 +2717,8 @@ impl UtterApp {
                             .rounded(px(7.0))
                             .bg(hover_mix(
                                 gpui::rgba(0x00000000),
-                                theme.surface,
-                                hp_identity,
+                                theme.surface_2,
+                                hp_identity * 0.65,
                             ))
                             .flex()
                             .items_center()
@@ -2593,7 +2749,7 @@ impl UtterApp {
                                         svg()
                                             .path("utter-swirl.svg")
                                             .size(px(18.0))
-                                            .text_color(theme.cloud),
+                                            .text_color(theme.on_accent),
                                     ),
                             )
                             .child(
@@ -2648,12 +2804,11 @@ impl UtterApp {
         if results.is_empty() {
             let hp_clear = self.hover_p("set:search-empty-clear", HOVER_CONTROL, cx);
             return div()
-                .rounded(px(8.0))
-                .bg(theme.surface)
-                .shadow(theme.shadow_sm())
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(theme.line)
-                })
+                .rounded(px(10.0))
+                .bg(theme.card_bg)
+                .shadow(theme.settings_card_shadow())
+                .border(px(theme.border_width()))
+                .border_color(theme.hairline())
                 .px_6()
                 .py_8()
                 .flex()
@@ -2742,7 +2897,9 @@ impl UtterApp {
                                     .size(px(30.0))
                                     .flex_shrink_0()
                                     .rounded(px(7.0))
-                                    .bg(theme.bg)
+                                    .border(px(theme.border_width()))
+                                    .border_color(theme.hairline())
+                                    .bg(theme.control_track_bg())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2832,14 +2989,32 @@ impl UtterApp {
         let pred_h = self.settings_ui.predictions_h.clone();
         let pred_live = composer.predictions;
 
-        let mut input_rows: Vec<AnyElement> = vec![
+        let send_key_row = if text == Language::DevTerms {
+            div()
+                .px_4()
+                .py_2p5()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(setting_row_copy(
+                    theme,
+                    text.settings_send_on_enter(),
+                    Some(text.settings_send_on_enter_desc().into()),
+                ))
+                .child(send_key_control)
+                .into_any_element()
+        } else {
             settings_row_layout(
                 theme,
                 text.settings_send_on_enter(),
                 Some(text.settings_send_on_enter_desc().into()),
                 send_key_control.into_any_element(),
             )
-            .into_any_element(),
+            .into_any_element()
+        };
+
+        let mut input_rows: Vec<AnyElement> = vec![
+            send_key_row,
             self.settings_toggle_row(
                 "predictions-toggle",
                 text.settings_predictions(),
@@ -2881,9 +3056,8 @@ impl UtterApp {
             .child(alt_row)
             .child(
                 div()
-                    .when(theme.contrast, |el| {
-                        el.border_t(px(1.0)).border_color(theme.line)
-                    })
+                    .border_t(px(theme.border_width()))
+                    .border_color(theme.hairline())
                     .child(timeout_row),
             )
             .into_any_element();
@@ -2961,27 +3135,121 @@ impl UtterApp {
         theme: UtterTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ThemeGroupChoice {
+            Auto,
+            Light,
+            Dark,
+        }
+
         let text = self.settings.language;
         let motion = self.settings.motion;
+        let interactive = self.settings_open;
         let pane_at = self.settings_ui.pane_opened_at;
         let pane_dir = self.settings_ui.pane_dir;
 
-        let theme_cards_spec = [
+        let active_group = match self.theme_mode {
+            ThemeMode::Auto => ThemeGroupChoice::Auto,
+            ThemeMode::Light => ThemeGroupChoice::Light,
+            ThemeMode::Dark | ThemeMode::Midnight | ThemeMode::Cursor => ThemeGroupChoice::Dark,
+        };
+
+        let theme_group_control = self.inline_icon_selector(
+            Selector::ThemeGroup,
+            active_group,
+            [
+                (
+                    ThemeGroupChoice::Auto,
+                    "theme-group-auto",
+                    "icons/monitor.svg",
+                    text.theme_auto(),
+                ),
+                (
+                    ThemeGroupChoice::Light,
+                    "theme-group-light",
+                    "icons/sun.svg",
+                    text.theme_light(),
+                ),
+                (
+                    ThemeGroupChoice::Dark,
+                    "theme-group-dark",
+                    "icons/moon.svg",
+                    text.theme_dark(),
+                ),
+            ],
+            |this, group, cx| {
+                let target = match group {
+                    ThemeGroupChoice::Auto => ThemeMode::Auto,
+                    ThemeGroupChoice::Light => ThemeMode::Light,
+                    ThemeGroupChoice::Dark => {
+                        if this.theme_mode.is_dark_preset() {
+                            this.theme_mode
+                        } else {
+                            this.last_dark_theme
+                        }
+                    }
+                };
+                this.set_theme_mode(target, cx);
+            },
+            theme,
+            cx,
+        );
+
+        let contrast_control = self.inline_selector(
+            Selector::Contrast,
+            self.settings.contrast,
+            [
+                Choice::new(false, "contrast-default", text.contrast_default()),
+                Choice::new(true, "contrast-strong", text.contrast_strong()),
+            ],
+            Self::set_contrast,
+            theme,
+            cx,
+        );
+
+        let motion_control = self.inline_selector(
+            Selector::Motion,
+            self.settings.motion,
+            [
+                Choice::new(MotionMode::Full, "motion-full", text.motion_full()),
+                Choice::new(
+                    MotionMode::Balanced,
+                    "motion-balanced",
+                    text.motion_balanced(),
+                ),
+                Choice::new(MotionMode::None, "motion-none", text.motion_none()),
+            ],
+            Self::set_motion,
+            theme,
+            cx,
+        );
+
+        let active_preset_label = match self.theme_mode {
+            ThemeMode::Cursor => text.theme_cursor(),
+            ThemeMode::Dark => text.theme_dark(),
+            ThemeMode::Midnight => text.theme_midnight(),
+            ThemeMode::Light => text.theme_light(),
+            ThemeMode::Auto => text.theme_auto(),
+        };
+        let dropdown_open = self.theme_dropdown_open;
+        let menu_p = self.settings_ui.theme_menu_p;
+        let menu_eased = ease_glide(menu_p);
+        let hp_preset = self.hover_p("set:theme-preset", HOVER_CONTROL, cx);
+
+        let preset_choices = [
             (
-                ThemeMode::Light,
-                "theme-light",
-                "set:theme:light",
-                "theme:light",
-                "icons/sun.svg",
-                text.theme_light(),
-                text.theme_light_desc(),
+                ThemeMode::Cursor,
+                "theme-cursor",
+                "set:theme:cursor",
+                "theme:cursor",
+                text.theme_cursor(),
+                text.theme_cursor_desc(),
             ),
             (
                 ThemeMode::Dark,
                 "theme-dark",
                 "set:theme:dark",
                 "theme:dark",
-                "icons/moon.svg",
                 text.theme_dark(),
                 text.theme_dark_desc(),
             ),
@@ -2990,227 +3258,267 @@ impl UtterApp {
                 "theme-midnight",
                 "set:theme:midnight",
                 "theme:midnight",
-                "icons/moon.svg",
                 text.theme_midnight(),
                 text.theme_midnight_desc(),
+            ),
+            (
+                ThemeMode::Light,
+                "theme-light",
+                "set:theme:light",
+                "theme:light",
+                text.theme_light(),
+                text.theme_light_desc(),
             ),
             (
                 ThemeMode::Auto,
                 "theme-auto",
                 "set:theme:auto",
                 "theme:auto",
-                "icons/monitor.svg",
                 text.theme_auto(),
                 text.theme_auto_desc(),
             ),
         ];
 
-        let mut theme_row_a = div().flex().gap_3();
-        let mut theme_row_b = div().flex().gap_3();
-        for (idx, (mode_val, id, hover_key, sel_key, icon, title, desc)) in
-            theme_cards_spec.into_iter().enumerate()
-        {
-            let selected = self.theme_mode == mode_val;
-            let sel = self.settings_ui.card_p(sel_key, selected);
-            let hp = self.hover_p(hover_key, HOVER_CARD, cx);
-            let rest_bg = hover_mix(theme.surface, theme.surface_2, hp);
-            let card = div()
-                .id(id)
-                .cursor_pointer()
-                .flex_1()
-                .min_w_0()
-                .rounded(px(8.0))
-                .p_3()
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(hover_mix(
-                        hover_mix(theme.line, theme.line_strong, hp),
-                        theme.accent,
-                        sel,
-                    ))
-                })
-                .bg(hover_mix(rest_bg, theme.accent_soft, sel))
-                .shadow(mix_shadows(
-                    &theme.shadow_sm(),
-                    &theme.shadow_md(),
-                    sel.max(hp * 0.55),
-                ))
+        let preset_trigger = div()
+            .id("theme-preset-trigger")
+            .cursor_pointer()
+            .min_w(px(138.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2p5()
+            .px_3p5()
+            .py(px(5.5))
+            .rounded_full()
+            .border(px(theme.border_width()))
+            .border_color(hover_mix(
+                hover_mix(theme.hairline(), theme.border_strong(), hp_preset),
+                theme.accent,
+                menu_p,
+            ))
+            .bg(hover_mix(
+                theme.control_track_bg(),
+                theme.control_active_bg(),
+                hp_preset.max(menu_eased * 0.75),
+            ))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_hover("set:theme-preset", *hovered, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if !this.settings_open {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.pending_settings_focus = true;
+                    this.theme_dropdown_open = !this.theme_dropdown_open;
+                    this.settings_ui
+                        .scroll_theme_menu_into_view
+                        .set(this.theme_dropdown_open);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg)
+                    .child(active_preset_label),
+            )
+            .child(
+                svg()
+                    .path("icons/chevron-down.svg")
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(hover_mix(theme.muted, theme.fg, hp_preset.max(menu_p)))
+                    .with_transformation(Transformation::rotate(radians(PI * menu_eased))),
+            );
+
+        let body_scroll = self.settings_ui.body_scroll.clone();
+        let viewport_bottom = self.settings_ui.body_viewport_bottom.clone();
+        let scroll_menu_flag = self.settings_ui.scroll_theme_menu_into_view.clone();
+
+        let preset_row_block = div()
+            .flex()
+            .flex_col()
+            .child(settings_row_layout(
+                theme,
+                text.settings_theme_preset(),
+                Some(text.settings_theme_preset_desc().into()),
+                preset_trigger.into_any_element(),
+            ))
+            .when(menu_p > 0.005, |el| {
+                let menu_live = interactive && dropdown_open;
+                let max_h = (360.0 * menu_eased).max(1.0);
+                el.child(
+                    div().px_4().pb_3().child(
+                        div()
+                            .id("theme-preset-menu")
+                            .relative()
+                            .opacity(ease_reveal(menu_p))
+                            .max_h(px(max_h))
+                            .overflow_y_scroll()
+                            .rounded(px(10.0))
+                            .border(px(theme.border_width()))
+                            .border_color(theme.border_strong())
+                            .bg(theme.bg)
+                            .p_1p5()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .when(menu_live, |el| {
+                                el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                            })
+                            .child(
+                                canvas(
+                                    move |bounds, window, _| {
+                                        if !scroll_menu_flag.get() || !dropdown_open {
+                                            return;
+                                        }
+                                        let vp_bottom = viewport_bottom.get();
+                                        let menu_bottom: f32 = bounds.bottom().into();
+                                        if vp_bottom > 1.0 && menu_bottom > vp_bottom - 8.0 {
+                                            let delta = menu_bottom - (vp_bottom - 16.0);
+                                            let before = body_scroll.offset();
+                                            body_scroll
+                                                .set_offset(point(before.x, before.y - px(delta)));
+                                            let after = body_scroll.offset();
+                                            if (f32::from(after.y) - f32::from(before.y)).abs()
+                                                > 0.5
+                                            {
+                                                window.refresh();
+                                            } else if menu_p >= 0.999 {
+                                                scroll_menu_flag.set(false);
+                                            }
+                                        } else if menu_p >= 0.999 {
+                                            scroll_menu_flag.set(false);
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .children(preset_choices.into_iter().map(
+                                |(mode_val, id, hover_key, sel_key, title, desc)| {
+                                    let selected = self.theme_mode == mode_val;
+                                    let sel = self.settings_ui.card_p(sel_key, selected);
+                                    let hp = self.hover_p(hover_key, HOVER_CONTROL, cx);
+                                    div()
+                                        .id(id)
+                                        .when(menu_live, |el| el.cursor_pointer())
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(7.0))
+                                        .border(px(1.0))
+                                        .border_color(hover_mix(
+                                            gpui::rgba(0x00000000),
+                                            theme.border_strong(),
+                                            sel.max(hp * 0.45),
+                                        ))
+                                        .bg(hover_mix(
+                                            hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface,
+                                                hp * 0.85,
+                                            ),
+                                            theme.control_active_bg(),
+                                            sel,
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                            this.set_hover(hover_key, *h, cx);
+                                        }))
+                                        .when(menu_live, |el| {
+                                            el.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if !this.settings_open {
+                                                        return;
+                                                    }
+                                                    cx.stop_propagation();
+                                                    this.pending_settings_focus = true;
+                                                    this.set_theme_mode(mode_val, cx);
+                                                    this.theme_dropdown_open = false;
+                                                    this.settings_ui
+                                                        .scroll_theme_menu_into_view
+                                                        .set(false);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .child(render_theme_preset_dots(mode_val, theme))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.fg)
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.muted)
+                                                                .child(desc),
+                                                        ),
+                                                ),
+                                        )
+                                        .when(sel > 0.01, |el| {
+                                            el.child(render_animated_check_badge(
+                                                15.0, sel, motion, theme,
+                                            ))
+                                        })
+                                },
+                            )),
+                    ),
+                )
+            });
+
+        let motion_row = if text == Language::DevTerms {
+            div()
+                .px_4()
+                .py_2p5()
                 .flex()
                 .flex_col()
-                .gap_2p5()
-                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                    this.set_hover(hover_key, *h, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if !this.settings_open {
-                            return;
-                        }
-                        cx.stop_propagation();
-                        this.pending_settings_focus = true;
-                        this.set_theme_mode(mode_val, cx);
-                    }),
-                )
-                .child(render_theme_swatch(mode_val, sel, hp, theme))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(svg().path(icon).size(px(14.0)).flex_shrink_0().text_color(
-                                    hover_mix(
-                                        hover_mix(theme.muted, theme.fg, hp),
-                                        theme.accent_ink,
-                                        sel,
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(hover_mix(theme.fg, theme.accent_ink, sel))
-                                        .child(title),
-                                ),
-                        )
-                        .when(sel > 0.01, |el| {
-                            el.child(render_animated_check_badge(16.0, sel, motion, theme))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .line_height(relative(1.38))
-                        .text_color(theme.muted)
-                        .child(desc),
-                );
-            if idx < 2 {
-                theme_row_a = theme_row_a.child(card);
-            } else {
-                theme_row_b = theme_row_b.child(card);
-            }
-        }
-
-        let contrast_control = self.inline_selector(
-            Selector::Contrast,
-            self.settings.contrast,
-            [
-                Choice::new(false, "contrast-off", text.contrast_off()),
-                Choice::new(true, "contrast-on", text.contrast_on()),
-            ],
-            Self::set_contrast,
-            theme,
-            cx,
-        );
-
-        let mut motion_cards = div().flex().gap_2p5();
-        for (choice, id, key, sel_key, label) in [
-            (
-                MotionMode::Full,
-                "motion-full",
-                "set:motion:full",
-                "motion:full",
-                text.motion_full(),
-            ),
-            (
-                MotionMode::Balanced,
-                "motion-balanced",
-                "set:motion:balanced",
-                "motion:balanced",
-                text.motion_balanced(),
-            ),
-            (
-                MotionMode::None,
-                "motion-none",
-                "set:motion:none",
-                "motion:none",
-                text.motion_none(),
-            ),
-        ] {
-            let selected = self.settings.motion == choice;
-            let sel = self.settings_ui.card_p(sel_key, selected);
-            let hp = self.hover_p(key, HOVER_CARD, cx);
-            let rest_bg = hover_mix(theme.surface, theme.surface_2, hp);
-            motion_cards = motion_cards.child(
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(8.0))
-                    .when(text == Language::DevTerms, |el| el.p_2p5())
-                    .when(text != Language::DevTerms, |el| el.p_3())
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(hover_mix(
-                            hover_mix(theme.line, theme.line_strong, hp),
-                            theme.accent,
-                            sel,
-                        ))
-                    })
-                    .bg(hover_mix(rest_bg, theme.accent_soft, sel))
-                    .shadow(mix_shadows(
-                        &theme.shadow_sm(),
-                        &theme.shadow_md(),
-                        sel.max(hp * 0.55),
-                    ))
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                        this.set_hover(key, *h, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if !this.settings_open {
-                                return;
-                            }
-                            cx.stop_propagation();
-                            this.pending_settings_focus = true;
-                            this.set_motion(choice, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(if text == Language::DevTerms {
-                                        11.5
-                                    } else {
-                                        13.0
-                                    }))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(hover_mix(theme.fg, theme.accent_ink, sel))
-                                    .child(label),
-                            )
-                            .when(sel > 0.01, |el| {
-                                el.child(render_animated_check_badge(15.0, sel, motion, theme))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(if text == Language::DevTerms {
-                                10.0
-                            } else {
-                                11.0
-                            }))
-                            .line_height(relative(1.4))
-                            .text_color(theme.muted)
-                            .child(text.motion_description(choice)),
-                    ),
-            );
-        }
+                .gap_2()
+                .child(setting_row_copy(
+                    theme,
+                    text.settings_motion(),
+                    Some(text.motion_description(self.settings.motion).into()),
+                ))
+                .child(motion_control)
+                .into_any_element()
+        } else {
+            settings_row_layout(
+                theme,
+                text.settings_motion(),
+                Some(text.motion_description(self.settings.motion).into()),
+                motion_control.into_any_element(),
+            )
+            .into_any_element()
+        };
 
         div()
             .flex()
@@ -3221,13 +3529,27 @@ impl UtterApp {
                 pane_at,
                 pane_dir,
                 motion,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(group_heading(theme, text.settings_theme()))
-                    .child(theme_row_a)
-                    .child(theme_row_b),
+                settings_section_group(
+                    theme,
+                    text.settings_group_appearance(),
+                    vec![
+                        settings_row_layout(
+                            theme,
+                            text.settings_theme(),
+                            Some(text.settings_theme_desc().into()),
+                            theme_group_control.into_any_element(),
+                        )
+                        .into_any_element(),
+                        settings_row_layout(
+                            theme,
+                            text.settings_contrast(),
+                            Some(text.settings_contrast_desc().into()),
+                            contrast_control.into_any_element(),
+                        )
+                        .into_any_element(),
+                        motion_row,
+                    ],
+                ),
             ))
             .child(settings_stagger_el(
                 1,
@@ -3236,29 +3558,32 @@ impl UtterApp {
                 motion,
                 settings_section_group(
                     theme,
-                    text.settings_group_surfaces(),
+                    text.settings_group_palette(),
                     vec![
+                        preset_row_block.into_any_element(),
                         settings_row_layout(
                             theme,
-                            text.settings_contrast(),
-                            Some(text.settings_contrast_desc().into()),
-                            contrast_control.into_any_element(),
+                            text.settings_theme_bg(),
+                            None,
+                            render_color_token_pill(theme.bg, theme).into_any_element(),
+                        )
+                        .into_any_element(),
+                        settings_row_layout(
+                            theme,
+                            text.settings_theme_fg(),
+                            None,
+                            render_color_token_pill(theme.fg, theme).into_any_element(),
+                        )
+                        .into_any_element(),
+                        settings_row_layout(
+                            theme,
+                            text.settings_theme_accent(),
+                            None,
+                            render_color_token_pill(theme.accent, theme).into_any_element(),
                         )
                         .into_any_element(),
                     ],
                 ),
-            ))
-            .child(settings_stagger_el(
-                2,
-                pane_at,
-                pane_dir,
-                motion,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(group_heading(theme, text.settings_motion()))
-                    .child(motion_cards),
             ))
             .into_any_element()
     }
@@ -3538,18 +3863,17 @@ impl UtterApp {
                             .gap_2()
                             .px_3()
                             .py_2()
-                            .rounded(px(7.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(hover_mix(
-                                    hover_mix(theme.line, theme.accent, menu_p),
-                                    theme.accent,
-                                    hp_model,
-                                ))
-                            })
-                            .bg(hover_mix(
-                                hover_mix(theme.bg, theme.surface_2, hp_model),
-                                theme.accent_soft,
+                            .rounded(px(8.0))
+                            .border(px(theme.border_width()))
+                            .border_color(hover_mix(
+                                hover_mix(theme.hairline(), theme.border_strong(), hp_model),
+                                theme.accent,
                                 menu_p,
+                            ))
+                            .bg(hover_mix(
+                                theme.control_track_bg(),
+                                theme.control_active_bg(),
+                                hp_model.max(menu_eased * 0.75),
                             ))
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 this.set_hover("set:model", *hovered, cx);
@@ -3677,10 +4001,9 @@ impl UtterApp {
                         .opacity(ease_reveal(menu_p))
                         .max_h(px(max_h))
                         .overflow_y_scroll()
-                        .rounded(px(7.0))
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(theme.line_strong)
-                        })
+                        .rounded(px(8.0))
+                        .border(px(theme.border_width()))
+                        .border_color(theme.border_strong())
                         .bg(theme.bg)
                         .p_1p5()
                         .flex()
@@ -3767,14 +4090,13 @@ impl UtterApp {
                             .px_2()
                             .py(px(3.0))
                             .rounded(px(5.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(hover_mix(
-                                    theme.line,
-                                    theme.accent,
-                                    temp_pulse,
-                                ))
-                            })
-                            .bg(hover_mix(theme.bg, theme.accent_soft, temp_pulse * 0.45))
+                            .border(px(theme.border_width()))
+                            .border_color(hover_mix(theme.hairline(), theme.accent, temp_pulse))
+                            .bg(hover_mix(
+                                theme.control_track_bg(),
+                                theme.accent_soft,
+                                temp_pulse * 0.45,
+                            ))
                             .font_family(FONT_MONO)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3891,10 +4213,7 @@ impl UtterApp {
                                     .w_full()
                                     .h(px(6.0))
                                     .rounded(px(4.0))
-                                    .when(theme.contrast, |el| {
-                                        el.border_1().border_color(theme.line)
-                                    })
-                                    .bg(theme.bg)
+                                    .bg(theme.surface_2)
                                     .overflow_hidden()
                                     .child(div().h_full().w(relative(temp_pct)).bg(theme.accent)),
                             )
@@ -3940,14 +4259,9 @@ impl UtterApp {
             .gap_2()
             .child(
                 div()
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(hover_mix(
-                            theme.line,
-                            theme.accent,
-                            sys_focus_p,
-                        ))
-                    })
+                    .rounded(px(8.0))
+                    .border(px(theme.border_width()))
+                    .border_color(hover_mix(theme.hairline(), theme.accent, sys_focus_p))
                     .bg(theme.focus_fill(theme.bg, sys_focus_p))
                     .child(sys_view),
             )
@@ -4057,7 +4371,6 @@ impl UtterApp {
             let selected = mode == choice;
             let sel = self.settings_ui.card_p(sel_key, selected);
             let hp = self.hover_p(hover_key, HOVER_CARD, cx);
-            let rest_bg = hover_mix(theme.surface, theme.surface_2, hp);
             connection_cards =
                 connection_cards.child(
                     div()
@@ -4065,16 +4378,19 @@ impl UtterApp {
                         .cursor_pointer()
                         .flex_1()
                         .min_w_0()
-                        .rounded(px(8.0))
+                        .rounded(px(10.0))
                         .p_3p5()
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(hover_mix(
-                                hover_mix(theme.line, theme.line_strong, hp),
-                                theme.accent,
-                                sel,
-                            ))
-                        })
-                        .bg(hover_mix(rest_bg, theme.accent_soft, sel))
+                        .border(px(theme.border_width()))
+                        .border_color(hover_mix(
+                            hover_mix(theme.hairline(), theme.border_strong(), hp),
+                            theme.accent,
+                            sel,
+                        ))
+                        .bg(hover_mix(
+                            hover_mix(theme.card_bg, theme.surface, hp),
+                            theme.accent_soft,
+                            sel,
+                        ))
                         .shadow(mix_shadows(
                             &theme.shadow_sm(),
                             &theme.shadow_md(),
@@ -4111,7 +4427,7 @@ impl UtterApp {
                                         .items_center()
                                         .justify_center()
                                         .child(svg().path(icon).size(px(14.5)).text_color(
-                                            hover_mix(theme.accent_ink, theme.cloud, sel),
+                                            hover_mix(theme.accent_ink, theme.on_accent, sel),
                                         )),
                                 )
                                 .when(sel > 0.01, |el| {
@@ -4325,7 +4641,7 @@ impl UtterApp {
                                     .shadow(theme.shadow_cta())
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.cloud)
+                                    .text_color(theme.on_accent)
                                     .on_hover(cx.listener(|this, h: &bool, _, cx| {
                                         this.set_hover("set:chatgpt-signin", *h, cx);
                                     }))
@@ -4885,7 +5201,7 @@ impl UtterApp {
                                 .w_full()
                                 .h(px(8.0))
                                 .rounded(px(4.0))
-                                .bg(theme.bg)
+                                .bg(theme.surface_2)
                                 .overflow_hidden()
                                 .child(div().h_full().w(relative(frac)).bg(bar_color)),
                         ),
@@ -4957,7 +5273,7 @@ impl UtterApp {
                                 .w_full()
                                 .h(px(8.0))
                                 .rounded(px(4.0))
-                                .bg(theme.bg)
+                                .bg(theme.surface_2)
                                 .overflow_hidden()
                                 .child(div().h_full().w(relative(anim_frac)).bg(theme.accent)),
                         ),
@@ -5102,12 +5418,11 @@ impl UtterApp {
             div()
                 .flex_1()
                 .min_w_0()
-                .rounded(px(8.0))
-                .bg(theme.surface)
-                .shadow(theme.shadow_sm())
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(theme.line)
-                })
+                .rounded(px(10.0))
+                .bg(theme.card_bg)
+                .shadow(scale_shadows(&theme.shadow_sm(), 0.55))
+                .border(px(theme.border_width()))
+                .border_color(theme.hairline())
                 .px_3()
                 .py_2p5()
                 .flex()
@@ -5423,108 +5738,121 @@ impl UtterApp {
     }
 }
 
-/// Renders a miniature workspace preview swatch using only `UtterTheme` tokens.
-fn render_theme_swatch(mode: ThemeMode, sel: f32, hp: f32, host_theme: UtterTheme) -> Div {
-    let emph = sel.max(hp * 0.7).clamp(0.0, 1.0);
-    let mini_window = |preview: UtterTheme| {
+/// Compact bordered color swatch pill (`[ ■ #101010 ]`) matching the Appearance palette rows.
+fn render_color_token_pill(color: Rgba, theme: UtterTheme) -> Div {
+    div()
+        .min_w(px(124.0))
+        .px_3()
+        .py(px(5.0))
+        .rounded_full()
+        .border(px(theme.border_width()))
+        .border_color(theme.hairline())
+        .bg(theme.control_track_bg())
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .size(px(14.0))
+                .flex_shrink_0()
+                .rounded(px(3.5))
+                .border_1()
+                .border_color(theme.border_strong())
+                .bg(color),
+        )
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .child(UtterTheme::hex_rgb(color)),
+        )
+}
+
+/// Compact 3-tone palette swatch preview shown beside each preset in the theme dropdown.
+fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
+    let swatch = |preview: UtterTheme| {
         div()
-            .flex_1()
-            .h_full()
-            .flex()
+            .w(px(32.0))
+            .h(px(22.0))
+            .flex_shrink_0()
+            .rounded(px(5.5))
+            .overflow_hidden()
+            .border_1()
+            .border_color(host_theme.border_strong())
             .bg(preview.bg)
+            .flex()
+            .child(div().w(px(10.0)).h_full().bg(preview.sidebar))
             .child(
                 div()
-                    .w(px(30.0))
+                    .flex_1()
                     .h_full()
-                    .bg(preview.sidebar)
-                    .p(px(5.0))
+                    .p(px(3.5))
                     .flex()
                     .flex_col()
-                    .gap(px(3.5))
+                    .justify_between()
                     .child(
                         div()
-                            .w(px(15.0 + 5.0 * emph))
-                            .h(px(5.0))
-                            .rounded(px(2.0))
-                            .bg(hover_mix(preview.accent, preview.accent_hover, emph * 0.35)),
+                            .w(px(12.0))
+                            .h(px(2.5))
+                            .rounded(px(1.5))
+                            .bg(with_alpha(preview.fg, 0.8)),
                     )
                     .child(
                         div()
-                            .w(px(14.0))
-                            .h(px(3.0))
-                            .rounded(px(1.5))
-                            .bg(with_alpha(preview.muted, 0.42)),
-                    )
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(div().size(px(5.5)).rounded_full().bg(preview.accent)),
+                    ),
+            )
+    };
+
+    match mode {
+        ThemeMode::Light => swatch(UtterTheme::for_mode(ThemeLook::Light)),
+        ThemeMode::Dark => swatch(UtterTheme::for_mode(ThemeLook::Dark)),
+        ThemeMode::Midnight => swatch(UtterTheme::for_mode(ThemeLook::Midnight)),
+        ThemeMode::Cursor => swatch(UtterTheme::for_mode(ThemeLook::Cursor)),
+        ThemeMode::Auto => div()
+            .w(px(32.0))
+            .h(px(22.0))
+            .flex_shrink_0()
+            .rounded(px(5.5))
+            .overflow_hidden()
+            .border_1()
+            .border_color(host_theme.border_strong())
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .bg(UtterTheme::light().bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .child(
                         div()
-                            .w(px(16.0))
-                            .h(px(3.0))
-                            .rounded(px(1.5))
-                            .bg(with_alpha(preview.muted, 0.28)),
+                            .size(px(5.0))
+                            .rounded_full()
+                            .bg(UtterTheme::light().accent),
                     ),
             )
             .child(
                 div()
                     .flex_1()
                     .h_full()
-                    .p(px(6.0))
+                    .bg(UtterTheme::dark().bg)
                     .flex()
-                    .flex_col()
-                    .justify_between()
+                    .items_center()
+                    .justify_center()
                     .child(
                         div()
-                            .w(px(44.0))
-                            .h(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(with_alpha(preview.fg, 0.55 + 0.2 * emph)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(16.0))
-                            .rounded(px(3.5))
-                            .bg(preview.surface)
-                            .px(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .w(px(36.0))
-                                    .h(px(3.0))
-                                    .rounded(px(1.5))
-                                    .bg(with_alpha(preview.muted, 0.4)),
-                            )
-                            .child(
-                                div()
-                                    .size(px(5.5 + 1.5 * emph))
-                                    .rounded_full()
-                                    .bg(preview.accent),
-                            ),
+                            .size(px(5.0))
+                            .rounded_full()
+                            .bg(UtterTheme::dark().accent),
                     ),
-            )
-    };
-
-    let container = div()
-        .w_full()
-        .h(px(46.0))
-        .rounded(px(6.0))
-        .overflow_hidden()
-        .flex()
-        .when(host_theme.contrast, |el| {
-            el.border_1()
-                .border_color(color_mix(host_theme.line, host_theme.surface, 0.7))
-        });
-
-    match mode {
-        ThemeMode::Light => container.child(mini_window(UtterTheme::for_mode(ThemeLook::Light))),
-        ThemeMode::Dark => container.child(mini_window(UtterTheme::for_mode(ThemeLook::Dark))),
-        ThemeMode::Midnight => {
-            container.child(mini_window(UtterTheme::for_mode(ThemeLook::Midnight)))
-        }
-        ThemeMode::Auto => container
-            .child(mini_window(UtterTheme::for_mode(ThemeLook::Light)))
-            .child(mini_window(UtterTheme::for_mode(ThemeLook::Dark))),
+            ),
     }
 }
 
@@ -5538,19 +5866,23 @@ pub(super) fn group_heading(theme: UtterTheme, text: &str) -> Div {
 
 pub(super) fn settings_card(theme: UtterTheme, rows: Vec<AnyElement>) -> Div {
     let mut card = div()
-        .rounded(px(8.0))
-        .when(theme.contrast, |el| {
-            el.border(px(1.5)).border_color(theme.line)
-        })
-        .bg(theme.surface)
-        .shadow(theme.shadow_sm())
+        .rounded(px(10.0))
+        .border(px(theme.border_width()))
+        .border_color(theme.hairline())
+        .bg(theme.card_bg)
+        .shadow(theme.settings_card_shadow())
         .flex()
         .flex_col()
         .overflow_hidden();
 
     for (idx, row) in rows.into_iter().enumerate() {
-        if idx > 0 && theme.contrast {
-            card = card.child(div().border_t(px(1.0)).border_color(theme.line).child(row));
+        if idx > 0 {
+            card = card.child(
+                div()
+                    .border_t(px(theme.border_width()))
+                    .border_color(theme.hairline())
+                    .child(row),
+            );
         } else {
             card = card.child(row);
         }
@@ -5634,10 +5966,8 @@ pub(super) fn settings_surface_btn(
         .px_3()
         .py_1p5()
         .rounded(px(7.0))
-        .when(theme.contrast, |el| {
-            el.border(px(1.5))
-                .border_color(hover_mix(theme.line, theme.line_strong, hp))
-        })
+        .border(px(theme.border_width()))
+        .border_color(hover_mix(theme.hairline(), theme.border_strong(), hp))
         .bg(hover_mix(theme.surface, theme.surface_2, hp))
         .shadow(mix_shadows(
             &theme.shadow_sm(),
@@ -5671,12 +6001,11 @@ pub(super) fn settings_action_btn(
         .px_3()
         .py_1p5()
         .rounded(px(7.0))
-        .when(theme.contrast, |el| {
-            el.border(px(1.5)).border_color(if accent {
-                hover_mix(theme.accent_soft_border().into(), theme.accent, hp)
-            } else {
-                hover_mix(theme.line, theme.line_strong, hp)
-            })
+        .border(px(theme.border_width()))
+        .border_color(if accent {
+            hover_mix(theme.accent_soft_border().into(), theme.accent, hp)
+        } else {
+            hover_mix(theme.hairline(), theme.border_strong(), hp)
         })
         .bg(if accent {
             hover_mix(theme.accent_soft, theme.surface_2, hp * 0.35)
@@ -5723,9 +6052,10 @@ fn shortcut_cap(label: &str, theme: UtterTheme) -> Div {
         .px_2()
         .py(px(2.5))
         .rounded(px(5.0))
-        .when(theme.contrast, |el| el.border_1().border_color(theme.line))
-        .bg(theme.bg)
-        .shadow(theme.shadow_sm())
+        .border_1()
+        .border_color(theme.hairline())
+        .bg(theme.control_track_bg())
+        .shadow(scale_shadows(&theme.shadow_sm(), 0.5))
         .font_family(FONT_MONO)
         .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
@@ -5793,10 +6123,8 @@ fn provider_field(
         .child(
             div()
                 .rounded(px(7.0))
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5))
-                        .border_color(hover_mix(theme.line, theme.accent, fp))
-                })
+                .border(px(theme.border_width()))
+                .border_color(hover_mix(theme.hairline(), theme.accent, fp))
                 .bg(theme.focus_fill(theme.bg, fp))
                 .child(view),
         )
@@ -5974,6 +6302,12 @@ mod settings_ui {
 
         let theme_hits = search_settings(Language::English, "midnight");
         assert!(theme_hits.iter().any(|e| e.tab == SettingsTab::Appearance));
+
+        let cursor_hits = search_settings(Language::English, "cursor");
+        assert!(cursor_hits.iter().any(|e| e.id == "theme"));
+
+        let strong_hits = search_settings(Language::English, "strong");
+        assert!(strong_hits.iter().any(|e| e.id == "contrast"));
 
         let multi = search_settings(Language::English, "api key");
         assert!(multi.iter().any(|e| e.tab == SettingsTab::Providers));

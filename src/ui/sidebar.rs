@@ -105,7 +105,7 @@ impl UtterApp {
                                                 svg()
                                                     .path("utter-swirl.svg")
                                                     .size_full()
-                                                    .text_color(theme.cloud),
+                                                    .text_color(theme.on_accent),
                                             ),
                                     )
                                     .child(
@@ -263,14 +263,13 @@ impl UtterApp {
                                         .gap_1()
                                         .pl_2p5()
                                         .pr_1()
-                                        .rounded(px(7.0))
-                                        .when(theme.contrast, |el| {
-                                            el.border(px(1.5)).border_color(hover_mix(
-                                                theme.line,
-                                                theme.accent,
-                                                search_fp,
-                                            ))
-                                        })
+                                        .rounded(px(8.0))
+                                        .border(px(theme.border_width()))
+                                        .border_color(hover_mix(
+                                            theme.hairline(),
+                                            theme.accent,
+                                            search_fp,
+                                        ))
                                         .bg(theme.focus_fill(theme.surface, search_fp))
                                         .child(Icon::Search.render(
                                             px(14.0),
@@ -336,12 +335,12 @@ impl UtterApp {
                                 .w_full()
                                 .items_center()
                                 .justify_between()
-                                .rounded(px(7.0))
+                                .rounded(px(8.0))
                                 .px(px(14.0))
                                 .py(px(10.0))
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.cloud)
+                                .text_color(theme.on_accent)
                                 .bg(hover_mix(theme.accent, theme.accent_hover, hp_new_chat))
                                 .when(theme.contrast, |el| {
                                     el.border(px(1.5)).border_color(hover_mix(
@@ -370,7 +369,11 @@ impl UtterApp {
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .child(Icon::New.render(px(16.0), theme.cloud, hp_new_chat))
+                                        .child(Icon::New.render(
+                                            px(16.0),
+                                            theme.on_accent,
+                                            hp_new_chat,
+                                        ))
                                         .child(text.new_chat()),
                                 )
                                 .child(
@@ -386,7 +389,7 @@ impl UtterApp {
                                                 .text_size(px(9.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(crate::theme::with_alpha(
-                                                    theme.cloud,
+                                                    theme.on_accent,
                                                     0.62,
                                                 ))
                                                 .child("+"),
@@ -457,9 +460,8 @@ impl UtterApp {
                         div()
                             .mx_3()
                             .flex_shrink_0()
-                            .when(theme.contrast, |el| {
-                                el.border_t(px(1.5)).border_color(theme.line)
-                            })
+                            .border_t(px(theme.border_width()))
+                            .border_color(theme.hairline())
                             .py_3()
                             .px_0p5()
                             .flex()
@@ -496,6 +498,9 @@ impl UtterApp {
                                 );
                                 let settings_morph = hp_settings.max(settings_p);
                                 let hp_theme = self.hover_p("sb:theme", HOVER_CONTROL, cx);
+                                let clear = gpui::rgba(0x00000000);
+                                let border_alpha =
+                                    0.55 + 0.45 * theme.contrast_factor.clamp(0.0, 1.0);
                                 div()
                                     .flex()
                                     .items_center()
@@ -510,23 +515,18 @@ impl UtterApp {
                                             .items_center()
                                             .justify_center()
                                             .rounded(px(7.0))
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    hover_mix(
-                                                        theme.line,
-                                                        theme.line_strong,
-                                                        hp_settings,
-                                                    ),
-                                                    theme.accent,
-                                                    settings_p,
-                                                ))
-                                            })
-                                            .bg(hover_mix(
+                                            .border(px(theme.border_width()))
+                                            .border_color(hover_mix(
                                                 hover_mix(
-                                                    theme.surface,
-                                                    theme.surface_2,
-                                                    hp_settings,
+                                                    clear,
+                                                    theme.border_strong(),
+                                                    hp_settings * border_alpha,
                                                 ),
+                                                theme.accent,
+                                                settings_p,
+                                            ))
+                                            .bg(hover_mix(
+                                                hover_mix(clear, theme.surface_2, hp_settings),
                                                 theme.accent_soft,
                                                 settings_p,
                                             ))
@@ -569,14 +569,13 @@ impl UtterApp {
                                             .items_center()
                                             .justify_center()
                                             .rounded(px(7.0))
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    theme.line,
-                                                    theme.line_strong,
-                                                    hp_theme,
-                                                ))
-                                            })
-                                            .bg(hover_mix(theme.surface, theme.surface_2, hp_theme))
+                                            .border(px(theme.border_width()))
+                                            .border_color(hover_mix(
+                                                clear,
+                                                theme.border_strong(),
+                                                hp_theme * border_alpha,
+                                            ))
+                                            .bg(hover_mix(clear, theme.surface_2, hp_theme))
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                 this.set_hover("sb:theme", *hovered, cx);
                                             }))
@@ -658,12 +657,11 @@ impl UtterApp {
                 .justify_between()
                 .gap_1()
                 .rounded(px(7.0))
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(if is_active {
-                        theme.line_strong
-                    } else {
-                        hover_mix(gpui::rgba(0x00000000), theme.line, row_hp)
-                    })
+                .border(px(theme.border_width()))
+                .border_color(if is_active {
+                    theme.border_strong()
+                } else {
+                    hover_mix(gpui::rgba(0x00000000), theme.hairline(), row_hp)
                 })
                 .bg(hover_mix(
                     if is_active {
@@ -1114,14 +1112,14 @@ fn kbd_key(label: &str, theme: crate::theme::UtterTheme) -> Div {
         .rounded(px(5.0))
         .when(theme.contrast, |el| {
             el.border_1()
-                .border_color(crate::theme::with_alpha(theme.cloud, 0.34))
+                .border_color(crate::theme::with_alpha(theme.on_accent, 0.34))
         })
-        .bg(crate::theme::with_alpha(theme.cloud, 0.14))
+        .bg(crate::theme::with_alpha(theme.on_accent, 0.14))
         .shadow(theme.shadow_kbd_key())
         .font_family(FONT_MONO)
         .text_size(px(10.0))
         .font_weight(FontWeight::BOLD)
-        .text_color(theme.cloud)
+        .text_color(theme.on_accent)
         .child(label.to_string())
 }
 

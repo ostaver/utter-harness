@@ -11,6 +11,7 @@ use crate::ui::app::{CompletionOverrides, UtterApp};
 use crate::ui::icons::Icon;
 use crate::ui::markdown::render_markdown;
 use crate::ui::thread_find::FindChange;
+use crate::ui::tooltip::ControlHint;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -499,7 +500,7 @@ impl UtterApp {
                                         svg()
                                             .path("utter-swirl.svg")
                                             .size_full()
-                                            .text_color(theme.cloud),
+                                            .text_color(theme.on_accent),
                                     ),
                             ),
                     )
@@ -648,7 +649,7 @@ impl UtterApp {
                                             .bg(hover_mix(theme.bg, theme.accent, hp))
                                             .child(
                                                 svg().path(icon_path).size(px(17.0)).text_color(
-                                                    hover_mix(theme.fg, theme.cloud, hp),
+                                                    hover_mix(theme.fg, theme.on_accent, hp),
                                                 ),
                                             ),
                                     )
@@ -843,9 +844,12 @@ impl UtterApp {
                                     .items_end()
                                     .child(
                                         div()
-                                            .rounded(px(7.0))
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(theme.line_strong)
+                                            .rounded(px(10.0))
+                                            .border(px(theme.border_width()))
+                                            .border_color(if theme.contrast {
+                                                theme.line_strong
+                                            } else {
+                                                theme.hairline()
                                             })
                                             .bg(theme.surface_2)
                                             .px_4()
@@ -957,6 +961,7 @@ impl UtterApp {
                                                         this.mark_copied(ck.clone(), content, cx);
                                                     }
                                                 }),
+                                                cx,
                                             ))
                                             .child(icon_action_btn(
                                                 "edit-user",
@@ -985,6 +990,7 @@ impl UtterApp {
                                                         .clone();
                                                     fh.focus(window, cx);
                                                 }),
+                                                cx,
                                             )),
                                     ),
                             ),
@@ -1232,7 +1238,7 @@ impl UtterApp {
                                                 ))
                                                 .text_size(px(11.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.cloud)
+                                                .text_color(theme.on_accent)
                                                 .bg(hover_mix(
                                                     theme.accent,
                                                     theme.accent_hover,
@@ -1477,6 +1483,7 @@ impl UtterApp {
                                                     this.mark_copied(ck.clone(), content, cx);
                                                 }
                                             }),
+                                            cx,
                                         ))
                                         .when(
                                             is_last
@@ -1509,6 +1516,7 @@ impl UtterApp {
                                                             cx,
                                                         );
                                                     }),
+                                                    cx,
                                                 ))
                                             },
                                         ),
@@ -1558,7 +1566,7 @@ impl UtterApp {
                                         svg()
                                             .path("utter-swirl.svg")
                                             .size_full()
-                                            .text_color(theme.cloud)
+                                            .text_color(theme.on_accent)
                                             .when(mode.expressive() && enter_rest > 0.0, |el| {
                                                 let scale = 1.0 - enter_rest * 0.12;
                                                 el.with_transformation(Transformation::scale(size(
@@ -1754,22 +1762,26 @@ fn icon_action_btn(
     theme: crate::theme::UtterTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &Context<UtterApp>,
 ) -> impl IntoElement {
+    let border_alpha = 0.5 + 0.5 * theme.contrast_factor.clamp(0.0, 1.0);
     div()
         .id(id)
+        .hint(label, cx)
         .when(keyboard_enabled, |el| el.tab_index(0))
         .role(gpui::Role::Button)
-        .aria_label(label)
         .cursor_pointer()
         .flex()
         .size(px(28.0))
         .items_center()
         .justify_center()
         .rounded(px(6.0))
-        .when(theme.contrast, |el| {
-            el.border(px(1.5))
-                .border_color(hover_mix(gpui::rgba(0x00000000), theme.line, hp))
-        })
+        .border(px(theme.border_width()))
+        .border_color(hover_mix(
+            gpui::rgba(0x00000000),
+            theme.border_strong(),
+            hp * border_alpha,
+        ))
         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp))
         .active(|s| s.bg(theme.accent_soft))
         .focus_visible(|s| {

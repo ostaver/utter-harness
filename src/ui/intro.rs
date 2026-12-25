@@ -5,8 +5,8 @@ use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::{AgentPhase, MotionMode, ProviderMode};
 use crate::theme::{
-    ThemeMode, UtterTheme, ease_crossfade, ease_reveal, ease_spring, hover_mix, mix_shadows,
-    reveal, with_alpha,
+    ThemeLook, ThemeMode, UtterTheme, ease_crossfade, ease_reveal, ease_spring, hover_mix,
+    mix_shadows, reveal, with_alpha,
 };
 use crate::ui::animations::{
     HOVER_CONTROL, render_accretion, render_intro_glow, render_matrix_pill, render_signal_line,
@@ -199,7 +199,7 @@ fn emblem_scaled(theme: UtterTheme, base_size: f32, swirl_rot: f32, scale: f32) 
                 .path("utter-swirl.svg")
                 .size(px(base_size))
                 .flex_shrink_0()
-                .text_color(theme.cloud)
+                .text_color(theme.on_accent)
                 .with_transformation(
                     Transformation::rotate(radians(swirl_rot)).with_scaling(size(scale, scale)),
                 ),
@@ -1076,7 +1076,7 @@ impl UtterApp {
                 div()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.cloud)
+                    .text_color(theme.on_accent)
                     .child(label),
             )
             .child(
@@ -1088,14 +1088,15 @@ impl UtterApp {
                     .px(px(6.0))
                     .rounded(px(5.0))
                     .when(theme.contrast, |el| {
-                        el.border_1().border_color(with_alpha(theme.cloud, 0.34))
+                        el.border_1()
+                            .border_color(with_alpha(theme.on_accent, 0.34))
                     })
-                    .bg(with_alpha(theme.cloud, 0.14))
+                    .bg(with_alpha(theme.on_accent, 0.14))
                     .shadow(theme.shadow_kbd_key())
                     .font_family(FONT_MONO)
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.cloud)
+                    .text_color(theme.on_accent)
                     .child("\u{21B5}"),
             )
     }
@@ -1360,7 +1361,7 @@ impl UtterApp {
                                 .bg(hover_mix(theme.bg, theme.accent, h))
                                 .child(svg().path(*icon).size(px(15.0)).text_color(hover_mix(
                                     theme.fg,
-                                    theme.cloud,
+                                    theme.on_accent,
                                     h,
                                 ))),
                         )
@@ -1559,17 +1560,25 @@ impl UtterApp {
             .justify_center()
             .py(px(6.0))
             .px_3()
-            .rounded(px(5.0))
+            .rounded_full()
+            .when(selected, |el| {
+                el.border_1().border_color(hover_mix(
+                    theme.border_strong(),
+                    theme.fg,
+                    0.14 * theme.contrast_factor.clamp(0.0, 1.0),
+                ))
+            })
             .bg(if selected {
-                theme.accent
+                theme.control_active_bg()
             } else {
-                hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp)
+                hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp * 0.7)
             })
             .when(selected, |el| el.shadow(theme.shadow_sm()))
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
             .text_color(if selected {
-                theme.cloud
+                theme.fg
             } else {
                 hover_mix(theme.muted, theme.fg, hp)
             })
@@ -1584,6 +1593,7 @@ impl UtterApp {
 
     fn intro_control_welcome(&self, theme: UtterTheme, cx: &mut Context<Self>) -> AnyElement {
         let text = self.settings.language;
+        let look = self.theme_look();
         let set_theme = |mode: ThemeMode| {
             move |this: &mut Self, cx: &mut Context<Self>| {
                 this.set_theme_mode(mode, cx);
@@ -1593,21 +1603,33 @@ impl UtterApp {
         let light = self.intro_seg(
             "intro:theme-light",
             text.intro_light(),
-            !self.theme_look().is_dark(),
+            !look.is_dark(),
             set_theme(ThemeMode::Light),
             cx,
         );
         let dark = self.intro_seg(
             "intro:theme-dark",
             text.intro_dark(),
-            self.theme_look().is_dark(),
+            look.is_dark() && look != ThemeLook::Cursor,
             set_theme(ThemeMode::Dark),
             cx,
         );
+        let cursor = self.intro_seg(
+            "intro:theme-cursor",
+            text.intro_cursor(),
+            look == ThemeLook::Cursor,
+            set_theme(ThemeMode::Cursor),
+            cx,
+        );
+
+        let max_w = match text {
+            Language::English => 276.0,
+            Language::DevTerms => 372.0,
+        };
 
         div()
             .w_full()
-            .max_w(px(202.0))
+            .max_w(px(max_w))
             .flex()
             .flex_col()
             .gap_1p5()
@@ -1623,13 +1645,13 @@ impl UtterApp {
                     .flex()
                     .gap(px(3.0))
                     .p(px(3.0))
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.line)
-                    })
-                    .bg(theme.surface)
+                    .rounded_full()
+                    .border(px(theme.border_width()))
+                    .border_color(theme.hairline())
+                    .bg(theme.control_track_bg())
                     .child(light)
-                    .child(dark),
+                    .child(dark)
+                    .child(cursor),
             )
             .into_any_element()
     }
@@ -1870,7 +1892,7 @@ impl UtterApp {
                             .shadow(theme.shadow_cta())
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.cloud)
+                            .text_color(theme.on_accent)
                             .on_hover(cx.listener(|this, h: &bool, _, cx| {
                                 this.set_hover("intro:chatgpt-signin", *h, cx);
                             }))

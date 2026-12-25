@@ -1070,6 +1070,10 @@ pub struct PersistedState {
     /// Chats currently open as tabs, in tab order.
     #[serde(default)]
     pub open_tabs: Vec<String>,
+    /// Most recently chosen explicit dark theme (`Dark`, `Midnight`, or `Cursor`)
+    /// so toggling away from `Light` restores it across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dark_theme: Option<ThemeMode>,
 }
 
 impl Default for PersistedState {
@@ -1082,6 +1086,7 @@ impl Default for PersistedState {
             sidebar_collapsed: false,
             intro_seen: false,
             open_tabs: Vec::new(),
+            last_dark_theme: None,
         }
     }
 }
@@ -1293,5 +1298,29 @@ mod settings_validation_tests {
         assert_eq!(normalized_temperature(f64::NAN), 0.7);
         assert_eq!(normalized_temperature(f64::INFINITY), 0.7);
         assert_eq!(normalized_temperature(f64::NEG_INFINITY), 0.7);
+    }
+
+    #[test]
+    fn last_dark_theme_round_trips_and_defaults_to_none() {
+        use crate::models::PersistedState;
+        use crate::theme::ThemeMode;
+        let state = PersistedState {
+            theme: ThemeMode::Light,
+            last_dark_theme: Some(ThemeMode::Cursor),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(
+            json.contains(r#""lastDarkTheme":"cursor""#),
+            "unexpected json: {json}"
+        );
+        let loaded: PersistedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.last_dark_theme, Some(ThemeMode::Cursor));
+
+        let legacy: PersistedState = serde_json::from_str(
+            r#"{"conversations":[],"activeId":null,"settings":{},"theme":"dark","sidebarCollapsed":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.last_dark_theme, None);
     }
 }

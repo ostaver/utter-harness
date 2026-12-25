@@ -1,5 +1,4 @@
 use super::app::UtterApp;
-use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::{cell::Cell, rc::Rc};
 
@@ -67,7 +66,7 @@ impl Render for Hint {
             return div();
         }
         let theme = owner.read(cx).theme();
-        let (content, corner) = match self.label {
+        let (content, attach_corner, anchor_corner, offset_y) = match self.label {
             Some(label) => (
                 div()
                     .whitespace_nowrap()
@@ -78,31 +77,32 @@ impl Render for Hint {
                     .text_color(theme.fg)
                     .child(label),
                 Anchor::TopCenter,
+                Anchor::BottomCenter,
+                px(-8.0),
             ),
             None => (
-                owner.update(cx, |app, _| {
-                    let used = app.estimate_chat_tokens();
-                    app.context_hint_body(used)
-                }),
-                Anchor::TopLeft,
+                owner.update(cx, |app, _| app.context_hint_body()),
+                Anchor::TopRight,
+                Anchor::BottomRight,
+                px(-10.0),
             ),
         };
+        let is_popover = self.label.is_none();
         let card = content
-            .rounded(px(7.0))
-            .when(theme.contrast, |el| {
-                el.border(px(1.5)).border_color(theme.line_strong)
-            })
+            .rounded(px(if is_popover { 10.0 } else { 7.0 }))
+            .border(px(theme.border_width()))
+            .border_color(theme.border_strong())
             .bg(theme.surface)
-            .shadow(theme.shadow_md());
+            .shadow(if is_popover {
+                theme.shadow_lg()
+            } else {
+                theme.shadow_md()
+            });
         div().child(
             anchored()
-                .attach(self.target, corner)
-                .anchor(if self.label.is_some() {
-                    Anchor::BottomCenter
-                } else {
-                    Anchor::BottomLeft
-                })
-                .offset(point(px(0.0), px(-8.0)))
+                .attach(self.target, attach_corner)
+                .anchor(anchor_corner)
+                .offset(point(px(0.0), offset_y))
                 .snap_to_window_with_margin(px(12.0))
                 .child(card),
         )
