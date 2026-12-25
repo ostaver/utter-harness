@@ -363,7 +363,7 @@ impl UtterApp {
                     .child(self.render_empty_state(cx))
                     .into_any_element()
             })
-            // Left-side Conversation Timeline Bar (sharp square cubes + gliding preview card)
+            // Left-side Conversation Timeline Bar (antialiased rounded cubes + gliding preview card)
             .when(show_timeline, |el| {
                 let tl = timeline.as_ref().unwrap();
                 let total_prompts = tl.prompts.len();
