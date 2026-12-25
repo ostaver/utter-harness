@@ -1,7 +1,7 @@
 use crate::assets::FONT_MONO;
 use crate::models::SkillId;
-use crate::theme::{ease_glide, hover_mix};
-use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, render_ostaver_wordmark};
+use crate::theme::{ease_glide, hover_mix, scale_shadows};
+use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue, render_ostaver_wordmark};
 use crate::ui::app::{PopoverExit, UtterApp};
 use crate::ui::icons::Icon;
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
@@ -29,10 +29,20 @@ impl UtterApp {
         let hp_new = self.hover_p("hdr:new", HOVER_ICON, cx);
         let hp_export = self.hover_p("hdr:export", HOVER_ICON, cx);
         let hp_settings = self.hover_p("hdr:settings", HOVER_ICON, cx);
-        let settings_morph = if self.settings_open || self.popover_exit_is(PopoverExit::Settings) {
-            hp_settings.max(self.popover_reveal_exit(PopoverExit::Settings).0)
+        let now = std::time::Instant::now();
+        let settings_p = self
+            .settings_ui
+            .modal_progress(self.settings_open, now, motion);
+        let settings_morph = hp_settings.max(settings_p);
+        let details_p = if self.details_open {
+            ease_glide(self.header_popover_progress(now))
+        } else if let Some((PopoverExit::Details, at)) = self.popover_exit {
+            1.0 - ease_glide(motion.progress(
+                MotionCue::PopoverOut,
+                now.saturating_duration_since(at).as_secs_f32(),
+            ))
         } else {
-            hp_settings
+            0.0
         };
         let hp_details = self.hover_p("hdr:details", HOVER_CONTROL, cx);
         let stage_tl = self
@@ -207,53 +217,64 @@ impl UtterApp {
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .id("settings-toggle-btn")
-                            .hint(text.settings_hint(), cx)
-                            .cursor_pointer()
-                            .flex()
-                            .size(px(32.0))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(if self.settings_open {
-                                    theme.accent
-                                } else {
-                                    hover_mix(clear, theme.line, hp_settings)
-                                })
-                            })
-                            .bg(if self.settings_open {
-                                theme.accent_soft
-                            } else {
-                                hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp_settings)
-                            })
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.set_hover("hdr:settings", *hovered, cx);
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    // The dismiss catcher runs before this button
-                                    // (bubble order: last-painted first) but skips
-                                    // this popover while the pointer hovers the
-                                    // button, so a single toggle is all that is
-                                    // needed: open reveals, click-again exits.
-                                    cx.stop_propagation();
-                                    this.toggle_settings(cx);
-                                }),
-                            )
-                            .child(Icon::Settings.render(
-                                px(16.0),
-                                if self.settings_open {
-                                    theme.accent_ink
-                                } else {
-                                    hover_mix(theme.muted, theme.fg, hp_settings)
-                                },
-                                settings_morph,
-                            )),
-                    )
+                    .when(collapsed_p > 0.02, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w(px(32.0 * collapsed_p))
+                                .when(motion.expressive(), |el| el.opacity(collapsed_p))
+                                .overflow_hidden()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("settings-toggle-btn")
+                                        .hint(text.settings_hint(), cx)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .size(px(32.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(7.0))
+                                        .when(theme.contrast, |el| {
+                                            el.border(px(1.5)).border_color(hover_mix(
+                                                hover_mix(clear, theme.line, hp_settings),
+                                                theme.accent,
+                                                settings_p,
+                                            ))
+                                        })
+                                        .bg(hover_mix(
+                                            hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                hp_settings,
+                                            ),
+                                            theme.accent_soft,
+                                            settings_p,
+                                        ))
+                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                            this.set_hover("hdr:settings", *hovered, cx);
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_settings(cx);
+                                            }),
+                                        )
+                                        .child(Icon::Settings.render(
+                                            px(16.0),
+                                            hover_mix(
+                                                hover_mix(theme.muted, theme.fg, hp_settings),
+                                                theme.accent_ink,
+                                                settings_p,
+                                            ),
+                                            settings_morph,
+                                        )),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("details-toggle-btn")
@@ -265,20 +286,16 @@ impl UtterApp {
                             .rounded(px(7.0))
                             .when(theme.contrast, |el| {
                                 el.border(px(1.5)).border_color(hover_mix(
-                                    if self.details_open {
-                                        theme.accent
-                                    } else {
-                                        theme.line
-                                    },
+                                    hover_mix(theme.line, theme.accent, details_p),
                                     theme.accent,
                                     hp_details,
                                 ))
                             })
-                            .bg(if self.details_open {
-                                theme.accent_soft
-                            } else {
-                                hover_mix(theme.surface, theme.surface_2, hp_details)
-                            })
+                            .bg(hover_mix(
+                                hover_mix(theme.surface, theme.surface_2, hp_details),
+                                theme.accent_soft,
+                                details_p,
+                            ))
                             .px_2p5()
                             .py(px(5.0))
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -296,7 +313,7 @@ impl UtterApp {
                                     }
                                     this.details_open = !this.details_open;
                                     if this.details_open {
-                                        this.close_settings();
+                                        this.close_settings(cx);
                                         this.start_header_popover(PopoverExit::Details);
                                     }
                                     cx.notify();
@@ -314,13 +331,12 @@ impl UtterApp {
                             )
                             .child(
                                 svg()
-                                    .path(if self.details_open {
-                                        "icons/chevron-up.svg"
-                                    } else {
-                                        "icons/chevron-down.svg"
-                                    })
+                                    .path("icons/chevron-down.svg")
                                     .size(px(12.0))
-                                    .text_color(theme.muted),
+                                    .text_color(hover_mix(theme.muted, theme.accent_ink, details_p))
+                                    .with_transformation(Transformation::rotate(radians(
+                                        std::f32::consts::PI * details_p,
+                                    ))),
                             ),
                     )
             })
@@ -492,9 +508,10 @@ impl UtterApp {
         let hp_close = self.hover_p("det:close", HOVER_ICON, cx);
         let hp_compact = self.hover_p("det:compact", HOVER_CONTROL, cx);
 
+        let details_live = self.details_open;
         div()
             .id("details-popover")
-            .occlude()
+            .when(details_live, |el| el.occlude())
             .absolute()
             .right(px(30.0))
             .top(px(self.popover_anchor_top() - rise * travel))
@@ -510,11 +527,13 @@ impl UtterApp {
             })
             .bg(theme.surface)
             .p_4()
-            .shadow(theme.shadow_lg())
+            .shadow(scale_shadows(&theme.shadow_lg(), p))
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(details_live, |el| {
+                el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             // Header
             .child(
                 div()
@@ -546,20 +565,24 @@ impl UtterApp {
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 this.set_hover("det:close", *hovered, cx);
                             }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.begin_popover_exit(PopoverExit::Details);
-                                    this.details_open = false;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                svg()
-                                    .path("icons/close.svg")
-                                    .size(px(14.0))
-                                    .text_color(hover_mix(theme.muted, theme.fg, hp_close)),
-                            ),
+                            .when(details_live, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if !this.details_open {
+                                            return;
+                                        }
+                                        this.begin_popover_exit(PopoverExit::Details);
+                                        this.details_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                            })
+                            .child(Icon::Close.render(
+                                px(14.0),
+                                hover_mix(theme.muted, theme.fg, hp_close),
+                                hp_close,
+                            )),
                     ),
             )
             // Rows
@@ -627,12 +650,17 @@ impl UtterApp {
                                                         this.set_hover("det:compact", *hovered, cx);
                                                     },
                                                 ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.run_compact(None, cx);
-                                                    }),
-                                                )
+                                                .when(details_live, |el| {
+                                                    el.on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            if !this.details_open {
+                                                                return;
+                                                            }
+                                                            this.run_compact(None, cx);
+                                                        }),
+                                                    )
+                                                })
                                                 .child(
                                                     svg()
                                                         .path("icons/compact.svg")
@@ -657,7 +685,7 @@ impl UtterApp {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(relative(pct / 100.0))
+                                    .w(relative((pct / 100.0) * ease_glide(p)))
                                     .rounded(px(3.0))
                                     .bg(theme.accent),
                             ),
@@ -690,13 +718,18 @@ impl UtterApp {
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.set_hover("det:usage", *hovered, cx);
                     }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_usage_modal(cx);
-                        }),
-                    )
+                    .when(details_live, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if !this.details_open {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.open_usage_modal(cx);
+                            }),
+                        )
+                    })
                     .child(text.usage_open_dashboard())
                     .child(
                         svg()

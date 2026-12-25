@@ -24,11 +24,13 @@ use crate::theme::{
 };
 use crate::title::title_from;
 use crate::ui::animations::{
-    BALANCED_DECOR_INTERVAL, DecorClock, DecorPacer, DnaHelixView, DnaState, HoverSet, MotionCue,
+    BALANCED_DECOR_INTERVAL, DecorClock, DecorPacer, DnaHelixView, HoverSet, MotionCue,
     StarBorderState, WordmarkClock, render_slant_backdrop,
 };
 use crate::ui::intro::IntroState;
-use crate::ui::settings::{SettingsDismissStep, SettingsUiState, dismiss_step};
+use crate::ui::settings::{
+    SettingsDismissStep, SettingsTab, SettingsUiState, dismiss_step_with_search, search_settings,
+};
 use crate::ui::text_input::{TextInput, TextInputEvent, normalize_shortcut_key};
 use crate::ui::thread_find::ThreadFind;
 use crate::ui::toast_clock::ToastClock;
@@ -52,7 +54,14 @@ const DONE_PILL_TTL: Duration = Duration::from_millis(850);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverExit {
     Details,
-    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModalKind {
+    Usage,
+    BookIndex,
+    Import,
+    Suggestion,
 }
 
 struct TailGlide {
@@ -505,13 +514,14 @@ pub struct UtterApp {
     pub scroll_btn_anim: f32,
     pub pill_tooltip_anim: f32,
     pub(super) composer_focus_anim: f32,
+    pub(super) sidebar_search_focus_anim: f32,
+    pub(super) book_search_focus_anim: f32,
     pub(super) composer_motion: super::composer::ComposerMotion,
     pub(super) slash_palette: super::composer::SlashPalette,
     pub(super) predictions: super::predictions::Controller,
     pub(super) prediction_ui: super::composer::PredictionUi,
     pub(super) chrome_selection: super::tabs::ChromeSelection,
     pub(super) tab_motion: super::tabs::TabMotion,
-    pub dna_state: DnaState,
     pub dna_helix: Entity<DnaHelixView>,
     pub dna_pulse_seq: u64,
     pub(super) prev_reasoning_effort: Option<String>,
@@ -523,7 +533,7 @@ pub struct UtterApp {
     pub popover_opened_at: Instant,
     header_popover_opened_at: Instant,
     /// `(which, started_at)` while a header popover is animating closed.
-    popover_exit: Option<(PopoverExit, Instant)>,
+    pub(super) popover_exit: Option<(PopoverExit, Instant)>,
     /// Entrance-only effects at or before this event have already been settled.
     motion_settled_at: Option<Instant>,
     pub copied_feedback: Option<(String, Instant)>,
@@ -601,6 +611,8 @@ pub struct UtterApp {
     pub pending_import: Option<PendingImport>,
 
     // Settings inputs
+    pub settings_search_input: Entity<TextInput>,
+    pub settings_search_query: String,
     pub system_prompt_input: Entity<TextInput>,
     pub api_key_input: Entity<TextInput>,
     pub api_base_url_input: Entity<TextInput>,
@@ -625,10 +637,22 @@ pub struct UtterApp {
     pub message_list_width: Pixels,
     pub(super) message_list_chat: Option<String>,
     pub(super) thread_find: ThreadFind,
+    pub(super) thread_find_anim: f32,
+    pub(super) usage_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
+    pub(super) book_index_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
+    pub(super) import_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
+    pub(super) suggestion_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
+    pub(super) import_exit_conflicts: Option<usize>,
+    pub(super) suggestion_exit: Option<(crate::app_text::FormattedResponseSuggestion, String)>,
+    pub(super) usage_bars_opened_at: Option<Instant>,
+    pub(super) approval_opened_at: Instant,
+    pub(super) restore_opened_at: Instant,
     pub(super) toast: Option<ToastState>,
     pub temp_slider_dragging: bool,
     pub temp_slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub pending_composer_focus: bool,
+    pub pending_settings_focus: bool,
+    pub pending_settings_search_focus: bool,
     pub root_focus: FocusHandle,
 
     // First-launch intro overlay (`None` once dismissed)
@@ -761,6 +785,8 @@ impl UtterApp {
         let rename_input = cx.new(|cx| TextInput::new(language.rename_placeholder(), false, cx));
         let book_search_input =
             cx.new(|cx| TextInput::new(language.book_index_search_placeholder(), false, cx));
+        let settings_search_input =
+            cx.new(|cx| TextInput::new(language.settings_search_placeholder(), false, cx));
 
         let system_prompt_input = cx.new(|cx| {
             TextInput::new(language.system_prompt_placeholder(), true, cx)
@@ -810,6 +836,7 @@ impl UtterApp {
             &thread_find_input,
             &rename_input,
             &book_search_input,
+            &settings_search_input,
             &system_prompt_input,
             &api_key_input,
             &api_base_url_input,
@@ -935,6 +962,31 @@ impl UtterApp {
                 this.close_top_overlay(cx);
             }
         })
+        .detach();
+
+        cx.subscribe(
+            &settings_search_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.settings_search_query = val.clone();
+                    if !val.trim().is_empty() {
+                        this.model_dropdown_open = false;
+                        this.settings_ui.cancel_reset();
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    let hits = search_settings(this.settings.language, &this.settings_search_query);
+                    if let Some(first) = hits.first() {
+                        this.select_settings_tab(first.tab, cx);
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.close_top_overlay(cx);
+                }
+                _ => {}
+            },
+        )
         .detach();
 
         // Settings input subscriptions (debounced async persistence + Escape dismiss)
@@ -1212,7 +1264,6 @@ impl UtterApp {
             prediction_ui: Default::default(),
             chrome_selection: Default::default(),
             tab_motion,
-            dna_state: DnaState::new(),
             dna_helix,
             dna_pulse_seq: 0,
             prev_reasoning_effort: None,
@@ -1286,6 +1337,8 @@ impl UtterApp {
             book_search_query: String::new(),
             suggestion_modal: None,
             pending_import: None,
+            settings_search_input,
+            settings_search_query: String::new(),
             system_prompt_input,
             api_key_input,
             api_base_url_input,
@@ -1304,10 +1357,24 @@ impl UtterApp {
             message_list_width: Pixels::ZERO,
             message_list_chat: None,
             thread_find: ThreadFind::default(),
+            thread_find_anim: 0.0,
+            sidebar_search_focus_anim: 0.0,
+            book_search_focus_anim: 0.0,
+            usage_anim: None,
+            book_index_anim: None,
+            import_anim: None,
+            suggestion_anim: None,
+            import_exit_conflicts: None,
+            suggestion_exit: None,
+            usage_bars_opened_at: None,
+            approval_opened_at: now,
+            restore_opened_at: now,
             toast: load_warning.map(|message| ToastState::new(message, None, now, 6_000)),
             temp_slider_dragging: false,
             temp_slider_bounds: Rc::new(Cell::new(None)),
             pending_composer_focus: false,
+            pending_settings_focus: false,
+            pending_settings_search_focus: false,
             root_focus: cx.focus_handle(),
             intro: (!persisted.intro_seen).then(|| IntroState::new(now, motion)),
         };
@@ -1320,6 +1387,10 @@ impl UtterApp {
         if app.intro.is_some() {
             // Intro navigation (Enter / arrows / Esc) is handled by the root key listener
             window.focus(&app.root_focus, cx);
+        } else {
+            // Focus the composer on cold start so typing and global shortcuts (e.g. Ctrl+,) work immediately.
+            let fh = app.composer_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
         }
         if app.active_id.is_some() {
             app.messages_scroll.set_follow_mode(FollowMode::Tail);
@@ -1398,9 +1469,18 @@ impl UtterApp {
         let tip_target = self.hovered_pill.is_some();
         let scrolled_up = self.is_scrolled_up();
         let composer_focused = self.composer_input.read(cx).focus_handle.is_focused(window);
+        let sidebar_search_focused =
+            self.search_open && self.search_input.read(cx).focus_handle.is_focused(window);
+        let book_search_focused = self.book_index_open
+            && self
+                .book_search_input
+                .read(cx)
+                .focus_handle
+                .is_focused(window);
         for (value, target, cue) in [
             (&mut self.sidebar_anim, !self.sidebar_collapsed, Sidebar),
             (&mut self.search_anim, self.search_open, Search),
+            (&mut self.thread_find_anim, self.thread_find_open, Search),
             (&mut self.scroll_btn_anim, scrolled_up, ScrollButton),
             (&mut self.pill_tooltip_anim, tip_target, Tooltip),
             (
@@ -1411,6 +1491,16 @@ impl UtterApp {
             (
                 &mut self.composer_focus_anim,
                 composer_focused,
+                ComposerFocus,
+            ),
+            (
+                &mut self.sidebar_search_focus_anim,
+                sidebar_search_focused,
+                ComposerFocus,
+            ),
+            (
+                &mut self.book_search_focus_anim,
+                book_search_focused,
                 ComposerFocus,
             ),
         ] {
@@ -1450,6 +1540,7 @@ impl UtterApp {
             self.popover_exit = None;
         }
 
+        let settings_animating = self.advance_settings_motion(window, dt, now, cx);
         let slash_animating = self.slash_palette.advance(now, motion);
         let composer_animating = self.composer_motion.advance(
             motion,
@@ -1462,13 +1553,49 @@ impl UtterApp {
         let chrome_animating = self.advance_chrome_selection(now);
         let tabs_animating = self.advance_tab_motion(now);
         let header_animating = self.popover_exit.is_some()
-            || ((self.details_open || self.settings_open)
-                && self.header_popover_progress(now) < 1.0);
-        let popover_animating = (self.book_index_open
-            || self.usage_open
-            || self.suggestion_modal.is_some()
-            || self.pending_import.is_some())
-            && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0;
+            || (self.details_open && self.header_popover_progress(now) < 1.0);
+        // Prune settled workspace modal tracks & exit ghosts.
+        for (anim, ghost) in [
+            (&mut self.usage_anim, None),
+            (&mut self.book_index_anim, None),
+            (&mut self.import_anim, Some("import")),
+            (&mut self.suggestion_anim, Some("suggestion")),
+        ] {
+            if let Some((track, cue)) = *anim
+                && !track.running(now, motion, cue)
+            {
+                *anim = None;
+                match ghost {
+                    Some("import") if self.pending_import.is_none() => {
+                        self.import_exit_conflicts = None;
+                    }
+                    Some("suggestion") if self.suggestion_modal.is_none() => {
+                        self.suggestion_exit = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let bar_span = motion.duration(MotionCue::SettingsBar) + motion.travel(0.06, 0.0) * 4.0;
+        if let Some(at) = self.usage_bars_opened_at
+            && now.saturating_duration_since(at).as_secs_f32() >= bar_span
+        {
+            self.usage_bars_opened_at = None;
+        }
+        let popover_animating = self.usage_anim.is_some()
+            || self.book_index_anim.is_some()
+            || self.import_anim.is_some()
+            || self.suggestion_anim.is_some()
+            || self.usage_bars_opened_at.is_some()
+            || (self.pending_approval.is_some()
+                && motion.progress(PopoverIn, self.motion_age(self.approval_opened_at)) < 1.0)
+            || (self.pending_restore.is_some()
+                && motion.progress(PopoverIn, self.motion_age(self.restore_opened_at)) < 1.0)
+            || ((self.book_index_open
+                || self.usage_open
+                || self.suggestion_modal.is_some()
+                || self.pending_import.is_some())
+                && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0);
         let empty_span = motion
             .duration(EmptyHero)
             .max(motion.stagger(3, 3) + motion.duration(EmptyCard));
@@ -1498,7 +1625,7 @@ impl UtterApp {
                     && (chrome_animating
                         || tabs_animating
                         || composer_animating
-                        || self.settings_motion_running(now)
+                        || settings_animating
                         || revealing
                         || self.thinking_panel.is_some()
                         || !self.message_appeared_at.is_empty()
@@ -1658,9 +1785,15 @@ impl UtterApp {
             }
         } else {
             self.popover_exit = None;
+            self.usage_anim = None;
+            self.book_index_anim = None;
+            self.import_anim = None;
+            self.suggestion_anim = None;
+            self.import_exit_conflicts = None;
+            self.suggestion_exit = None;
+            self.usage_bars_opened_at = None;
             self.theme_anim = 1.0;
             self.theme_blend = None;
-            self.dna_state.rest();
             self.pill_phase = None;
             self.decor_clock.set_running(false, now);
             self.decor_live = false;
@@ -1668,7 +1801,6 @@ impl UtterApp {
         }
         if !mode.expressive() {
             self.star_border.settle();
-            self.dna_state.settle_flash();
         }
         self.caret_reset_at = now;
         self.frame_was_animating = false;
@@ -1698,6 +1830,7 @@ impl UtterApp {
             &self.thread_find_input,
             &self.rename_input,
             &self.book_search_input,
+            &self.settings_search_input,
             &self.system_prompt_input,
             &self.api_key_input,
             &self.api_base_url_input,
@@ -1721,14 +1854,6 @@ impl UtterApp {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied_feedback = Some((key.into(), Instant::now()));
         cx.notify();
-    }
-
-    /// `(opacity, remaining slide travel)` of the popover or modal entrance.
-    pub fn popover_reveal(&self) -> (f32, f32) {
-        self.settings.motion.reveal(
-            MotionCue::PopoverIn,
-            self.motion_age(self.popover_opened_at),
-        )
     }
 
     pub(super) fn start_header_popover(&mut self, which: PopoverExit) {
@@ -1755,7 +1880,7 @@ impl UtterApp {
             && self.header_popover_progress(Instant::now()) > 0.0
     }
 
-    fn header_popover_progress(&self, now: Instant) -> f32 {
+    pub(super) fn header_popover_progress(&self, now: Instant) -> f32 {
         let motion = self.settings.motion;
         if let Some((_, at)) = self.popover_exit {
             return 1.0
@@ -2238,6 +2363,8 @@ impl UtterApp {
         self.settings.provider_mode = Some(mode);
         self.settings.model.clear();
         self.session_model_override = None;
+        self.settings_ui
+            .trigger_provider_body(Instant::now(), self.settings.motion);
         if mode == crate::models::ProviderMode::ChatGpt
             && self.settings.reasoning_effort.trim().is_empty()
         {
@@ -2561,6 +2688,7 @@ impl UtterApp {
             return;
         }
         self.settings.language = language;
+        self.settings_ui.invalidate_layout_caches();
         self.update_language_placeholders(cx);
         self.persist();
         cx.notify();
@@ -2576,6 +2704,10 @@ impl UtterApp {
             (
                 &self.book_search_input,
                 language.book_index_search_placeholder(),
+            ),
+            (
+                &self.settings_search_input,
+                language.settings_search_placeholder(),
             ),
             (
                 &self.system_prompt_input,
@@ -2595,6 +2727,8 @@ impl UtterApp {
 
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         let previous_language = self.settings.language;
+        let previous_harness_enabled = self.settings.harness_enabled;
+        let previous_temp = self.settings.temperature as f32;
         let api_key = self.settings.api_key.clone();
         let api_base = self.settings.api_base_url.clone();
         let abl_key = self.settings.abl_api_key.clone();
@@ -2618,9 +2752,15 @@ impl UtterApp {
             motion: self.settings.motion,
             ..Settings::default()
         };
+        self.composer_input.update(cx, |ti, _| {
+            ti.set_submit_on_enter(self.settings.send_on_enter)
+        });
         self.sync_predictions();
+        let now = Instant::now();
+        let prev_motion = self.settings.motion;
         self.apply_motion(MotionMode::default(), cx);
         if previous_language != self.settings.language {
+            self.settings_ui.invalidate_layout_caches();
             self.update_language_placeholders(cx);
         }
         self.system_prompt_input.update(cx, |ti, cx| ti.clear(cx));
@@ -2629,6 +2769,19 @@ impl UtterApp {
         self.session_model_override = None;
         self.permission_engine.clear_session_rules();
         self.sync_engine_from_settings();
+        if previous_harness_enabled != self.settings.harness_enabled {
+            self.reload_mcp_servers(cx);
+        }
+        if prev_motion.animated() {
+            self.settings_ui.start_temp_glide(
+                previous_temp,
+                self.settings.temperature as f32,
+                now,
+                self.settings.motion,
+            );
+            self.settings_ui
+                .trigger_value_pulse("model:temp", now, self.settings.motion);
+        }
         self.settings_ui.cancel_reset();
         self.persist();
         let msg = self.settings.language.toast_settings_reset();
@@ -2836,6 +2989,8 @@ impl UtterApp {
         let Some(pending) = self.pending_import.take() else {
             return;
         };
+        self.import_exit_conflicts = Some(pending.conflicts);
+        self.begin_modal_close(ModalKind::Import);
         self.apply_import_list(
             pending.conversations,
             if replace {
@@ -2881,10 +3036,16 @@ impl UtterApp {
                     .filter(|incoming| this.chats.iter().any(|existing| existing.id == incoming.id))
                     .count();
                 if conflicts > 0 {
+                    this.close_settings_silent(cx);
+                    this.close_usage_modal_silent();
+                    this.close_book_index_modal_silent(cx);
+                    this.details_open = false;
                     this.pending_import = Some(PendingImport {
                         conversations: list,
                         conflicts,
                     });
+                    this.import_exit_conflicts = Some(conflicts);
+                    this.begin_modal_open(ModalKind::Import);
                     this.popover_opened_at = Instant::now();
                     cx.notify();
                 } else {
@@ -3188,12 +3349,8 @@ impl UtterApp {
                 let query = args.trim();
                 let lang = self.settings.language;
                 if query.is_empty() {
-                    self.details_open = false;
-                    self.settings_ui
-                        .select_tab(super::settings::SettingsTab::Model);
-                    self.settings_open = true;
+                    self.open_settings(Some(SettingsTab::Model), cx);
                     self.model_dropdown_open = true;
-                    self.start_header_popover(PopoverExit::Settings);
                     cx.notify();
                     return;
                 }
@@ -3270,13 +3427,8 @@ impl UtterApp {
                     arg.as_str(),
                     "account" | "accounts" | "provider" | "providers"
                 ) {
-                    self.details_open = false;
-                    self.usage_open = false;
-                    self.settings_ui
-                        .select_tab(super::settings::SettingsTab::Providers);
-                    self.settings_open = true;
-                    self.start_header_popover(PopoverExit::Settings);
-                    cx.notify();
+                    self.close_usage_modal_silent();
+                    self.open_settings(Some(SettingsTab::Providers), cx);
                     return;
                 }
                 self.open_usage_modal(cx);
@@ -3329,9 +3481,25 @@ impl UtterApp {
                 self.show_toast(msg, None, cx);
             }
             SlashCommandId::Stats => {
-                self.close_settings();
+                self.close_settings(cx);
                 self.details_open = true;
                 self.start_header_popover(PopoverExit::Details);
+            }
+            SlashCommandId::Settings => {
+                let trimmed = args.trim();
+                if trimmed.is_empty() {
+                    self.open_settings(None, cx);
+                } else if let Some(target) = SettingsTab::from_arg(trimmed) {
+                    self.open_settings(Some(target), cx);
+                } else {
+                    self.open_settings(None, cx);
+                    self.pending_settings_focus = false;
+                    self.pending_settings_search_focus = true;
+                    self.settings_search_query = trimmed.to_string();
+                    self.settings_search_input
+                        .update(cx, |ti, cx| ti.set_value(trimmed.to_string(), cx));
+                    cx.notify();
+                }
             }
             SlashCommandId::Rename => {
                 let title = args.trim();
@@ -3439,7 +3607,6 @@ impl UtterApp {
         // forever (see docs/FRONTEND.md, "Add a control").
         self.star_border.set_hovered(false);
         if self.settings.motion.expressive() {
-            self.dna_state.pulse();
             self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
         }
         self.details_open = false;
@@ -3850,7 +4017,7 @@ impl UtterApp {
         if !self.guard_submit(cx) {
             return;
         }
-        self.suggestion_modal = None;
+        self.close_suggestion_modal(cx);
         if let Some(chat) = self.active_chat_mut()
             && let Some(last) = chat.messages.last_mut()
         {
@@ -3880,27 +4047,109 @@ impl UtterApp {
         cx.notify();
     }
 
-    /// Closes the Settings popover with its exit animation and resets transient UI state.
-    pub fn close_settings(&mut self) {
-        if self.settings_open {
-            self.begin_popover_exit(PopoverExit::Settings);
+    /// Clears the live Settings search filter and input box.
+    pub fn clear_settings_search(&mut self, cx: &mut Context<Self>) {
+        self.settings_search_query.clear();
+        self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+        cx.notify();
+    }
+
+    /// Switches to a Settings section, clearing any active search filter and model dropdown.
+    pub fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if !self.settings_search_query.is_empty() {
+            self.settings_search_query.clear();
+            self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
         }
+        self.settings_ui
+            .select_tab_animated(tab, Instant::now(), self.settings.motion);
+        self.model_dropdown_open = false;
+        self.pending_settings_search_focus = false;
+        self.pending_settings_focus = true;
+        if tab == SettingsTab::Usage && self.usage_checked_instant.is_none() && !self.usage_checking
+        {
+            self.refresh_usage_quota(cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens the centered Settings modal, optionally jumping to a specific section.
+    pub fn open_settings(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
+        if let Some(target) = tab {
+            if !self.settings_search_query.is_empty() {
+                self.settings_search_query.clear();
+                self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+            }
+            self.settings_ui
+                .select_tab_animated(target, Instant::now(), self.settings.motion);
+        }
+        if !self.settings_open {
+            self.settings_ui
+                .begin_open(Instant::now(), self.settings.motion);
+            self.settings_open = true;
+        }
+        self.hovers.update(cx, |h, _| {
+            h.set("sb:settings", false);
+            h.set("hdr:settings", false);
+        });
+        self.details_open = false;
+        self.model_dropdown_open = false;
+        self.prediction_ui.close();
+        self.close_slash_palette();
+        self.pending_settings_search_focus = false;
+        self.pending_settings_focus = true;
+        if self.settings_ui.active_tab == SettingsTab::Usage
+            && self.usage_checked_instant.is_none()
+            && !self.usage_checking
+        {
+            self.refresh_usage_quota(cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the Settings modal with its exit animation and resets transient UI state.
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.settings_open;
         self.settings_open = false;
         self.model_dropdown_open = false;
+        self.temp_slider_dragging = false;
+        self.pending_settings_focus = false;
+        self.pending_settings_search_focus = false;
+        if !self.settings_search_query.is_empty() {
+            self.settings_search_query.clear();
+            self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+        }
+        if was_open {
+            self.settings_ui
+                .begin_close(Instant::now(), self.settings.motion);
+        } else {
+            self.settings_ui.on_close();
+        }
+        cx.notify();
+    }
+
+    /// Immediately closes Settings without playing an exit transition (used on chat switches).
+    pub fn close_settings_silent(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.model_dropdown_open = false;
+        self.temp_slider_dragging = false;
+        self.pending_settings_focus = false;
+        self.pending_settings_search_focus = false;
+        if !self.settings_search_query.is_empty() {
+            self.settings_search_query.clear();
+            self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+        }
         self.settings_ui.on_close();
     }
 
-    /// Toggles the Settings popover open or closed.
+    /// Toggles the centered Settings modal open or closed.
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings_open {
-            self.close_settings();
+            self.close_settings(cx);
+            self.pending_composer_focus = true;
+            cx.notify();
         } else {
-            self.settings_open = true;
-            self.details_open = false;
-            self.model_dropdown_open = false;
-            self.start_header_popover(PopoverExit::Settings);
+            self.open_settings(None, cx);
         }
-        cx.notify();
     }
 
     pub fn activity_summary(&mut self) -> Arc<crate::usage::ActivitySummary> {
@@ -3917,14 +4166,147 @@ impl UtterApp {
     }
 
     pub fn open_usage_modal(&mut self, cx: &mut Context<Self>) {
-        self.close_settings();
+        self.close_settings_silent(cx);
         self.details_open = false;
         self.model_dropdown_open = false;
         self.usage_open = true;
         self.usage_hovered_day = None;
-        self.popover_opened_at = Instant::now();
+        let now = Instant::now();
+        self.popover_opened_at = now;
+        self.usage_bars_opened_at = self.settings.motion.animated().then_some(now);
+        self.begin_modal_open(ModalKind::Usage);
         self.refresh_usage_quota(cx);
         cx.notify();
+    }
+
+    pub(super) fn begin_modal_open(&mut self, kind: ModalKind) {
+        let now = Instant::now();
+        let mode = self.settings.motion;
+        let slot = match kind {
+            ModalKind::Usage => &mut self.usage_anim,
+            ModalKind::BookIndex => &mut self.book_index_anim,
+            ModalKind::Import => &mut self.import_anim,
+            ModalKind::Suggestion => &mut self.suggestion_anim,
+        };
+        let from = slot.map_or(0.0, |(t, c)| t.sample(now, mode, c));
+        *slot = mode.animated().then(|| {
+            (
+                crate::ui::animations::MotionTrack::retarget(
+                    None,
+                    from,
+                    1.0,
+                    now,
+                    mode,
+                    MotionCue::PopoverIn,
+                ),
+                MotionCue::PopoverIn,
+            )
+        });
+    }
+
+    fn begin_modal_close(&mut self, kind: ModalKind) {
+        let now = Instant::now();
+        let mode = self.settings.motion;
+        let slot = match kind {
+            ModalKind::Usage => &mut self.usage_anim,
+            ModalKind::BookIndex => &mut self.book_index_anim,
+            ModalKind::Import => &mut self.import_anim,
+            ModalKind::Suggestion => &mut self.suggestion_anim,
+        };
+        let from = slot.map_or(1.0, |(t, c)| t.sample(now, mode, c));
+        *slot = (mode.animated() && from > 0.0).then(|| {
+            (
+                crate::ui::animations::MotionTrack::retarget(
+                    None,
+                    from,
+                    0.0,
+                    now,
+                    mode,
+                    MotionCue::PopoverOut,
+                ),
+                MotionCue::PopoverOut,
+            )
+        });
+    }
+
+    pub(super) fn modal_anim_progress(&self, kind: ModalKind) -> f32 {
+        let (slot, open) = match kind {
+            ModalKind::Usage => (&self.usage_anim, self.usage_open),
+            ModalKind::BookIndex => (&self.book_index_anim, self.book_index_open),
+            ModalKind::Import => (&self.import_anim, self.pending_import.is_some()),
+            ModalKind::Suggestion => (&self.suggestion_anim, self.suggestion_modal.is_some()),
+        };
+        if let Some((track, cue)) = *slot {
+            track.sample(Instant::now(), self.settings.motion, cue)
+        } else if open {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn is_modal_anim_visible(&self, kind: ModalKind) -> bool {
+        let open = match kind {
+            ModalKind::Usage => self.usage_open,
+            ModalKind::BookIndex => self.book_index_open,
+            ModalKind::Import => self.pending_import.is_some(),
+            ModalKind::Suggestion => self.suggestion_modal.is_some(),
+        };
+        open || self.modal_anim_progress(kind) > 0.001
+    }
+
+    pub(super) fn close_usage_modal(&mut self, cx: &mut Context<Self>) {
+        if self.usage_open {
+            self.usage_open = false;
+            self.usage_hovered_day = None;
+            self.begin_modal_close(ModalKind::Usage);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_usage_modal_silent(&mut self) {
+        self.usage_open = false;
+        self.usage_hovered_day = None;
+        self.usage_anim = None;
+        self.usage_bars_opened_at = None;
+    }
+
+    pub(super) fn close_book_index_modal(&mut self, cx: &mut Context<Self>) {
+        if self.book_index_open {
+            self.book_index_open = false;
+            self.book_search_query.clear();
+            self.book_search_input.update(cx, |ti, cx| ti.clear(cx));
+            self.begin_modal_close(ModalKind::BookIndex);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_book_index_modal_silent(&mut self, cx: &mut Context<Self>) {
+        self.book_index_open = false;
+        self.book_search_query.clear();
+        self.book_search_input.update(cx, |ti, cx| ti.clear(cx));
+        self.book_index_anim = None;
+    }
+
+    pub(super) fn close_import_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_import.take() {
+            self.import_exit_conflicts = Some(pending.conflicts);
+            self.begin_modal_close(ModalKind::Import);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_suggestion_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, sug)) = self.suggestion_modal.take() {
+            let abl_model = self.env.effective_abl_model(&self.settings).to_string();
+            let formatted = self
+                .settings
+                .language
+                .format_response_suggestion(&sug, Some(&abl_model));
+            self.suggestion_exit = Some((formatted, abl_model));
+            self.begin_modal_close(ModalKind::Suggestion);
+            cx.notify();
+        }
     }
 
     pub fn refresh_usage_quota(&mut self, cx: &mut Context<Self>) {
@@ -3994,24 +4376,22 @@ impl UtterApp {
         if self.pending_approval.is_some() {
             self.resolve_approval(ApprovalOutcome::Deny, cx);
         } else if self.pending_import.is_some() {
-            self.pending_import = None;
+            self.close_import_modal(cx);
         } else if self.suggestion_modal.is_some() {
-            self.suggestion_modal = None;
+            self.close_suggestion_modal(cx);
         } else if self.usage_open {
-            self.usage_open = false;
-            self.usage_hovered_day = None;
+            self.close_usage_modal(cx);
         } else if self.book_index_open {
-            self.book_index_open = false;
-            self.book_search_query.clear();
-            self.book_search_input.update(cx, |ti, cx| ti.clear(cx));
+            self.close_book_index_modal(cx);
         } else if self.prediction_ui.is_open() {
             self.prediction_ui.close();
         } else if self.slash_palette.is_open() {
             self.close_slash_palette();
         } else {
-            match dismiss_step(
+            match dismiss_step_with_search(
                 self.model_dropdown_open,
                 self.settings_ui.confirm_reset,
+                !self.settings_search_query.trim().is_empty(),
                 self.settings_open,
             ) {
                 SettingsDismissStep::CloseModelDropdown => {
@@ -4020,8 +4400,13 @@ impl UtterApp {
                 SettingsDismissStep::CancelResetConfirm => {
                     self.settings_ui.cancel_reset();
                 }
+                SettingsDismissStep::ClearSearch => {
+                    self.clear_settings_search(cx);
+                    self.pending_settings_focus = true;
+                }
                 SettingsDismissStep::CloseSettings => {
-                    self.close_settings();
+                    self.close_settings(cx);
+                    self.pending_composer_focus = true;
                 }
                 SettingsDismissStep::None => {
                     if self.details_open {
@@ -4141,6 +4526,39 @@ impl UtterApp {
                 self.toggle_settings(cx);
                 return;
             }
+            if self.settings_open && norm_key.as_ref() == "f" {
+                self.model_dropdown_open = false;
+                self.settings_ui.cancel_reset();
+                self.settings_search_input
+                    .update(cx, |ti, _| ti.buffer.select_all());
+                let handle = self.settings_search_input.read(cx).focus_handle.clone();
+                window.focus(&handle, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if self.settings_open
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && !self.model_dropdown_open
+            && self.settings_search_query.trim().is_empty()
+            && !self.any_text_input_focused(window, cx)
+        {
+            match ks.key.as_str() {
+                "up" => {
+                    let next = self.settings_ui.active_tab.step(-1);
+                    self.select_settings_tab(next, cx);
+                    return;
+                }
+                "down" => {
+                    let next = self.settings_ui.active_tab.step(1);
+                    self.select_settings_tab(next, cx);
+                    return;
+                }
+                _ => {}
+            }
         }
         if self.has_blocking_modal() {
             return;
@@ -4219,10 +4637,18 @@ impl Render for UtterApp {
         }
         // Settle before choosing focus so None can dismiss and focus in one paint.
         self.settle_intro();
-        if self.pending_composer_focus && self.intro.is_none() {
+        if self.pending_composer_focus && self.intro.is_none() && !self.settings_open {
             self.pending_composer_focus = false;
             let fh = self.composer_input.read(cx).focus_handle.clone();
             window.focus(&fh, cx);
+        }
+        if self.pending_settings_search_focus && self.settings_open && self.intro.is_none() {
+            self.pending_settings_search_focus = false;
+            let fh = self.settings_search_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        } else if self.pending_settings_focus && self.settings_open && self.intro.is_none() {
+            self.pending_settings_focus = false;
+            window.focus(&self.root_focus, cx);
         }
         if self.pending_restore.is_some() && !self.root_focus.is_focused(window) {
             window.focus(&self.root_focus, cx);
@@ -4238,6 +4664,18 @@ impl Render for UtterApp {
         let theme = self.theme();
         let sb_eased = ease_glide(self.sidebar_anim);
         let stage_ml = px(10.0 * (1.0 - sb_eased));
+        let settings_visible =
+            self.settings_ui
+                .is_visible(self.settings_open, Instant::now(), self.settings.motion);
+        let usage_visible = self.is_modal_anim_visible(ModalKind::Usage);
+        let book_visible = self.is_modal_anim_visible(ModalKind::BookIndex);
+        let import_visible = self.is_modal_anim_visible(ModalKind::Import);
+        let suggestion_visible = self.is_modal_anim_visible(ModalKind::Suggestion);
+        let toast_above_modal = settings_visible
+            || usage_visible
+            || book_visible
+            || import_visible
+            || suggestion_visible;
 
         div()
             .id("utter-root")
@@ -4306,9 +4744,9 @@ impl Render for UtterApp {
                                         .child(self.render_chat_area(window, cx))
                                         // Composer
                                         .child(self.render_composer(window, cx, can_send))
-                                        // Toast notification
-                                        .when(self.toast.is_some(), |el| {
-                                            el.child(self.render_toast(cx))
+                                        // Toast notification (inside stage when no modal is visible)
+                                        .when(self.toast.is_some() && !toast_above_modal, |el| {
+                                            el.child(self.render_toast(false, cx))
                                         }),
                                 )
                         }),
@@ -4321,79 +4759,61 @@ impl Render for UtterApp {
             .when(!intro_opaque, |el| {
                 el
                     // Full-window transparent click-outside catcher for open popovers (covers both sidebar & main stage)
-                    .when(
-                        self.details_open || self.settings_open || self.slash_palette.is_open(),
-                        |el| {
-                            el.child(
-                                div()
-                                    .id("popover-dismiss-catcher")
-                                    .absolute()
-                                    .top(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            // This catcher is dispatched BEFORE the
-                                            // toggle buttons underneath it (bubble
-                                            // order runs last-painted first), so
-                                            // pre-closing a popover whose own toggle
-                                            // was just clicked would be immediately
-                                            // un-done by the button's flip — the
-                                            // popover re-ran its open animation on
-                                            // every click. Hover is bounds-based
-                                            // through this non-occluding overlay,
-                                            // so a hovered toggle marks the popover
-                                            // its click will own: leave that flag
-                                            // to the button handler.
-                                            let on_settings_btn =
-                                                this.hovers.read(cx).is_hovered("hdr:settings");
-                                            let on_details_btn =
-                                                this.hovers.read(cx).is_hovered("hdr:details");
-                                            let on_slash_pill =
-                                                this.hovers.read(cx).is_hovered("cmp:pill:slash");
-                                            if !on_details_btn {
-                                                if this.details_open {
-                                                    this.begin_popover_exit(PopoverExit::Details);
-                                                }
-                                                this.details_open = false;
+                    .when(self.details_open || self.slash_palette.is_open(), |el| {
+                        el.child(
+                            div()
+                                .id("popover-dismiss-catcher")
+                                .absolute()
+                                .top(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        let on_details_btn =
+                                            this.hovers.read(cx).is_hovered("hdr:details");
+                                        let on_slash_pill =
+                                            this.hovers.read(cx).is_hovered("cmp:pill:slash");
+                                        if !on_details_btn {
+                                            if this.details_open {
+                                                this.begin_popover_exit(PopoverExit::Details);
                                             }
-                                            if !on_settings_btn && this.settings_open {
-                                                this.close_settings();
-                                            }
-                                            this.model_dropdown_open = false;
-                                            if !on_slash_pill {
-                                                this.close_slash_palette();
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                        },
-                    )
-                    // Popovers (Details & Settings) anchored above the catcher so they never clip & work across the full window.
-                    // Animated modes keep a short exit; None unmounts immediately.
+                                            this.details_open = false;
+                                        }
+                                        if !on_slash_pill {
+                                            this.close_slash_palette();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    // Header popover (Details) anchored above the catcher.
                     .when(
                         self.details_open || self.popover_exit_is(PopoverExit::Details),
                         |el| el.child(self.render_details_popover(window, cx)),
                     )
-                    .when(
-                        self.settings_open || self.popover_exit_is(PopoverExit::Settings),
-                        |el| el.child(self.render_settings_popover(window, cx)),
-                    )
-                    // Modals (Usage, Book Index & Suggestion Modal)
-                    .when(self.usage_open, |el| {
+                    // Centered floating Settings modal (smooth entrance & exit).
+                    .when(settings_visible, |el| {
+                        el.child(self.render_settings_modal(window, cx))
+                    })
+                    // Modals (Usage, Book Index, Import & Suggestion Modal)
+                    .when(usage_visible, |el| {
                         el.child(self.render_usage_modal(window, cx))
                     })
-                    .when(self.book_index_open, |el| {
+                    .when(book_visible, |el| {
                         el.child(self.render_book_index_modal(window, cx))
                     })
-                    .when(self.pending_import.is_some(), |el| {
-                        el.child(self.render_import_modal(cx))
-                    })
-                    .when(self.suggestion_modal.is_some(), |el| {
+                    .when(import_visible, |el| el.child(self.render_import_modal(cx)))
+                    .when(suggestion_visible, |el| {
                         el.child(self.render_suggestion_modal(cx))
+                    })
+                    // Lift toast above Settings & workspace modals so actions triggered
+                    // inside them (Refresh models, Export all, Reset, Add/Remove folder)
+                    // remain clearly visible and interactive.
+                    .when(self.toast.is_some() && toast_above_modal, |el| {
+                        el.child(self.render_toast(true, cx))
                     })
                     // Harness permission approval
                     .when(self.pending_approval.is_some(), |el| {

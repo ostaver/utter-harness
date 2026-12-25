@@ -41,6 +41,11 @@ pub(super) enum MotionCue {
     TabActive,
     SettingsSelection,
     SettingsPane,
+    SettingsNav,
+    SettingsAccordion,
+    SettingsDropdown,
+    SettingsBar,
+    ValuePulse,
 }
 
 impl MotionMode {
@@ -85,6 +90,11 @@ impl MotionMode {
             TabActive => (0.24, 0.12),
             SettingsSelection => (0.32, 0.15),
             SettingsPane => (0.26, 0.14),
+            SettingsNav => (0.30, 0.15),
+            SettingsAccordion => (0.28, 0.14),
+            SettingsDropdown => (0.24, 0.12),
+            SettingsBar => (0.42, 0.20),
+            ValuePulse => (0.28, 0.14),
         };
         self.travel(full, balanced)
     }

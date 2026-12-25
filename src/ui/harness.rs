@@ -1,5 +1,5 @@
 //! Harness UI: the agent tool loop, the permission approval modal, and the
-//! harness section of the settings popover.
+//! harness section of the Settings modal.
 
 use crate::app_text::{Language, Notice, term};
 use crate::assets::FONT_MONO;
@@ -8,10 +8,11 @@ use crate::harness::fs_write::{
 };
 use crate::harness::{Decision, Effect, PermissionEngine, Scope, shared_default_registry};
 use crate::models::{Message, Role, ToolInfo};
-use crate::theme::{hover_mix, mix_shadows, with_alpha};
-use crate::ui::animations::HOVER_CONTROL;
+use crate::theme::{hover_mix, mix_shadows, scale_shadows, with_alpha};
+use crate::ui::animations::{HOVER_CONTROL, MotionCue};
 use crate::ui::app::{ApprovalOutcome, PendingApproval, UtterApp};
 use crate::ui::generation::GenerationStatus;
+use crate::ui::icons::Icon;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use serde_json::{Value, json};
@@ -142,15 +143,29 @@ impl UtterApp {
 
     pub fn harness_adjust_iterations(&mut self, delta: i32, cx: &mut Context<Self>) {
         let next = (self.settings.harness_max_iterations as i32 + delta).clamp(1, 50) as u32;
-        self.settings.harness_max_iterations = next;
-        self.schedule_persist();
+        if next != self.settings.harness_max_iterations {
+            self.settings.harness_max_iterations = next;
+            self.settings_ui.trigger_value_pulse(
+                "harness:iter",
+                Instant::now(),
+                self.settings.motion,
+            );
+            self.schedule_persist();
+        }
         cx.notify();
     }
 
     pub fn harness_adjust_timeout(&mut self, delta: i64, cx: &mut Context<Self>) {
         let next = (self.settings.shell_timeout_s as i64 + delta).clamp(5, 300) as u64;
-        self.settings.shell_timeout_s = next;
-        self.schedule_persist();
+        if next != self.settings.shell_timeout_s {
+            self.settings.shell_timeout_s = next;
+            self.settings_ui.trigger_value_pulse(
+                "harness:timeout",
+                Instant::now(),
+                self.settings.motion,
+            );
+            self.schedule_persist();
+        }
         cx.notify();
     }
 }
@@ -200,6 +215,7 @@ impl UtterApp {
         }
         if let Some(card) = self.restore_card(msg_id) {
             self.pending_restore = Some(PendingRestore { card, review: None });
+            self.restore_opened_at = Instant::now();
             self.run_restore(cx);
         }
     }
@@ -311,6 +327,11 @@ impl UtterApp {
             .pending_restore
             .as_ref()
             .expect("restore modal requires a pending action");
+        let (p, rise) = self.settings.motion.reveal(
+            MotionCue::PopoverIn,
+            self.motion_age(self.restore_opened_at),
+        );
+        let travel = self.settings.motion.travel(14.0, 4.0);
         let backdrop = div()
             .id("restore-backdrop")
             .absolute()
@@ -323,8 +344,10 @@ impl UtterApp {
             .items_center()
             .justify_center()
             .p_4()
-            .bg(theme.overlay);
+            .bg(with_alpha(theme.overlay, theme.overlay.a * p));
         let panel = div()
+            .mt(px(rise * travel))
+            .opacity(p)
             .flex()
             .flex_col()
             .gap_3()
@@ -336,7 +359,7 @@ impl UtterApp {
                 el.border(px(1.5)).border_color(theme.line_strong)
             })
             .bg(theme.surface)
-            .shadow(theme.shadow_lg())
+            .shadow(scale_shadows(&theme.shadow_lg(), p))
             .text_size(px(13.0))
             .text_color(theme.fg);
         let Some(review) = &pending.review else {
@@ -1003,6 +1026,7 @@ impl UtterApp {
                                         responder: tx,
                                         requested_at: Instant::now(),
                                     });
+                                    this.approval_opened_at = Instant::now();
                                     cx.notify();
                                     true
                                 })
@@ -1487,6 +1511,11 @@ impl UtterApp {
         let diff_line_limit = if show_all_diff { usize::MAX } else { 400 };
         let diff_is_long = has_styled_diff && args.lines().nth(400).is_some();
 
+        let (appr_p, appr_rise) = self.settings.motion.reveal(
+            MotionCue::PopoverIn,
+            self.motion_age(self.approval_opened_at),
+        );
+        let appr_travel = self.settings.motion.travel(14.0, 4.0);
         div()
             .id("approval-modal-backdrop")
             .occlude()
@@ -1499,7 +1528,7 @@ impl UtterApp {
             .items_center()
             .justify_center()
             .p_4()
-            .bg(theme.overlay)
+            .bg(with_alpha(theme.overlay, theme.overlay.a * appr_p))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 // Deliberate clicks on Deny / Close / Esc required; stray outside clicks don't silently deny.
                 cx.stop_propagation();
@@ -1507,6 +1536,8 @@ impl UtterApp {
             .child(
                 div()
                     .id("approval-modal")
+                    .mt(px(appr_rise * appr_travel))
+                    .opacity(appr_p)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
@@ -1519,7 +1550,7 @@ impl UtterApp {
                         el.border(px(1.5)).border_color(theme.line_strong)
                     })
                     .bg(theme.surface)
-                    .shadow(theme.shadow_lg())
+                    .shadow(scale_shadows(&theme.shadow_lg(), appr_p))
                     .overflow_hidden()
                     .p_5()
                     .child(
@@ -1696,16 +1727,11 @@ impl UtterApp {
                                                     );
                                                 }),
                                             )
-                                            .child(
-                                                svg()
-                                                    .path("icons/close.svg")
-                                                    .size(px(14.0))
-                                                    .text_color(hover_mix(
-                                                        theme.muted,
-                                                        theme.fg,
-                                                        hp_close,
-                                                    )),
-                                            ),
+                                            .child(Icon::Close.render(
+                                                px(14.0),
+                                                hover_mix(theme.muted, theme.fg, hp_close),
+                                                hp_close,
+                                            )),
                                     ),
                             ),
                     )
@@ -1937,10 +1963,28 @@ impl UtterApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use super::settings::{
+            accordion_wrap, group_heading, settings_action_btn, settings_card, settings_row_layout,
+            settings_section_group, settings_stagger_el, settings_surface_btn,
+        };
+
         let text = self.settings.language;
         let theme = self.theme();
+        let now = Instant::now();
+        let motion = self.settings.motion;
+        let pane_at = self.settings_ui.pane_opened_at;
+        let pane_dir = self.settings_ui.pane_dir;
         let on = self.settings.harness_enabled;
-        let hp_toggle = self.hover_p("set:harness-toggle", HOVER_CONTROL, cx);
+        let harness_p = self.settings_ui.harness_expand;
+        let yolo_h = self.settings_ui.harness_yolo_h.clone();
+        let extra_h = self.settings_ui.harness_extra_h.clone();
+        let rules_h = self.settings_ui.harness_rules_h.clone();
+        let iter_pulse = self
+            .settings_ui
+            .value_pulse_amount("harness:iter", now, motion);
+        let timeout_pulse = self
+            .settings_ui
+            .value_pulse_amount("harness:timeout", now, motion);
         let hp_add_folder = self.hover_p("set:harness-add", HOVER_CONTROL, cx);
         let hp_clear_sess = self.hover_p("set:harness-clear-sess", HOVER_CONTROL, cx);
         let hp_iter_m = self.hover_p("set:harness-iter-m", HOVER_CONTROL, cx);
@@ -1955,112 +1999,213 @@ impl UtterApp {
         let iterations = self.settings.harness_max_iterations;
         let shell_timeout = self.settings.shell_timeout_s;
 
-        let mut section = div().flex().flex_col().gap_3().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
+        let mut agent_rows: Vec<AnyElement> = vec![
+            self.settings_toggle_row(
+                "harness-toggle",
+                text.settings_harness_enable(),
+                Some(text.settings_harness_hint().into()),
+                on,
+                theme,
+                cx,
+                |this, _next, cx| {
+                    this.toggle_harness(cx);
+                },
+            )
+            .into_any_element(),
+        ];
+
+        let yolo_row = self
+            .settings_toggle_row(
+                "harness-yolo-toggle",
+                text.settings_harness_yolo(),
+                Some(text.settings_harness_yolo_hint().into()),
+                self.settings.harness_auto_approve,
+                theme,
+                cx,
+                move |this, next, cx| {
+                    if !on {
+                        return;
+                    }
+                    this.settings.harness_auto_approve = next;
+                    this.permission_engine.set_auto_approve(next);
+                    this.schedule_persist();
+                    cx.notify();
+                },
+            )
+            .into_any_element();
+        if let Some(acc) = accordion_wrap(harness_p, &yolo_h, 68.0, yolo_row) {
+            agent_rows.push(acc);
+        }
+
+        let mut stagger_idx = 0usize;
+        let mut section = div().flex().flex_col().gap_4().child(settings_stagger_el(
+            stagger_idx,
+            pane_at,
+            pane_dir,
+            motion,
+            settings_section_group(theme, text.settings_harness(), agent_rows),
+        ));
+        stagger_idx += 1;
+
+        if harness_p > 0.001 {
+            // Execution limits
+            let limits_rows: Vec<AnyElement> = vec![
+                settings_row_layout(
+                    theme,
+                    text.settings_max_iterations(),
+                    Some(text.settings_max_iterations_desc().into()),
                     div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted)
-                        .child(text.settings_harness().to_string()),
-                )
-                .child(
-                    div()
-                        .id("harness-toggle")
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .rounded(px(7.0))
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(if on {
-                                theme.accent
-                            } else {
-                                hover_mix(theme.line, theme.accent, hp_toggle * 0.4)
-                            })
-                        })
-                        .bg(if on {
-                            theme.accent_soft
-                        } else {
-                            hover_mix(theme.bg, theme.surface_2, hp_toggle)
-                        })
-                        .px_3()
-                        .py(px(7.0))
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.set_hover("set:harness-toggle", *hovered, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_harness(cx);
+                        .gap_1p5()
+                        .child(stepper_btn(
+                            theme,
+                            "harness-iter-minus",
+                            "−",
+                            !on || iterations <= 1,
+                            hp_iter_m,
+                            cx.listener(|this, h: &bool, _, cx| {
+                                this.set_hover("set:harness-iter-m", *h, cx);
                             }),
-                        )
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.settings_open || !on {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.pending_settings_focus = true;
+                                this.harness_adjust_iterations(-1, cx);
+                            }),
+                        ))
                         .child(
                             div()
+                                .font_family(FONT_MONO)
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if on { theme.accent_ink } else { theme.fg })
-                                .child(text.settings_harness_enable().to_string()),
+                                .font_weight(if iter_pulse > 0.1 {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .min_w(px(30.0))
+                                .flex()
+                                .justify_center()
+                                .text_color(hover_mix(theme.fg, theme.accent_ink, iter_pulse))
+                                .child(iterations.to_string()),
                         )
+                        .child(stepper_btn(
+                            theme,
+                            "harness-iter-plus",
+                            "+",
+                            !on || iterations >= 50,
+                            hp_iter_p,
+                            cx.listener(|this, h: &bool, _, cx| {
+                                this.set_hover("set:harness-iter-p", *h, cx);
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.settings_open || !on {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.pending_settings_focus = true;
+                                this.harness_adjust_iterations(1, cx);
+                            }),
+                        ))
+                        .into_any_element(),
+                )
+                .into_any_element(),
+                settings_row_layout(
+                    theme,
+                    text.settings_shell_timeout(),
+                    Some(text.settings_shell_timeout_desc().into()),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(stepper_btn(
+                            theme,
+                            "harness-timeout-minus",
+                            "−",
+                            !on || shell_timeout <= 5,
+                            hp_to_m,
+                            cx.listener(|this, h: &bool, _, cx| {
+                                this.set_hover("set:harness-to-m", *h, cx);
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.settings_open || !on {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.pending_settings_focus = true;
+                                this.harness_adjust_timeout(-5, cx);
+                            }),
+                        ))
                         .child(
                             div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.0))
+                                .font_weight(if timeout_pulse > 0.1 {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .min_w(px(40.0))
                                 .flex()
-                                .h(px(18.0))
-                                .w(px(34.0))
-                                .rounded_full()
-                                .bg(if on { theme.accent } else { theme.line_strong })
-                                .items_center()
-                                .px(px(2.0))
-                                .when(on, |el| el.justify_end())
-                                .child(div().size(px(14.0)).rounded_full().bg(theme.surface)),
-                        ),
+                                .justify_center()
+                                .text_color(hover_mix(theme.fg, theme.accent_ink, timeout_pulse))
+                                .child(format!("{shell_timeout}s")),
+                        )
+                        .child(stepper_btn(
+                            theme,
+                            "harness-timeout-plus",
+                            "+",
+                            !on || shell_timeout >= 300,
+                            hp_to_p,
+                            cx.listener(|this, h: &bool, _, cx| {
+                                this.set_hover("set:harness-to-p", *h, cx);
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.settings_open || !on {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.pending_settings_focus = true;
+                                this.harness_adjust_timeout(5, cx);
+                            }),
+                        ))
+                        .into_any_element(),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.muted)
-                        .child(text.settings_harness_hint().to_string()),
-                ),
-        );
+                .into_any_element(),
+            ];
+            if let Some(acc) = accordion_wrap(
+                harness_p,
+                &extra_h,
+                164.0,
+                settings_section_group(theme, text.settings_group_limits(), limits_rows)
+                    .into_any_element(),
+            ) {
+                section = section.child(settings_stagger_el(
+                    stagger_idx,
+                    pane_at,
+                    pane_dir,
+                    motion,
+                    acc,
+                ));
+                stagger_idx += 1;
+            }
+        }
 
-        if on {
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(self.settings_toggle(
-                        "harness-yolo-toggle",
-                        text.settings_harness_yolo(),
-                        self.settings.harness_auto_approve,
-                        theme,
-                        cx,
-                        |this, on, cx| {
-                            this.settings.harness_auto_approve = on;
-                            this.permission_engine.set_auto_approve(on);
-                            this.schedule_persist();
-                            cx.notify();
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.muted)
-                            .child(text.settings_harness_yolo_hint()),
-                    ),
-            );
-
-            // Trusted folders
-            let mut folders = div().flex().flex_col().gap_1();
+        // Trusted folders (stay inspectable & removable when configured even while
+        // Agent Harness is off, matching the sidebar's Trusted Folders shortcuts).
+        if should_show_trusted_folders(on, &roots) {
+            let mut folder_rows: Vec<AnyElement> = Vec::new();
             if roots.is_empty() {
-                folders = folders.child(
+                folder_rows.push(
                     div()
-                        .text_size(px(11.0))
+                        .px_4()
+                        .py_3p5()
+                        .text_size(px(12.0))
                         .text_color(theme.muted)
-                        .child(text.settings_trusted_folders_empty().to_string()),
+                        .child(text.settings_trusted_folders_empty().to_string())
+                        .into_any_element(),
                 );
             } else {
                 for (root_idx, root) in roots.iter().enumerate() {
@@ -2068,31 +2213,38 @@ impl UtterApp {
                     let active = self.permission_engine.is_root_active(root);
                     let rm_key = format!("set:harness-rm-folder:{root_idx}");
                     let hp_rm = self.hover_p(&rm_key, HOVER_CONTROL, cx);
-                    folders = folders.child(
+                    folder_rows.push(
                         div()
+                            .px_4()
+                            .py_2p5()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
-                            .rounded(px(7.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line)
-                            })
-                            .px_2()
-                            .py(px(5.0))
+                            .gap_3()
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
+                                    .child(
+                                        svg()
+                                            .path("icons/folder.svg")
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(if active {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.muted
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .font_family(crate::assets::FONT_MONO)
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .text_color(if active { theme.fg } else { theme.muted })
                                             .overflow_hidden()
                                             .text_ellipsis()
@@ -2103,11 +2255,11 @@ impl UtterApp {
                                         el.child(
                                             div()
                                                 .flex_none()
-                                                .px_1()
-                                                .py(px(1.0))
+                                                .px_1p5()
+                                                .py(px(1.5))
                                                 .rounded(px(4.0))
                                                 .bg(with_alpha(theme.danger, 0.12))
-                                                .text_size(px(9.5))
+                                                .text_size(px(10.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.danger)
                                                 .child(text.settings_folder_offline()),
@@ -2118,9 +2270,10 @@ impl UtterApp {
                                 div()
                                     .id(("harness-remove-folder", root_idx))
                                     .flex_none()
-                                    .px_1()
+                                    .px_2()
+                                    .py_1()
                                     .rounded(px(5.0))
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(hover_mix(
                                         theme.muted,
@@ -2130,7 +2283,7 @@ impl UtterApp {
                                     .bg(hover_mix(
                                         gpui::rgba(0x00000000),
                                         theme.danger,
-                                        hp_rm * 0.1,
+                                        hp_rm * 0.12,
                                     ))
                                     .cursor_pointer()
                                     .on_hover(cx.listener(move |this, h: &bool, _, cx| {
@@ -2139,175 +2292,62 @@ impl UtterApp {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
+                                            if !this.settings_open {
+                                                return;
+                                            }
+                                            cx.stop_propagation();
+                                            this.pending_settings_focus = true;
                                             this.harness_remove_folder(path.clone(), cx);
                                         }),
                                     )
                                     .child(text.settings_remove().to_string()),
-                            ),
+                            )
+                            .into_any_element(),
                     );
                 }
             }
-            let add_label = text.settings_add_folder().to_string();
-            folders = folders.child(
+
+            section = section.child(settings_stagger_el(
+                stagger_idx,
+                pane_at,
+                pane_dir,
+                motion,
                 div()
-                    .id("harness-add-folder")
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.0))
-                    .when(theme.contrast, |el| {
-                        el.border(px(1.5)).border_color(theme.accent)
-                    })
-                    .bg(hover_mix(
-                        gpui::rgba(0x00000000),
-                        theme.accent_soft,
-                        hp_add_folder,
-                    ))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.accent_ink)
-                    .py(px(6.0))
-                    .cursor_pointer()
-                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                        this.set_hover("set:harness-add", *h, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.harness_add_folder(cx);
-                        }),
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(group_heading(theme, text.settings_trusted_folders()))
+                            .child(settings_action_btn(
+                                "harness-add-folder",
+                                text.settings_add_folder(),
+                                hp_add_folder,
+                                true,
+                                theme,
+                                cx.listener(|this, h: &bool, _, cx| {
+                                    this.set_hover("set:harness-add", *h, cx);
+                                }),
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.settings_open {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    this.pending_settings_focus = true;
+                                    this.harness_add_folder(cx);
+                                }),
+                            )),
                     )
-                    .child(add_label),
-            );
+                    .child(settings_card(theme, folder_rows)),
+            ));
+            stagger_idx += 1;
+        }
 
-            section = section
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted)
-                                .child(text.settings_trusted_folders().to_string()),
-                        )
-                        .child(folders),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.fg)
-                                        .child(text.settings_max_iterations().to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(stepper_btn(
-                                            theme,
-                                            "harness-iter-minus",
-                                            "−",
-                                            iterations <= 1,
-                                            hp_iter_m,
-                                            cx.listener(|this, h: &bool, _, cx| {
-                                                this.set_hover("set:harness-iter-m", *h, cx);
-                                            }),
-                                            cx.listener(|this, _, _, cx| {
-                                                this.harness_adjust_iterations(-1, cx);
-                                            }),
-                                        ))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(11.5))
-                                                .w(px(26.0))
-                                                .flex()
-                                                .justify_center()
-                                                .child(iterations.to_string()),
-                                        )
-                                        .child(stepper_btn(
-                                            theme,
-                                            "harness-iter-plus",
-                                            "+",
-                                            iterations >= 50,
-                                            hp_iter_p,
-                                            cx.listener(|this, h: &bool, _, cx| {
-                                                this.set_hover("set:harness-iter-p", *h, cx);
-                                            }),
-                                            cx.listener(|this, _, _, cx| {
-                                                this.harness_adjust_iterations(1, cx);
-                                            }),
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.fg)
-                                        .child(text.settings_shell_timeout().to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(stepper_btn(
-                                            theme,
-                                            "harness-timeout-minus",
-                                            "−",
-                                            shell_timeout <= 5,
-                                            hp_to_m,
-                                            cx.listener(|this, h: &bool, _, cx| {
-                                                this.set_hover("set:harness-to-m", *h, cx);
-                                            }),
-                                            cx.listener(|this, _, _, cx| {
-                                                this.harness_adjust_timeout(-5, cx);
-                                            }),
-                                        ))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(11.5))
-                                                .w(px(38.0))
-                                                .flex()
-                                                .justify_center()
-                                                .child(format!("{shell_timeout}s")),
-                                        )
-                                        .child(stepper_btn(
-                                            theme,
-                                            "harness-timeout-plus",
-                                            "+",
-                                            shell_timeout >= 300,
-                                            hp_to_p,
-                                            cx.listener(|this, h: &bool, _, cx| {
-                                                this.set_hover("set:harness-to-p", *h, cx);
-                                            }),
-                                            cx.listener(|this, _, _, cx| {
-                                                this.harness_adjust_timeout(5, cx);
-                                            }),
-                                        )),
-                                ),
-                        ),
-                );
-
+        if harness_p > 0.001 {
             // Saved persistent & session permission rules (inspect & revoke).
             let persistent_rules: Vec<(Effect, String, String)> = self
                 .permission_engine
@@ -2323,8 +2363,7 @@ impl UtterApp {
                 .collect();
             let session_count = session_rules.len();
             if !persistent_rules.is_empty() || session_count > 0 {
-                let has_persistent = !persistent_rules.is_empty();
-                let mut rules_list = div().flex().flex_col().gap_1();
+                let mut rule_rows: Vec<AnyElement> = Vec::new();
                 for (r_idx, (r_eff, r_tool, r_pat)) in persistent_rules.into_iter().enumerate() {
                     let rule_key = format!("set:harness-rm-rule:{r_idx}");
                     let hp_rule = self.hover_p(&rule_key, HOVER_CONTROL, cx);
@@ -2338,33 +2377,29 @@ impl UtterApp {
                         Effect::Allow => theme.accent_soft.into(),
                         Effect::Ask => theme.surface_2.into(),
                     };
-                    rules_list = rules_list.child(
+                    rule_rows.push(
                         div()
+                            .px_4()
+                            .py_2p5()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .rounded(px(6.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line)
-                            })
-                            .px_2()
-                            .py(px(4.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .flex_1()
                                     .min_w_0()
                                     .child(
                                         div()
                                             .flex_none()
-                                            .px_1()
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
+                                            .px_1p5()
+                                            .py(px(1.5))
+                                            .rounded(px(4.5))
                                             .bg(eff_bg)
-                                            .text_size(px(9.5))
+                                            .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(eff_color)
                                             .child(text.rule_effect_label(r_eff)),
@@ -2372,7 +2407,7 @@ impl UtterApp {
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
+                                            .text_size(px(11.0))
                                             .text_color(theme.fg)
                                             .min_w_0()
                                             .flex_1()
@@ -2386,9 +2421,10 @@ impl UtterApp {
                                 div()
                                     .id(("harness-remove-rule", r_idx))
                                     .flex_none()
-                                    .px_1()
+                                    .px_2()
+                                    .py_1()
                                     .rounded(px(5.0))
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(hover_mix(
                                         theme.muted,
@@ -2398,159 +2434,177 @@ impl UtterApp {
                                     .bg(hover_mix(
                                         gpui::rgba(0x00000000),
                                         theme.danger,
-                                        hp_rule * 0.1,
+                                        hp_rule * 0.12,
                                     ))
-                                    .cursor_pointer()
+                                    .when(on, |el| el.cursor_pointer())
                                     .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                                         this.set_hover(&rule_key, *h, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.harness_remove_rule(r_idx, cx);
-                                        }),
-                                    )
-                                    .child(text.settings_remove().to_string()),
-                            ),
-                    );
-                }
-                let mut session_list = div().flex().flex_col().gap_1();
-                for (s_idx, (s_eff, s_tool, s_pat)) in session_rules.into_iter().enumerate() {
-                    let rule_key = format!("set:harness-rm-srule:{s_idx}");
-                    let hp_rule = self.hover_p(&rule_key, HOVER_CONTROL, cx);
-                    session_list = session_list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .rounded(px(6.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line)
-                            })
-                            .px_2()
-                            .py(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .px_1()
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.surface_2)
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.muted)
-                                            .child(text.rule_effect_label(s_eff)),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
-                                            .text_color(theme.fg)
-                                            .min_w_0()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .child(format!("{s_tool}: {s_pat}")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("harness-remove-session-rule", s_idx))
-                                    .flex_none()
-                                    .px_1()
-                                    .rounded(px(5.0))
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(hover_mix(
-                                        theme.muted,
-                                        theme.danger,
-                                        0.35 + 0.65 * hp_rule,
-                                    ))
-                                    .bg(hover_mix(
-                                        gpui::rgba(0x00000000),
-                                        theme.danger,
-                                        hp_rule * 0.1,
-                                    ))
-                                    .cursor_pointer()
-                                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                                        this.set_hover(&rule_key, *h, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.harness_remove_session_rule(s_idx, cx);
-                                        }),
-                                    )
-                                    .child(text.settings_remove().to_string()),
-                            ),
-                    );
-                }
-                let rules_box = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted)
-                                    .child(text.settings_saved_rules().to_string()),
-                            )
-                            .when(session_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("harness-clear-session-rules")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(5.0))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.accent_ink)
-                                        .bg(hover_mix(
-                                            gpui::rgba(0x00000000),
-                                            theme.accent_soft,
-                                            hp_clear_sess,
-                                        ))
-                                        .cursor_pointer()
-                                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                                            this.set_hover("set:harness-clear-sess", *h, cx);
-                                        }))
-                                        .on_mouse_down(
+                                    .when(on, |el| {
+                                        el.on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.harness_clear_session_rules(cx);
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !this.settings_open || !on {
+                                                    return;
+                                                }
+                                                cx.stop_propagation();
+                                                this.pending_settings_focus = true;
+                                                this.harness_remove_rule(r_idx, cx);
                                             }),
                                         )
-                                        .child(text.settings_clear_session(session_count)),
-                                )
-                            }),
-                    )
-                    .when(has_persistent, |el| el.child(rules_list))
-                    .when(session_count > 0, |el| {
-                        el.child(
+                                    })
+                                    .child(text.settings_remove().to_string()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+
+                if session_count > 0 {
+                    rule_rows.push(
+                        div()
+                            .px_4()
+                            .pt_2p5()
+                            .pb_1()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted)
+                            .child(text.settings_session_rules())
+                            .into_any_element(),
+                    );
+                    for (s_idx, (s_eff, s_tool, s_pat)) in session_rules.into_iter().enumerate() {
+                        let rule_key = format!("set:harness-rm-srule:{s_idx}");
+                        let hp_rule = self.hover_p(&rule_key, HOVER_CONTROL, cx);
+                        rule_rows.push(
                             div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted)
-                                .child(text.settings_session_rules()),
+                                .px_4()
+                                .py_2p5()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px_1p5()
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .bg(theme.surface_2)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.muted)
+                                                .child(text.rule_effect_label(s_eff)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.fg)
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(format!("{s_tool}: {s_pat}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("harness-remove-session-rule", s_idx))
+                                        .flex_none()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hover_mix(
+                                            theme.muted,
+                                            theme.danger,
+                                            0.35 + 0.65 * hp_rule,
+                                        ))
+                                        .bg(hover_mix(
+                                            gpui::rgba(0x00000000),
+                                            theme.danger,
+                                            hp_rule * 0.12,
+                                        ))
+                                        .when(on, |el| el.cursor_pointer())
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                            this.set_hover(&rule_key, *h, cx);
+                                        }))
+                                        .when(on, |el| {
+                                            el.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if !this.settings_open || !on {
+                                                        return;
+                                                    }
+                                                    cx.stop_propagation();
+                                                    this.pending_settings_focus = true;
+                                                    this.harness_remove_session_rule(s_idx, cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(text.settings_remove().to_string()),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+
+                if let Some(acc) = accordion_wrap(
+                    harness_p,
+                    &rules_h,
+                    120.0,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(group_heading(theme, text.settings_saved_rules()))
+                                .when(session_count > 0, |el| {
+                                    el.child(settings_action_btn(
+                                        "harness-clear-session-rules",
+                                        &text.settings_clear_session(session_count),
+                                        hp_clear_sess,
+                                        true,
+                                        theme,
+                                        cx.listener(|this, h: &bool, _, cx| {
+                                            this.set_hover("set:harness-clear-sess", *h, cx);
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            if !this.settings_open || !on {
+                                                return;
+                                            }
+                                            cx.stop_propagation();
+                                            this.pending_settings_focus = true;
+                                            this.harness_clear_session_rules(cx);
+                                        }),
+                                    ))
+                                }),
                         )
-                        .child(session_list)
-                    });
-                section = section.child(rules_box);
+                        .child(settings_card(theme, rule_rows))
+                        .into_any_element(),
+                ) {
+                    section = section.child(settings_stagger_el(
+                        stagger_idx,
+                        pane_at,
+                        pane_dir,
+                        motion,
+                        acc,
+                    ));
+                    stagger_idx += 1;
+                }
             }
         }
 
@@ -2560,91 +2614,16 @@ impl UtterApp {
         let hp_mcp_reload = self.hover_p("set:mcp-reload", HOVER_CONTROL, cx);
         let mcp_path_str = mcp_snapshot.config_path.to_string_lossy().into_owned();
 
-        let mut mcp_box = div()
+        let mut mcp_inner = div()
+            .px_4()
+            .py_3p5()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_2p5()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted)
-                            .child(text.settings_mcp_servers().to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .id("mcp-open-config")
-                                    .px_2()
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            theme.line,
-                                            theme.accent,
-                                            hp_mcp_open * 0.5,
-                                        ))
-                                    })
-                                    .bg(hover_mix(theme.bg, theme.surface_2, hp_mcp_open))
-                                    .cursor_pointer()
-                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                                        this.set_hover("set:mcp-open", *h, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.open_mcp_config(cx);
-                                        }),
-                                    )
-                                    .child(text.settings_mcp_open_config().to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("mcp-reload-servers")
-                                    .px_2()
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.accent_ink)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            theme.line,
-                                            theme.accent,
-                                            hp_mcp_reload * 0.7,
-                                        ))
-                                    })
-                                    .bg(hover_mix(theme.bg, theme.accent_soft, hp_mcp_reload))
-                                    .cursor_pointer()
-                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                                        this.set_hover("set:mcp-reload", *h, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.reload_mcp_servers(cx);
-                                        }),
-                                    )
-                                    .child(text.settings_mcp_reload().to_string()),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
+                    .line_height(relative(1.42))
                     .text_color(theme.muted)
                     .child(text.settings_mcp_hint().to_string()),
             )
@@ -2652,10 +2631,10 @@ impl UtterApp {
                 div()
                     .rounded(px(6.0))
                     .bg(theme.code_bg)
-                    .px_2()
-                    .py_1()
+                    .px_2p5()
+                    .py_1p5()
                     .font_family(FONT_MONO)
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .text_color(theme.muted)
                     .overflow_hidden()
                     .text_ellipsis()
@@ -2663,25 +2642,25 @@ impl UtterApp {
             );
 
         if let Some(ref cfg_err) = mcp_snapshot.config_error {
-            mcp_box = mcp_box.child(
+            mcp_inner = mcp_inner.child(
                 div()
                     .rounded(px(6.0))
                     .bg(with_alpha(theme.danger, 0.1))
-                    .px_2p5()
-                    .py_1p5()
-                    .text_size(px(11.0))
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.5))
                     .text_color(theme.danger)
                     .child(cfg_err.message.clone()),
             );
         } else if mcp_snapshot.servers.is_empty() {
-            mcp_box = mcp_box.child(
+            mcp_inner = mcp_inner.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .text_color(theme.muted)
                     .child(text.settings_mcp_empty().to_string()),
             );
         } else {
-            let mut srv_list = div().flex().flex_col().gap_1();
+            let mut srv_list = div().flex().flex_col().gap_1p5();
             for srv in &mcp_snapshot.servers {
                 let (badge_label, badge_bg, badge_fg, detail): (
                     String,
@@ -2733,14 +2712,14 @@ impl UtterApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .gap_1()
                         .rounded(px(7.0))
                         .bg(theme.bg)
                         .when(theme.contrast, |el| {
                             el.border(px(1.5)).border_color(theme.line)
                         })
-                        .px_2p5()
-                        .py_1p5()
+                        .px_3()
+                        .py_2()
                         .child(
                             div()
                                 .flex()
@@ -2749,7 +2728,7 @@ impl UtterApp {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.fg)
                                         .overflow_hidden()
@@ -2759,9 +2738,9 @@ impl UtterApp {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .px_1p5()
+                                        .px_2()
                                         .py(px(1.5))
-                                        .rounded(px(4.0))
+                                        .rounded(px(4.5))
                                         .bg(badge_bg)
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -2772,7 +2751,7 @@ impl UtterApp {
                         .child(
                             div()
                                 .font_family(FONT_MONO)
-                                .text_size(px(10.5))
+                                .text_size(px(11.0))
                                 .text_color(theme.muted)
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -2781,20 +2760,85 @@ impl UtterApp {
                         .when_some(detail, |el, msg| {
                             el.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.0))
                                     .text_color(if is_err { theme.danger } else { theme.muted })
                                     .child(msg),
                             )
                         }),
                 );
             }
-            mcp_box = mcp_box.child(srv_list);
+            mcp_inner = mcp_inner.child(srv_list);
         }
 
-        section = section.child(mcp_box);
+        section = section.child(settings_stagger_el(
+            stagger_idx,
+            pane_at,
+            pane_dir,
+            motion,
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(group_heading(theme, text.settings_mcp_servers()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(settings_surface_btn(
+                                    "mcp-open-config",
+                                    text.settings_mcp_open_config(),
+                                    hp_mcp_open,
+                                    theme,
+                                    cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("set:mcp-open", *h, cx);
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        if !this.settings_open {
+                                            return;
+                                        }
+                                        cx.stop_propagation();
+                                        this.pending_settings_focus = true;
+                                        this.open_mcp_config(cx);
+                                    }),
+                                ))
+                                .child(settings_action_btn(
+                                    "mcp-reload-servers",
+                                    text.settings_mcp_reload(),
+                                    hp_mcp_reload,
+                                    true,
+                                    theme,
+                                    cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("set:mcp-reload", *h, cx);
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        if !this.settings_open {
+                                            return;
+                                        }
+                                        cx.stop_propagation();
+                                        this.pending_settings_focus = true;
+                                        this.reload_mcp_servers(cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .child(settings_card(theme, vec![mcp_inner.into_any_element()])),
+        ));
 
         section.into_any_element()
     }
+}
+
+/// Shows the Trusted Folders section whenever Agent Harness is enabled or any
+/// configured roots exist, so sidebar folder entries never land on a hidden list.
+fn should_show_trusted_folders(harness_enabled: bool, raw_roots: &[String]) -> bool {
+    harness_enabled || !raw_roots.is_empty()
 }
 
 /// Small +/- stepper button for settings rows.
@@ -3090,10 +3134,19 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_approval_preview, tool_reply_ids};
+    use super::{format_approval_preview, should_show_trusted_folders, tool_reply_ids};
     use crate::app_text::Language;
     use crate::models::Message;
     use serde_json::json;
+
+    #[test]
+    fn trusted_folders_remain_visible_when_configured_with_harness_off() {
+        assert!(!should_show_trusted_folders(false, &[]));
+        assert!(should_show_trusted_folders(true, &[]));
+        let configured = vec!["C:\\work\\repo".to_string()];
+        assert!(should_show_trusted_folders(false, &configured));
+        assert!(should_show_trusted_folders(true, &configured));
+    }
 
     #[test]
     fn cancelled_reply_dedupe_scans_the_whole_originating_turn() {

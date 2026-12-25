@@ -156,11 +156,14 @@ labels! {
     settings_contrast => "settings.contrast", "Contrast";
     contrast_off => "contrast.off", "Off";
     contrast_on => "contrast.on", "On";
-    settings_send_on_enter => "settings.send_on_enter", "Send on Enter";
+    settings_send_on_enter => "settings.send_on_enter", "Send message";
+    settings_send_on_enter_desc => "settings.send_on_enter.desc", "Choose which key sends a message in the chat composer.";
     settings_predictions => "settings.predictions", "Predict my next message";
     settings_predictions_hint => "settings.predictions.hint", "After a reply, Utter sends the conversation to the same model again for a suggestion. Your provider may charge for this extra request.";
     settings_prediction_alternatives => "settings.predictions.alternatives", "Suggest up to four messages";
-    settings_prediction_timeout => "settings.predictions.timeout", "Prediction timeout (ms)";
+    settings_prediction_alternatives_desc => "settings.predictions.alternatives.desc", "Press Tab on an exact match to cycle through alternative follow-up suggestions.";
+    settings_prediction_timeout => "settings.predictions.timeout", "Prediction timeout";
+    settings_prediction_timeout_desc => "settings.predictions.timeout.desc", "Maximum time to wait before cancelling a next-message prediction.";
     tab_new_chat => "tab.new_chat", "New chat";
     command_new_desc => "command.new_desc", "Start a fresh chat in a new tab";
     command_export_desc => "command.export_desc", "Save this chat as a Markdown file";
@@ -171,6 +174,7 @@ labels! {
     command_theme_desc => "command.theme_desc", "Switch theme: light, dark, midnight, auto";
     command_rename_desc => "command.rename_desc", "Rename this chat: /rename <title>";
     command_stats_desc => "command.stats_desc", "Show chat and prediction usage";
+    command_settings_desc => "command.settings_desc", "Open Settings: /settings [section or search]";
     reasoning_auto => "effort.auto", "Auto";
     reasoning_low => "effort.low", "Low";
     reasoning_med => "effort.medium", "Med";
@@ -187,9 +191,13 @@ labels! {
     import_keep_newer => "import.keep_newer", "Keep newer";
     import_replace_all => "import.replace_all", "Replace matches";
     settings_tab_general => "tab.general", "General";
-    settings_tab_model => "tab.model", "Model";
-    settings_tab_harness => "tab.harness", "Harness";
+    settings_tab_appearance => "tab.appearance", "Appearance";
+    settings_tab_shortcuts => "tab.shortcuts", "Keyboard Shortcuts";
+    settings_tab_model => "tab.model", "Models";
+    settings_tab_harness => "tab.harness", "Permissions & Tools";
     settings_tab_providers => "tab.providers", "Providers";
+    settings_tab_usage => "tab.usage", "Usage";
+    settings_tab_data => "tab.data", "Data & Reset";
     settings_reset_confirm => "settings.reset_confirm", "Confirm reset";
     settings_reset_cancel => "settings.reset_cancel", "Cancel";
     empty_title => "empty.title", "Whenever you’re ready";
@@ -201,7 +209,6 @@ labels! {
     commands_tooltip => "commands.tooltip", "Slash commands & skills (/)";
     deep_think_tooltip => "deep.think_tooltip", "Set reasoning effort to Max";
     abliterated_tooltip => "abliterated.tooltip", "Switch to an abliterated model (UNCENSORED)";
-    disclaimer => "disclaimer", "Utter can make mistakes. Check important info.";
     editing_banner => "editing.banner", "Editing message — sending will replace it and later replies.";
     cancel => "cancel", "Cancel";
     copy => "copy", "Copy";
@@ -374,6 +381,76 @@ labels! {
     stop => "stop", "Stop";
     scroll_to_bottom => "scroll.to_bottom", "Scroll to bottom";
     settings_language => "settings.language", "Language";
+    settings_language_desc => "settings.language.desc", "Choose the interface copy language. Chat messages are never modified.";
+    settings_search_placeholder => "settings.search.placeholder", "Search settings";
+    settings_search_title => "settings.search.title", "Search Results";
+    settings_search_clear => "settings.search.clear", "Clear search";
+    settings_cat_preferences => "settings.cat.preferences", "Preferences";
+    settings_cat_agent => "settings.cat.agent", "Agent";
+    settings_cat_workspace => "settings.cat.workspace", "Workspace";
+    settings_cat_folders => "settings.cat.folders", "Trusted Folders";
+    settings_sub_general => "settings.sub.general", "Configure language, chat composer input, next-message predictions, and app details.";
+    settings_sub_appearance => "settings.sub.appearance", "Personalize Utter’s palette, surface contrast edges, and motion intensity.";
+    settings_sub_shortcuts => "settings.sub.shortcuts", "Navigate tabs, search conversations, and drive the composer from your keyboard.";
+    settings_sub_model => "settings.sub.model", "Choose your default model, reasoning depth, temperature, and system instructions.";
+    settings_sub_providers => "settings.sub.providers", "Connect your ChatGPT plan or configure OpenAI-compatible API keys and web search.";
+    settings_sub_harness => "settings.sub.harness", "Manage local agent tools, trusted folders, execution limits, permission rules, and MCP servers.";
+    settings_sub_usage => "settings.sub.usage", "Monitor workspace token activity, estimated spend, and provider quota windows.";
+    settings_sub_data => "settings.sub.data", "Back up conversations, import archives, or restore settings to defaults.";
+    settings_group_interface => "settings.group.interface", "Interface";
+    settings_group_input => "settings.group.input", "Input Box";
+    settings_group_application => "settings.group.application", "Application";
+    settings_group_surfaces => "settings.group.surfaces", "Surfaces";
+    settings_group_default_model => "settings.group.default_model", "Default Model";
+    settings_group_generation => "settings.group.generation", "Generation & Reasoning";
+    settings_group_primary_provider => "settings.group.primary_provider", "Primary Connection";
+    settings_group_abliterated => "settings.group.abliterated", "Abliterated Provider";
+    settings_group_web_search => "settings.group.web_search", "Web Search";
+    settings_group_limits => "settings.group.limits", "Execution Limits";
+    settings_group_conversations => "settings.group.conversations", "Conversations";
+    settings_group_defaults => "settings.group.defaults", "Defaults";
+    settings_group_shortcuts_workspace => "settings.group.shortcuts_workspace", "Workspace & Tabs";
+    settings_group_shortcuts_composer => "settings.group.shortcuts_composer", "Chat & Composer";
+    settings_group_quota => "settings.group.quota", "Quota & Rolling Windows";
+    settings_group_activity => "settings.group.activity", "Workspace Activity";
+    settings_app_version => "settings.app_version", "App version";
+    settings_shortcut_label => "settings.shortcut.label", "Open Settings";
+    settings_shortcut_desc => "settings.shortcut.desc", "Toggle this Settings dialog from anywhere in Utter.";
+    theme_light_desc => "theme.light.desc", "Crisp Cloud surfaces with Navy ink.";
+    theme_dark_desc => "theme.dark.desc", "Deep Navy workspace with Blurple focus.";
+    theme_midnight_desc => "theme.midnight.desc", "Deeper Navy surfaces for low-light rooms.";
+    theme_auto_desc => "theme.auto.desc", "Follows your system appearance automatically.";
+    settings_theme_desc => "settings.theme.desc", "Switch between Light, Dark, Midnight, or follow system appearance.";
+    settings_contrast_desc => "settings.contrast.desc", "Draw hairline edges, dividers, and crisp focus rings around surfaces.";
+    settings_reasoning_desc => "settings.reasoning.desc", "Controls how deeply reasoning models think before replying.";
+    settings_temperature_desc => "settings.temperature.desc", "Higher values increase variety. Double-click the slider to reset to 0.7.";
+    settings_abliterated_desc => "settings.abliterated.desc", "Route completions through the configured abliterated model.";
+    settings_session_override_reset => "settings.session_override.reset", "Clear override";
+    provider_chatgpt_desc => "provider.chatgpt.desc", "Use your ChatGPT Plus or Pro plan directly with browser sign-in.";
+    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, Ollama, or any compatible endpoint.";
+    provider_not_configured => "provider.not_configured", "Not connected";
+    settings_max_iterations_desc => "settings.max_iterations.desc", "Maximum consecutive tool rounds per assistant turn (1–50).";
+    settings_shell_timeout_desc => "settings.shell_timeout.desc", "Default timeout for local shell commands (5–300 s).";
+    settings_usage_requests => "settings.usage.requests", "Requests";
+    settings_usage_tokens => "settings.usage.tokens", "Tokens";
+    settings_usage_est_cost => "settings.usage.est_cost", "Est. spend";
+    settings_usage_heatmap_title => "settings.usage.heatmap_title", "53-week activity heatmap";
+    settings_usage_heatmap_desc => "settings.usage.heatmap_desc", "Inspect daily request volume, token totals, and estimated spend across the past year.";
+    settings_usage_open_heatmap => "settings.usage.open_heatmap", "Open heatmap";
+    settings_export_all_desc => "settings.export_all.desc", "Save every conversation to a JSON archive. API keys are never exported.";
+    settings_import_desc => "settings.import.desc", "Restore or merge conversations from an Utter JSON export.";
+    settings_reset_desc => "settings.reset.desc", "Restore general, contrast, motion, model, and harness settings to defaults. Theme, chats, and provider keys stay untouched.";
+    shortcut_new_tab => "shortcut.new_tab", "New tab";
+    shortcut_close_tab => "shortcut.close_tab", "Close active tab";
+    shortcut_jump_tab => "shortcut.jump_tab", "Jump to tab 1–9";
+    shortcut_cycle_tabs => "shortcut.cycle_tabs", "Cycle open tabs";
+    shortcut_open_settings => "shortcut.open_settings", "Open Settings";
+    shortcut_send_message => "shortcut.send_message", "Send message";
+    shortcut_new_line => "shortcut.new_line", "Insert new line";
+    shortcut_find_chat => "shortcut.find_chat", "Find in conversation";
+    shortcut_slash_commands => "shortcut.slash_commands", "Slash commands & skills";
+    shortcut_dismiss_stop => "shortcut.dismiss_stop", "Dismiss overlay or stop reply";
+    shortcut_search_settings => "shortcut.search_settings", "Focus search in Settings";
 }
 
 impl Language {
@@ -384,6 +461,52 @@ impl Language {
             "Priority backends: {backends} · Keyless fallback: DuckDuckGo, Bing, Wikipedia",
             backends
         )
+    }
+
+    pub fn settings_search_count(self, count: usize, query: &str) -> String {
+        if count == 1 {
+            phrase!(
+                self,
+                "settings.search.count.one",
+                "{count} setting matching “{query}”",
+                count,
+                query
+            )
+        } else {
+            phrase!(
+                self,
+                "settings.search.count.other",
+                "{count} settings matching “{query}”",
+                count,
+                query
+            )
+        }
+    }
+
+    pub fn settings_search_empty(self, query: &str) -> String {
+        phrase!(
+            self,
+            "settings.search.empty",
+            "No settings match “{query}”.",
+            query
+        )
+    }
+
+    pub fn settings_session_override_note(self, model: &str) -> String {
+        phrase!(
+            self,
+            "settings.session_override.note",
+            "Session override active: {model} (via /switch)",
+            model
+        )
+    }
+
+    pub fn settings_send_key_mod_enter(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            "⌘+Enter"
+        } else {
+            "Ctrl+Enter"
+        }
     }
 
     pub fn worked_for(self, duration: &str) -> String {

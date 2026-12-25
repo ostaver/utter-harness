@@ -1,16 +1,21 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::SuggestionKind;
-use crate::theme::{color_mix, ease_crossfade, hover_mix, mix_shadows, with_alpha};
+use crate::theme::{
+    color_mix, ease_crossfade, ease_glide, hover_mix, mix_shadows, reveal, scale_shadows,
+    with_alpha,
+};
 use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue};
-use crate::ui::app::{CompletionOverrides, ToastAction, UtterApp};
+use crate::ui::app::{CompletionOverrides, ModalKind, ToastAction, UtterApp};
 use crate::ui::book_cache::{BookReadiness, IndexVersion};
+use crate::ui::icons::Icon;
+use crate::ui::settings::{bar_fill_progress, static_input_preview};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::time::Instant;
 
 fn modal_scrim(overlay: Rgba, progress: f32) -> Hsla {
-    with_alpha(overlay, overlay.a * (0.60 + 0.40 * progress))
+    with_alpha(overlay, overlay.a * progress.clamp(0.0, 1.0))
 }
 
 impl UtterApp {
@@ -53,7 +58,7 @@ impl UtterApp {
         }
     }
 
-    pub fn render_toast(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_toast(&mut self, above_modal: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self.settings.language;
         let theme = self.theme();
         let Some(toast) = &self.toast else {
@@ -82,9 +87,13 @@ impl UtterApp {
             1.0
         };
         let travel = rise * motion.travel(10.0, 3.0) + (1.0 - exit) * motion.travel(6.0, 0.0);
-        // The toast is anchored inside the main stage, which already starts
-        // below the folder tab strip.
-        let top_y = if self.thread_find_open { 112.0 } else { 68.0 };
+        // When no modal is open, the toast sits inside the main stage below the header;
+        // when lifted above a modal overlay, anchor below the titlebar centered in the window.
+        let top_y = if above_modal {
+            crate::ui::titlebar::TITLEBAR_HEIGHT + 8.0
+        } else {
+            68.0 + 44.0 * ease_glide(self.thread_find_anim)
+        };
         let hp_close = self.hover_p("toast:close", HOVER_ICON, cx);
 
         div()
@@ -93,6 +102,7 @@ impl UtterApp {
             .opacity(enter.min(exit))
             .left_0()
             .right_0()
+            .px_4()
             .flex()
             .justify_center()
             .child(
@@ -115,6 +125,7 @@ impl UtterApp {
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                         if let Some(toast) = &mut this.toast
                             && toast.clock.set_hovered(
@@ -125,12 +136,13 @@ impl UtterApp {
                             cx.notify();
                         }
                     }))
-                    .child(message)
+                    .child(div().min_w_0().flex_shrink(1.0).child(message))
                     .when_some(label, |el, label| {
                         let hp = self.hover_p("toast:action", HOVER_CONTROL, cx);
                         el.child(
                             div()
                                 .id("toast-action-btn")
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .px_2p5()
                                 .py_1()
@@ -152,7 +164,10 @@ impl UtterApp {
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.activate_toast_action(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.activate_toast_action(cx);
+                                    }),
                                 )
                                 .child(label),
                         )
@@ -160,6 +175,7 @@ impl UtterApp {
                     .child(
                         div()
                             .id("toast-dismiss")
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .flex()
                             .size(px(20.0))
@@ -173,6 +189,7 @@ impl UtterApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.toast = None;
                                     cx.notify();
                                 }),
@@ -196,9 +213,7 @@ impl UtterApp {
         if self.is_current_book_index(displayed, cx)
             && self.submit_prompt(prompt.to_owned(), CompletionOverrides::default(), cx)
         {
-            self.book_index_open = false;
-            self.book_search_query.clear();
-            self.book_search_input.update(cx, |ti, cx| ti.clear(cx));
+            self.close_book_index_modal(cx);
         }
     }
 
@@ -210,7 +225,9 @@ impl UtterApp {
         let text = self.settings.language;
         let theme = self.theme();
         let caret = self.caret_on();
-        let (p, rise) = self.popover_reveal();
+        let interactive = self.book_index_open;
+        let raw_p = self.modal_anim_progress(ModalKind::BookIndex);
+        let (p, rise) = reveal(raw_p);
         let travel = self.settings.motion.travel(14.0, 4.0);
         let readiness = self.book_readiness(cx);
         let status = readiness.status(text);
@@ -219,16 +236,16 @@ impl UtterApp {
         let books = readiness.books();
         let can_submit = ready && self.can_submit();
 
-        let search_focused = self
-            .book_search_input
-            .read(cx)
-            .focus_handle
-            .is_focused(window);
+        let search_fp = ease_glide(self.book_search_focus_anim);
         let search_view = ready.then(|| {
-            self.book_search_input.update(cx, |ti, cx| {
-                ti.render_styled(theme, window, cx, px(30.0), px(12.0), caret)
-                    .into_any_element()
-            })
+            if interactive {
+                self.book_search_input.update(cx, |ti, cx| {
+                    ti.render_styled(theme, window, cx, px(30.0), px(12.0), caret)
+                        .into_any_element()
+                })
+            } else {
+                static_input_preview(&self.book_search_input, px(30.0), px(12.0), theme, cx)
+            }
         });
 
         let total_pages: usize = books.iter().map(|b| b.total_pages).sum();
@@ -285,26 +302,25 @@ impl UtterApp {
             .left_0()
             .right_0()
             .bottom_0()
-            .occlude()
+            .when(interactive, |el| el.occlude())
             .bg(modal_scrim(theme.overlay, p))
             .flex()
             .items_center()
             .justify_center()
             .p_5()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.book_index_open = false;
-                    this.book_search_query.clear();
-                    this.book_search_input.update(cx, |ti, cx| ti.clear(cx));
-                    cx.notify();
-                }),
-            )
+            .when(interactive, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_book_index_modal(cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("book-index-card")
                     .mt(px(rise * travel))
-                    .opacity(0.85 + 0.15 * p)
+                    .opacity(p)
                     .w((window.viewport_size().width - px(40.0)).min(px(672.0)))
                     .max_h(
                         (window.viewport_size().height
@@ -317,11 +333,13 @@ impl UtterApp {
                         el.border(px(1.5)).border_color(theme.line_strong)
                     })
                     .bg(theme.surface)
-                    .shadow(theme.shadow_lg())
+                    .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(interactive, |el| {
+                        el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     // Header
                     .child(
                         div()
@@ -434,22 +452,19 @@ impl UtterApp {
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         this.set_hover("bi:close", *hovered, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.book_index_open = false;
-                                            this.book_search_query.clear();
-                                            this.book_search_input
-                                                .update(cx, |ti, cx| ti.clear(cx));
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path("icons/close.svg")
-                                            .size(px(15.0))
-                                            .text_color(hover_mix(theme.muted, theme.fg, hp_close)),
-                                    ),
+                                    .when(interactive, |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.close_book_index_modal(cx);
+                                            }),
+                                        )
+                                    })
+                                    .child(Icon::Close.render(
+                                        px(15.0),
+                                        hover_mix(theme.muted, theme.fg, hp_close),
+                                        hp_close,
+                                    )),
                             ),
                     )
                     .children(
@@ -511,23 +526,18 @@ impl UtterApp {
                                         .pr_1()
                                         .rounded(px(7.0))
                                         .when(theme.contrast, |el| {
-                                            el.border(px(1.5)).border_color(if search_focused {
-                                                theme.accent
-                                            } else {
-                                                theme.line
-                                            })
+                                            el.border(px(1.5)).border_color(hover_mix(
+                                                theme.line,
+                                                theme.accent,
+                                                search_fp,
+                                            ))
                                         })
-                                        .bg(theme.focus_fill(
-                                            theme.bg,
-                                            if search_focused { 1.0 } else { 0.0 },
+                                        .bg(theme.focus_fill(theme.bg, search_fp))
+                                        .child(Icon::Search.render(
+                                            px(14.0),
+                                            hover_mix(theme.muted, theme.accent_ink, search_fp),
+                                            search_fp,
                                         ))
-                                        .child(
-                                            svg()
-                                                .path("icons/search.svg")
-                                                .size(px(14.0))
-                                                .flex_shrink_0()
-                                                .text_color(theme.muted),
-                                        )
                                         .child(div().flex_1().min_w_0().child(search_view))
                                         .when(!self.book_search_query.trim().is_empty(), |b| {
                                             b.child(
@@ -840,11 +850,15 @@ impl UtterApp {
     pub fn render_import_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let text = self.settings.language;
         let theme = self.theme();
-        let (p, _) = self.popover_reveal();
+        let interactive = self.pending_import.is_some();
+        let raw_p = self.modal_anim_progress(ModalKind::Import);
+        let (p, rise) = reveal(raw_p);
+        let travel = self.settings.motion.travel(12.0, 4.0);
         let Some(conflicts) = self
             .pending_import
             .as_ref()
             .map(|pending| pending.conflicts)
+            .or(self.import_exit_conflicts)
         else {
             return div().into_any_element();
         };
@@ -860,22 +874,25 @@ impl UtterApp {
             .left_0()
             .right_0()
             .bottom_0()
-            .occlude()
+            .when(interactive, |el| el.occlude())
             .bg(modal_scrim(theme.overlay, p))
             .flex()
             .items_center()
             .justify_center()
             .p_5()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.pending_import = None;
-                    cx.notify();
-                }),
-            )
+            .when(interactive, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_import_modal(cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("import-modal-card")
+                    .mt(px(rise * travel))
+                    .opacity(p)
                     .w(px(460.0))
                     .max_w(relative(0.92))
                     .max_h(relative(0.88))
@@ -886,11 +903,13 @@ impl UtterApp {
                     })
                     .bg(theme.surface)
                     .p_5()
-                    .shadow(theme.shadow_lg())
+                    .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(interactive, |el| {
+                        el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     .child(
                         div()
                             .text_size(px(16.0))
@@ -929,13 +948,14 @@ impl UtterApp {
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         this.set_hover("import:cancel", *hovered, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.pending_import = None;
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .when(interactive, |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.close_import_modal(cx);
+                                            }),
+                                        )
+                                    })
                                     .child(text.cancel()),
                             )
                             .child(
@@ -996,13 +1016,19 @@ impl UtterApp {
     pub fn render_suggestion_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let text = self.settings.language;
         let theme = self.theme();
-        let (p, _) = self.popover_reveal();
-        let Some((_, sug)) = self.suggestion_modal.clone() else {
+        let interactive = self.suggestion_modal.is_some();
+        let raw_p = self.modal_anim_progress(ModalKind::Suggestion);
+        let (p, rise) = reveal(raw_p);
+        let travel = self.settings.motion.travel(12.0, 4.0);
+        let (kind, formatted, abl_model) = if let Some((_, sug)) = self.suggestion_modal.clone() {
+            let abl_model = self.env.effective_abl_model(&self.settings).to_string();
+            let formatted = text.format_response_suggestion(&sug, Some(&abl_model));
+            (sug.kind, formatted, abl_model)
+        } else if let Some((formatted, abl_model)) = self.suggestion_exit.clone() {
+            (SuggestionKind::Abliterated, formatted, abl_model)
+        } else {
             return div().into_any_element();
         };
-        let abl_model = self.env.effective_abl_model(&self.settings).to_string();
-        let formatted = text.format_response_suggestion(&sug, Some(&abl_model));
-        let kind = sug.kind;
         let eyebrow = match kind {
             SuggestionKind::Abliterated => text.abliterated_eyebrow(),
         };
@@ -1023,22 +1049,25 @@ impl UtterApp {
             .left_0()
             .right_0()
             .bottom_0()
-            .occlude()
+            .when(interactive, |el| el.occlude())
             .bg(modal_scrim(theme.overlay, p))
             .flex()
             .items_center()
             .justify_center()
             .p_5()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.suggestion_modal = None;
-                    cx.notify();
-                }),
-            )
+            .when(interactive, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_suggestion_modal(cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("suggestion-modal-card")
+                    .mt(px(rise * travel))
+                    .opacity(p)
                     .w(px(432.0))
                     .max_w(relative(0.92))
                     .max_h(relative(0.88))
@@ -1049,11 +1078,13 @@ impl UtterApp {
                     })
                     .bg(theme.surface)
                     .p_5()
-                    .shadow(theme.shadow_lg())
+                    .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
                     .flex_col()
                     .gap_3p5()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(interactive, |el| {
+                        el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     .children(self.render_attachment_progress("sug:attachment-cancel", cx))
                     .child(
                         div()
@@ -1129,19 +1160,19 @@ impl UtterApp {
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         this.set_hover("sug:close", *hovered, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.suggestion_modal = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path("icons/close.svg")
-                                            .size(px(15.0))
-                                            .text_color(hover_mix(theme.muted, theme.fg, hp_close)),
-                                    ),
+                                    .when(interactive, |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.close_suggestion_modal(cx);
+                                            }),
+                                        )
+                                    })
+                                    .child(Icon::Close.render(
+                                        px(15.0),
+                                        hover_mix(theme.muted, theme.fg, hp_close),
+                                        hp_close,
+                                    )),
                             ),
                     )
                     .child(
@@ -1205,13 +1236,14 @@ impl UtterApp {
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         this.set_hover("sug:dismiss", *hovered, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.suggestion_modal = None;
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .when(interactive, |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.close_suggestion_modal(cx);
+                                            }),
+                                        )
+                                    })
                                     .child(text.dismiss()),
                             )
                             .child(
@@ -1290,8 +1322,12 @@ impl UtterApp {
 
         let text = self.settings.language;
         let theme = self.theme();
-        let (p, rise) = self.popover_reveal();
-        let travel = self.settings.motion.travel(14.0, 4.0);
+        let motion = self.settings.motion;
+        let interactive = self.usage_open;
+        let raw_p = self.modal_anim_progress(ModalKind::Usage);
+        let (p, rise) = reveal(raw_p);
+        let travel = motion.travel(14.0, 4.0);
+        let bars_at = self.usage_bars_opened_at;
         let activity = self.activity_summary();
         let now_unix = chrono::Utc::now().timestamp();
 
@@ -1476,9 +1512,10 @@ impl UtterApp {
 
         let mut quota_rows = div().flex().flex_col().gap_1p5().pl_5();
         if has_windows {
-            for w in windows {
+            for (bar_idx, w) in windows.into_iter().enumerate() {
+                let bp = bar_fill_progress(bars_at, bar_idx, motion);
                 let bar_w = 196.0f32;
-                let fill_w = (bar_w * w.used_fraction()).clamp(0.0, bar_w);
+                let fill_w = (bar_w * w.used_fraction() * bp).clamp(0.0, bar_w);
                 let rem_pct = w.remaining_percent();
                 let reset_str = w.format_reset(now_unix);
                 let bar_color = if w.used_percent >= 85.0 {
@@ -1561,7 +1598,8 @@ impl UtterApp {
                     ),
                 ),
             ];
-            for (label, frac, reqs_str, toks_str) in local_rows {
+            for (bar_idx, (label, frac, reqs_str, toks_str)) in local_rows.into_iter().enumerate() {
+                let bp = bar_fill_progress(bars_at, bar_idx, motion);
                 quota_rows = quota_rows.child(
                     div()
                         .flex()
@@ -1584,7 +1622,7 @@ impl UtterApp {
                                 .rounded(px(3.0))
                                 .bg(theme.surface_2)
                                 .overflow_hidden()
-                                .child(div().h_full().w(px(bar_w * frac)).bg(theme.accent)),
+                                .child(div().h_full().w(px(bar_w * frac * bp)).bg(theme.accent)),
                         )
                         .child(
                             div()
@@ -1612,25 +1650,25 @@ impl UtterApp {
             .left_0()
             .right_0()
             .bottom_0()
-            .occlude()
+            .when(interactive, |el| el.occlude())
             .bg(modal_scrim(theme.overlay, p))
             .flex()
             .items_center()
             .justify_center()
             .p_5()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.usage_open = false;
-                    this.usage_hovered_day = None;
-                    cx.notify();
-                }),
-            )
+            .when(interactive, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_usage_modal(cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .id("usage-modal-card")
                     .mt(px(rise * travel))
-                    .opacity(0.85 + 0.15 * p)
+                    .opacity(p)
                     .w((window.viewport_size().width - px(40.0)).min(px(748.0)))
                     .max_h(
                         (window.viewport_size().height
@@ -1643,7 +1681,7 @@ impl UtterApp {
                         el.border(px(1.5)).border_color(theme.line_strong)
                     })
                     .bg(theme.surface)
-                    .shadow(theme.shadow_lg())
+                    .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .p_5()
                     .flex()
                     .flex_col()
@@ -1708,12 +1746,19 @@ impl UtterApp {
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                 this.set_hover("usage:refresh", *hovered, cx);
                                             }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.refresh_usage_quota(cx);
-                                                }),
-                                            )
+                                            .when(interactive, |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.usage_bars_opened_at = this
+                                                            .settings
+                                                            .motion
+                                                            .animated()
+                                                            .then(Instant::now);
+                                                        this.refresh_usage_quota(cx);
+                                                    }),
+                                                )
+                                            })
                                             .child(
                                                 svg()
                                                     .path("icons/regenerate.svg")
@@ -1739,24 +1784,19 @@ impl UtterApp {
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                 this.set_hover("usage:close", *hovered, cx);
                                             }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.usage_open = false;
-                                                    this.usage_hovered_day = None;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                svg()
-                                                    .path("icons/close.svg")
-                                                    .size(px(15.0))
-                                                    .text_color(hover_mix(
-                                                        theme.muted,
-                                                        theme.fg,
-                                                        hp_close,
-                                                    )),
-                                            ),
+                                            .when(interactive, |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.close_usage_modal(cx);
+                                                    }),
+                                                )
+                                            })
+                                            .child(Icon::Close.render(
+                                                px(15.0),
+                                                hover_mix(theme.muted, theme.fg, hp_close),
+                                                hp_close,
+                                            )),
                                     ),
                             ),
                     )

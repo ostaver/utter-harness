@@ -217,6 +217,35 @@ fn icon_svg(name: &str) -> Option<String> {
             r#"<path d="M4 12h16M12 4v5m0 0-3-3m3 3 3-3M12 20v-5m0 0-3 3m3-3 3 3"/>"#,
             "2.5",
         ),
+        "palette" => (
+            r#"<path d="M12 3a9 9 0 0 0 0 18h1.2a2.3 2.3 0 0 0 0-4.6H12.5a2 2 0 0 1 0-4h4.2A4.3 4.3 0 0 0 21 8.1C21 5.1 17 3 12 3Z"/><circle cx="8" cy="10.5" r="1"/><circle cx="11" cy="7.2" r="1"/><circle cx="15.5" cy="7.8" r="1"/>"#,
+            "2.3",
+        ),
+        "keyboard" => (
+            r#"<rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M17 13h.01M9.5 14.5h5"/>"#,
+            "2.3",
+        ),
+        "shield" => (
+            r#"<path d="M12 3 5 6v5.5c0 4.6 3 8.1 7 9.5 4-1.4 7-4.9 7-9.5V6l-7-3Z"/>"#,
+            "2.4",
+        ),
+        "chart" => (r#"<path d="M4 19h16M7 16v-5M12 16V8M17 16v-8"/>"#, "2.5"),
+        "database" => (
+            r#"<ellipse cx="12" cy="6" rx="7.5" ry="3"/><path d="M4.5 6v12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V6"/><path d="M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3"/>"#,
+            "2.3",
+        ),
+        "folder" => (
+            r#"<path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h3.5l2 2.5H18a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17V7.5Z"/>"#,
+            "2.3",
+        ),
+        "key" => (
+            r#"<circle cx="8" cy="15" r="4"/><path d="m11 12 8.5-8.5M16 7l2.5 2.5M18.5 4.5 21 7"/>"#,
+            "2.4",
+        ),
+        "monitor" => (
+            r#"<rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M8.5 20h7M12 16.5V20"/>"#,
+            "2.3",
+        ),
         // Window glyphs are drawn at 12px (2 units = 1px): odd coordinates and a 2-unit
         // stroke land each hairline on whole device pixels at 100% scale.
         "win-min" => (r#"<path d="M2 13h20"/>"#, "2"),

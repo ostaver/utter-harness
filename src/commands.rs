@@ -14,6 +14,7 @@ pub enum SlashCommandId {
     Theme,
     Rename,
     Stats,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,13 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         slug: "stats",
         name: "Stats",
         trigger: "/stats",
+        kind: SlashCommandKind::Action,
+    },
+    SlashCommandDef {
+        id: SlashCommandId::Settings,
+        slug: "settings",
+        name: "Settings",
+        trigger: "/settings",
         kind: SlashCommandKind::Action,
     },
 ];

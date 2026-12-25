@@ -2419,6 +2419,21 @@ fn test_new_slash_commands_parse_and_match() {
 }
 
 #[test]
+fn test_settings_slash_command() {
+    let p = parse_slash_command("/settings").unwrap();
+    assert_eq!(p.id, SlashCommandId::Settings);
+    assert!(p.args.is_empty());
+
+    let p = parse_slash_command("/settings appearance").unwrap();
+    assert_eq!(p.id, SlashCommandId::Settings);
+    assert_eq!(p.args, "appearance");
+
+    let (q, cmds) = match_slash_menu("/set").unwrap();
+    assert_eq!(q, "set");
+    assert!(cmds.iter().any(|c| c.id == SlashCommandId::Settings));
+}
+
+#[test]
 fn imports_discard_system_messages_and_local_restore_capabilities() {
     let raw = r#"[{"id":"chat","createdAt":1,"updatedAt":2,"title":"Test","messages":[
         {"id":"one","role":"system","content":"private instructions"},

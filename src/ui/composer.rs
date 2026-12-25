@@ -628,7 +628,8 @@ impl UtterApp {
             .w_full()
             .px_6()
             .pt_2()
-            .pb(px(16.0))
+            // Reserve bottom clearance so the composer never overlaps footer controls on narrow widths.
+            .pb(px(44.0))
             .rounded_b(px(16.5))
             .bg(theme.bg)
             // Soft `.composer-fade` top gradient dissolving messages into the composer
@@ -877,6 +878,7 @@ impl UtterApp {
                                                     SlashCommandId::Theme => (Icon::Theme, text.command_theme_desc()),
                                                     SlashCommandId::Rename => (Icon::Rename, text.command_rename_desc()),
                                                     SlashCommandId::Stats => (Icon::Chat, text.command_stats_desc()),
+                                                    SlashCommandId::Settings => (Icon::Settings, text.command_settings_desc()),
                                                 };
                                                 let (kind_lbl, is_skill) = match cmd.kind {
                                                     SlashCommandKind::Skill => {
@@ -1293,6 +1295,9 @@ impl UtterApp {
                                                                     this.book_index_open = true;
                                                                     this.popover_opened_at =
                                                                         Instant::now();
+                                                                    this.begin_modal_open(
+                                                                        super::app::ModalKind::BookIndex,
+                                                                    );
                                                                     let fh = this
                                                                         .book_search_input
                                                                         .read(cx)
@@ -1809,25 +1814,6 @@ impl UtterApp {
                                             .child(Icon::Send.render(px(16.0), theme.cloud, send_hp))
                                     }),
                             ),
-                    )
-                    // Steady disclaimer with right gutter so OSTAVER wordmark never overlaps on narrow widths
-                    .child(
-                        div()
-                            .mt_0p5()
-                            .px(px(140.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(text.disclaimer()),
-                            ),
                     ),
             )
             .when(used > 0 || limit.is_some(), |el| {
@@ -2053,8 +2039,8 @@ impl UtterApp {
                         el.child(div().relative().top(px(tuck - lift)).child(text))
                     }),
             )
-            // Floating tooltip positioned above the pill so it never clips off the bottom edge
-            // or overlaps the disclaimer, at priority 1 (below modals/popovers).
+            // Floating tooltip positioned above the pill so it never clips off the bottom edge,
+            // at priority 1 (below modals/popovers).
             .when_some(tooltip.presentation, |el, (alpha, bottom)| {
                 el.child(
                     deferred(

@@ -32,6 +32,8 @@ impl UtterApp {
         self.renaming_chat_id = None;
         self.pending_composer_focus = true;
         self.pending_skill = None;
+        self.close_settings_silent(cx);
+        self.details_open = false;
         self.close_slash_palette();
         self.thread_find_open = false;
         self.thread_find_query.clear();
@@ -71,9 +73,7 @@ impl UtterApp {
                     self.restore_edit_draft(cx);
                     self.renaming_chat_id = None;
                     self.pending_skill = None;
-                    self.settings_open = false;
-                    self.model_dropdown_open = false;
-                    self.settings_ui.on_close();
+                    self.close_settings_silent(cx);
                     self.details_open = false;
                     self.close_slash_palette();
                     self.thread_find_open = false;
@@ -141,9 +141,7 @@ impl UtterApp {
         // switching must give the stashed draft back, not swallow it.
         self.restore_edit_draft(cx);
         self.pending_skill = None;
-        self.settings_open = false;
-        self.model_dropdown_open = false;
-        self.settings_ui.on_close();
+        self.close_settings_silent(cx);
         self.details_open = false;
         self.close_slash_palette();
         self.thread_find_open = false;
@@ -239,6 +237,8 @@ impl UtterApp {
         self.restore_edit_draft(cx);
         self.renaming_chat_id = None;
         self.pending_skill = None;
+        self.close_settings_silent(cx);
+        self.details_open = false;
         self.close_slash_palette();
         self.thread_find_open = false;
         self.thread_find_query.clear();

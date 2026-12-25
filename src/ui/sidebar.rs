@@ -27,7 +27,7 @@ impl UtterApp {
         let sidebar_w = px(280.0 * sb_eased);
         let slide_ml = px(-motion.travel(280.0, 32.0) * (1.0 - sb_eased));
         let sr_eased = ease_glide(self.search_anim);
-        let search_focused = self.search_input.read(cx).focus_handle.is_focused(window);
+        let search_fp = ease_glide(self.sidebar_search_focus_anim);
         let has_query = !self.search_query.trim().is_empty();
         self.refresh_sidebar_search(cx);
         self.reveal_renaming_row(cx);
@@ -265,17 +265,18 @@ impl UtterApp {
                                         .pr_1()
                                         .rounded(px(7.0))
                                         .when(theme.contrast, |el| {
-                                            el.border(px(1.5)).border_color(if search_focused {
-                                                theme.accent
-                                            } else {
-                                                theme.line
-                                            })
+                                            el.border(px(1.5)).border_color(hover_mix(
+                                                theme.line,
+                                                theme.accent,
+                                                search_fp,
+                                            ))
                                         })
-                                        .bg(theme.focus_fill(
-                                            theme.surface,
-                                            if search_focused { 1.0 } else { 0.0 },
+                                        .bg(theme.focus_fill(theme.surface, search_fp))
+                                        .child(Icon::Search.render(
+                                            px(14.0),
+                                            hover_mix(theme.muted, theme.accent_ink, search_fp),
+                                            sr_eased.max(search_fp),
                                         ))
-                                        .child(Icon::Search.render(px(14.0), theme.muted, sr_eased))
                                         .child(div().flex_1().min_w_0().child(search_view))
                                         .when(has_q, |b| {
                                             b.child(
@@ -487,48 +488,111 @@ impl UtterApp {
                                     ),
                             )
                             .child({
+                                let hp_settings = self.hover_p("sb:settings", HOVER_ICON, cx);
+                                let settings_p = self.settings_ui.modal_progress(
+                                    self.settings_open,
+                                    std::time::Instant::now(),
+                                    motion,
+                                );
+                                let settings_morph = hp_settings.max(settings_p);
                                 let hp_theme = self.hover_p("sb:theme", HOVER_CONTROL, cx);
                                 div()
-                                    .id("theme-toggle")
-                                    .hint(
-                                        if self.theme_mode.quick_toggle(self.system_dark)
-                                            == crate::theme::ThemeMode::Light
-                                        {
-                                            text.switch_light()
-                                        } else {
-                                            text.switch_dark()
-                                        },
-                                        cx,
-                                    )
-                                    .cursor_pointer()
                                     .flex()
-                                    .size(px(32.0))
                                     .items_center()
-                                    .justify_center()
-                                    .rounded(px(7.0))
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            theme.line,
-                                            theme.line_strong,
-                                            hp_theme,
-                                        ))
-                                    })
-                                    .bg(hover_mix(theme.surface, theme.surface_2, hp_theme))
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        this.set_hover("sb:theme", *hovered, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_theme(cx);
-                                        }),
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("sidebar-settings-btn")
+                                            .hint(text.settings_hint(), cx)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .size(px(32.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(7.0))
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(hover_mix(
+                                                    hover_mix(
+                                                        theme.line,
+                                                        theme.line_strong,
+                                                        hp_settings,
+                                                    ),
+                                                    theme.accent,
+                                                    settings_p,
+                                                ))
+                                            })
+                                            .bg(hover_mix(
+                                                hover_mix(
+                                                    theme.surface,
+                                                    theme.surface_2,
+                                                    hp_settings,
+                                                ),
+                                                theme.accent_soft,
+                                                settings_p,
+                                            ))
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.set_hover("sb:settings", *hovered, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_settings(cx);
+                                                }),
+                                            )
+                                            .child(Icon::Settings.render(
+                                                px(16.0),
+                                                hover_mix(
+                                                    hover_mix(theme.muted, theme.fg, hp_settings),
+                                                    theme.accent_ink,
+                                                    settings_p,
+                                                ),
+                                                settings_morph,
+                                            )),
                                     )
-                                    .child(Icon::Theme.render_scaled(
-                                        px(16.0),
-                                        1.0 + 0.125 * hp_theme,
-                                        hover_mix(theme.muted, theme.fg, hp_theme),
-                                        1.0 - theme.dark_factor,
-                                    ))
+                                    .child(
+                                        div()
+                                            .id("theme-toggle")
+                                            .hint(
+                                                if self.theme_mode.quick_toggle(self.system_dark)
+                                                    == crate::theme::ThemeMode::Light
+                                                {
+                                                    text.switch_light()
+                                                } else {
+                                                    text.switch_dark()
+                                                },
+                                                cx,
+                                            )
+                                            .cursor_pointer()
+                                            .flex()
+                                            .size(px(32.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(7.0))
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(hover_mix(
+                                                    theme.line,
+                                                    theme.line_strong,
+                                                    hp_theme,
+                                                ))
+                                            })
+                                            .bg(hover_mix(theme.surface, theme.surface_2, hp_theme))
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.set_hover("sb:theme", *hovered, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_theme(cx);
+                                                }),
+                                            )
+                                            .child(Icon::Theme.render_scaled(
+                                                px(16.0),
+                                                1.0 + 0.125 * hp_theme,
+                                                hover_mix(theme.muted, theme.fg, hp_theme),
+                                                1.0 - theme.dark_factor,
+                                            )),
+                                    )
                             }),
                     ),
             )

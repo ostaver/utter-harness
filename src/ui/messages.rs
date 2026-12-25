@@ -2,12 +2,13 @@ use super::thought_line::{action_icon, requests_tools};
 use crate::app_text::{Language, Notice, term};
 use crate::assets::FONT_MONO;
 use crate::models::{AgentPhase, Message, Role};
-use crate::theme::{UtterTheme, hover_mix, mix_shadows};
+use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows};
 use crate::ui::animations::{
     HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack, ThinkingPanel,
     render_dashed_rule, render_matrix_pill, render_ruled_scrollbar, render_slant_bar,
 };
 use crate::ui::app::{CompletionOverrides, UtterApp};
+use crate::ui::icons::Icon;
 use crate::ui::markdown::render_markdown;
 use crate::ui::thread_find::FindChange;
 use gpui::prelude::FluentBuilder;
@@ -52,6 +53,8 @@ impl UtterApp {
         let theme = self.theme();
         let caret = self.caret_on();
         let find_open = self.thread_find_open;
+        let find_anim = self.thread_find_anim;
+        let find_visible = find_open || find_anim > 0.01;
         let query = if find_open {
             self.thread_find_query.as_str()
         } else {
@@ -80,6 +83,14 @@ impl UtterApp {
                 ti.render_styled(theme, window, cx, px(22.0), px(12.5), caret)
                     .into_any_element()
             }))
+        } else if find_visible {
+            Some(super::settings::static_input_preview(
+                &self.thread_find_input,
+                px(22.0),
+                px(12.5),
+                theme,
+                cx,
+            ))
         } else {
             None
         };
@@ -342,7 +353,9 @@ impl UtterApp {
                 )
             })
             // Floating Ctrl+F in-conversation find bar
-            .when(find_open, |el| {
+            .when(find_visible, |el| {
+                let eased = ease_glide(find_anim);
+                let fade = crate::theme::ease_reveal(find_anim);
                 let count_label = if !is_filtered {
                     String::new()
                 } else {
@@ -351,9 +364,10 @@ impl UtterApp {
                 el.child(
                     div()
                         .id("thread-find-bar")
-                        .occlude()
+                        .when(find_open, |el| el.occlude())
+                        .opacity(fade)
                         .absolute()
-                        .top_3()
+                        .top(px(12.0 - 10.0 * (1.0 - eased)))
                         .right_5()
                         .w(px(320.0))
                         .flex()
@@ -366,14 +380,8 @@ impl UtterApp {
                             el.border(px(1.5)).border_color(theme.line_strong)
                         })
                         .bg(theme.surface)
-                        .shadow(theme.shadow_md())
-                        .child(
-                            svg()
-                                .path("icons/search.svg")
-                                .size(px(13.0))
-                                .flex_shrink_0()
-                                .text_color(theme.muted),
-                        )
+                        .shadow(crate::theme::scale_shadows(&theme.shadow_md(), fade))
+                        .child(Icon::Search.render(px(13.0), theme.muted, eased * 0.6))
                         .child(div().flex_1().min_w_0().children(find_input_view))
                         .when(!count_label.is_empty(), |b| {
                             b.child(
@@ -395,7 +403,7 @@ impl UtterApp {
                                 .id("thread-find-close")
                                 .role(gpui::Role::Button)
                                 .aria_label(text.close_panel())
-                                .cursor_pointer()
+                                .when(find_open, |el| el.cursor_pointer())
                                 .flex()
                                 .flex_shrink_0()
                                 .size(px(22.0))
@@ -410,20 +418,22 @@ impl UtterApp {
                                 .on_hover(cx.listener(|this, h: &bool, _, cx| {
                                     this.set_hover("msg:find-close", *h, cx);
                                 }))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.thread_find_open = false;
-                                    this.thread_find_query.clear();
-                                    this.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
-                                    let fh = this.composer_input.read(cx).focus_handle.clone();
-                                    window.focus(&fh, cx);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    svg().path("icons/close.svg").size(px(12.0)).text_color(
-                                        hover_mix(theme.muted, theme.fg, hp_find_close),
-                                    ),
-                                ),
+                                .when(find_open, |el| {
+                                    el.on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.thread_find_open = false;
+                                        this.thread_find_query.clear();
+                                        this.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
+                                        let fh = this.composer_input.read(cx).focus_handle.clone();
+                                        window.focus(&fh, cx);
+                                        cx.notify();
+                                    }))
+                                })
+                                .child(Icon::Close.render(
+                                    px(12.0),
+                                    hover_mix(theme.muted, theme.fg, hp_find_close),
+                                    hp_find_close,
+                                )),
                         ),
                 )
             })
@@ -1243,6 +1253,9 @@ impl UtterApp {
                                                         ));
                                                         this.popover_opened_at =
                                                             std::time::Instant::now();
+                                                        this.begin_modal_open(
+                                                            super::app::ModalKind::Suggestion,
+                                                        );
                                                         cx.notify();
                                                     }),
                                                 )

@@ -5,16 +5,21 @@ use std::{cell::Cell, rc::Rc};
 
 pub(super) trait ControlHint {
     fn hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
+    fn modal_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
     fn context_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
 }
 
 impl ControlHint for Stateful<Div> {
     fn hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self {
-        attach(self.aria_label(label), Some(label), cx)
+        attach(self.aria_label(label), Some(label), false, cx)
+    }
+
+    fn modal_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self {
+        attach(self.aria_label(label), Some(label), true, cx)
     }
 
     fn context_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self {
-        attach(self.aria_label(label), None, cx)
+        attach(self.aria_label(label), None, false, cx)
     }
 }
 
@@ -23,6 +28,7 @@ impl ControlHint for Stateful<Div> {
 fn attach(
     button: Stateful<Div>,
     label: Option<&'static str>,
+    modal: bool,
     cx: &Context<UtterApp>,
 ) -> Stateful<Div> {
     let owner = cx.weak_entity();
@@ -38,6 +44,7 @@ fn attach(
             cx.new(|_| Hint {
                 owner: owner.clone(),
                 label,
+                modal,
                 target: bounds.get(),
             })
             .into()
@@ -47,6 +54,7 @@ fn attach(
 struct Hint {
     owner: WeakEntity<UtterApp>,
     label: Option<&'static str>,
+    modal: bool,
     target: Bounds<Pixels>,
 }
 
@@ -55,6 +63,9 @@ impl Render for Hint {
         let Some(owner) = self.owner.upgrade() else {
             return div();
         };
+        if !self.modal && owner.read(cx).has_blocking_modal() {
+            return div();
+        }
         let theme = owner.read(cx).theme();
         let (content, corner) = match self.label {
             Some(label) => (

@@ -142,7 +142,6 @@ impl UtterApp {
         if self.active_id.as_deref() == Some(&chat_id) {
             self.done_pill_state = None;
             self.star_border.set_hovered(false);
-            self.dna_state.pulse();
             self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
             if self.generations[&chat_id].work_started.is_none() {
                 self.cancel_tail_glide();
