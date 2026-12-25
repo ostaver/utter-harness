@@ -1,5 +1,10 @@
 # TODO
 
+## Official App Certificates
+- [ ] **Coming soon** — paid signing required to remove first-launch OS warnings (macOS Gatekeeper / Windows SmartScreen).
+- [ ] **macOS:** Enroll in Apple Developer Program ($99/year), create a Developer ID Application cert, and add `notarytool` + `stapler` steps to `scripts/package-macos.sh` and `.github/workflows/release.yml` (signing hook via `APPLE_SIGN_IDENTITY` already exists).
+- [ ] **Windows:** Apply for free OSS signing via [SignPath Foundation](https://signpath.org/) or purchase Azure Artifact Signing / a CA cert, then sign `utter-harness.exe` before zipping in `scripts/package-windows.ps1` and `.github/workflows/release.yml`.
+
 ## Memory & Performance
 - [ ] Profile macOS RAM breakdown with `footprint $(pgrep utter-harness)` to confirm the `IOAccelerator`/`IOSurface` (Metal)
 
@@ -26,3 +31,7 @@
 
 - [ ] Implement minimize to tray by default.
 - [ ] Ensure it's optimal, animations stopped, efficiency maxed.
+
+## Localization (l10n)
+- [ ] Set up Crowdin translations for community localization.
+- [ ] Extract `src/app_text.rs` strings into a translatable source format (e.g., Fluent/JSON) and wire up Crowdin sync + language switcher in Settings.
