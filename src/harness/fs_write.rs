@@ -279,7 +279,16 @@ fn snapshot(path: &Path, backup: bool, keep_bytes: bool) -> anyhow::Result<Optio
         file.by_ref().take(keep).read_to_end(&mut bytes)?;
         hash.update(&bytes);
     }
-    let rest = std::io::copy(&mut file, &mut hash)?;
+    let mut rest = 0u64;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&chunk[..n]);
+        rest += n as u64;
+    }
     let after = file.get_ref().metadata()?;
     anyhow::ensure!(
         bytes.len() as u64 + rest == len

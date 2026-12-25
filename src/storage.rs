@@ -338,7 +338,14 @@ pub(crate) fn sanitize_chat_id(id: &str) -> String {
         return id.to_owned();
     }
     use sha2::{Digest, Sha256};
-    format!("~{:x}", Sha256::digest(id.as_bytes()))
+    let digest = Sha256::digest(id.as_bytes());
+    let mut out = String::with_capacity(1 + digest.len() * 2);
+    out.push('~');
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
