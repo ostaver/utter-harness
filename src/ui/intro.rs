@@ -378,13 +378,14 @@ impl UtterApp {
         });
         let step = intro.step;
         let step_t = intro.step_age(playhead, timing);
-        if (closing || step != 3)
-            && (self.api_key_input.read(cx).focus_handle.is_focused(window)
-                || self
-                    .api_base_url_input
-                    .read(cx)
-                    .focus_handle
-                    .is_focused(window))
+        if (closing || step != 0) && self.greeting_input.read(cx).focus_handle.is_focused(window)
+            || (closing || step != 3)
+                && (self.api_key_input.read(cx).focus_handle.is_focused(window)
+                    || self
+                        .api_base_url_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(window))
         {
             window.focus(&self.root_focus, cx);
         }
@@ -716,7 +717,7 @@ impl UtterApp {
             _ => self.intro_visual_done(theme, mode, visual_t),
         };
         let control = match step {
-            0 => Some(self.intro_control_welcome(theme, cx)),
+            0 => Some(self.intro_control_welcome(theme, window, cx)),
             3 => Some(self.intro_control_provider(theme, window, cx)),
             4 => Some(self.intro_control_shortcuts(theme, mode, visual_t)),
             _ => None,
@@ -1591,7 +1592,12 @@ impl UtterApp {
             .into_any_element()
     }
 
-    fn intro_control_welcome(&self, theme: UtterTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn intro_control_welcome(
+        &self,
+        theme: UtterTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let text = self.settings.language;
         let look = self.theme_look();
         let set_theme = |mode: ThemeMode| {
@@ -1653,6 +1659,7 @@ impl UtterApp {
                     .child(dark)
                     .child(cursor),
             )
+            .child(self.greeting_field(theme, window, cx).mt_2())
             .into_any_element()
     }
 

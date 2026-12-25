@@ -41,6 +41,10 @@ With [next-message predictions](BACKEND.md#next-message-predictions), **Tab** or
 
 ## Lists, search and rendering
 
+Enter an optional greeting name on the welcome screen or change it in **Settings → General**. Leave it blank for a neutral greeting. The name stays on this device and is not included in prompts or chat exports.
+
+Choose a starter above the composer to insert an editable draft without sending it. The selected row glides toward the input in Full motion, fades in Balanced, and inserts instantly with None. Editing is immediate in all modes. With Harness enabled and a trusted folder, the starters include a project tour and a review of local changes. Typing or attaching a file hides the starters; clearing the draft brings them back.
+
 - [Messages](../src/ui/messages.rs) use variable-height `ListState`. Follow the tail unless scrolled away; filtered find uses `Normal` and maps rows to original indexes. Never borrow list state in its row callback. Reapply height estimates after first layout and width changes or the thumb can't reach unseen rows. Use `.on_scroll` with `ScrollEvent`.
 - [Thread Find](../src/ui/thread_find.rs) reuses hits for the same query and weak conversation version. Only nonterminal stream batches targeting the known last message may carry the prefix forward. Recheck that row on the next render; invalidate the whole search on structural changes. Show a “No matching messages” empty state when a query has no hits.
 - [Sidebar](../src/ui/sidebar.rs) filters snapshots off-thread across titles, messages, thinking, attachment names and tool details. Bump `chats_rev` on mutation (`chat_mut` does this). Keep old hits mapped by chat ID while waiting, reject obsolete jobs and delay same-query refreshes by 200 ms. Enter scans directly if cached query or revision differs. Closing a tab removes it from the strip without cancelling active background runs.

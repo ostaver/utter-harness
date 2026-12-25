@@ -726,6 +726,13 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             keywords: "language locale english devterms translation i18n",
         },
         SettingsSearchEntry {
+            id: "greeting-name",
+            tab: SettingsTab::General,
+            title: text.greeting_label(),
+            description: text.greeting_description(),
+            keywords: "welcome personal name greeting new chat",
+        },
+        SettingsSearchEntry {
             id: "send-message",
             tab: SettingsTab::General,
             title: text.settings_send_on_enter(),
@@ -1521,6 +1528,7 @@ impl UtterApp {
         // Smooth input focus transitions
         for (key, input) in [
             ("input:search", &self.settings_search_input),
+            ("input:greeting", &self.greeting_input),
             ("input:sys_prompt", &self.system_prompt_input),
             ("input:api_url", &self.api_base_url_input),
             ("input:api_key", &self.api_key_input),
@@ -1983,7 +1991,7 @@ impl UtterApp {
             self.render_settings_search_results(theme, &search_trimmed, search_results, cx)
         } else {
             match self.settings_ui.active_tab {
-                SettingsTab::General => self.render_settings_general_pane(theme, cx),
+                SettingsTab::General => self.render_settings_general_pane(theme, window, cx),
                 SettingsTab::Appearance => self.render_settings_appearance_pane(theme, cx),
                 SettingsTab::Shortcuts => self.render_settings_shortcuts_pane(theme),
                 SettingsTab::Model => self.render_settings_model_pane(theme, window, cx),
@@ -2946,9 +2954,35 @@ impl UtterApp {
         settings_card(theme, rows).into_any_element()
     }
 
+    pub(super) fn greeting_field(
+        &self,
+        theme: UtterTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let intro = self.intro.is_some();
+        let text = self.settings.language;
+        settings_text_field(
+            &self.greeting_input,
+            &self.settings_ui,
+            "input:greeting",
+            if intro {
+                text.intro_name()
+            } else {
+                text.greeting_label()
+            },
+            theme,
+            self.caret_on(),
+            intro || self.settings_open,
+            window,
+            cx,
+        )
+    }
+
     fn render_settings_general_pane(
         &mut self,
         theme: UtterTheme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text = self.settings.language;
@@ -3085,6 +3119,17 @@ impl UtterApp {
                             language_control.into_any_element(),
                         )
                         .into_any_element(),
+                        div()
+                            .p_4()
+                            .child(self.greeting_field(theme, window, cx))
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.muted)
+                                    .child(text.greeting_description()),
+                            )
+                            .into_any_element(),
                     ],
                 ),
             ))
@@ -4765,7 +4810,7 @@ impl UtterApp {
                         .child(label),
                 );
             }
-            let f_api_url = provider_field(
+            let f_api_url = settings_text_field(
                 &self.api_base_url_input,
                 &self.settings_ui,
                 "input:api_url",
@@ -4776,7 +4821,7 @@ impl UtterApp {
                 window,
                 cx,
             );
-            let f_api_key = provider_field(
+            let f_api_key = settings_text_field(
                 &self.api_key_input,
                 &self.settings_ui,
                 "input:api_key",
@@ -4841,7 +4886,7 @@ impl UtterApp {
                 .into_any_element()
         };
 
-        let f_abl_key = provider_field(
+        let f_abl_key = settings_text_field(
             &self.abl_key_input,
             &self.settings_ui,
             "input:abl_key",
@@ -4852,7 +4897,7 @@ impl UtterApp {
             window,
             cx,
         );
-        let f_abl_url = provider_field(
+        let f_abl_url = settings_text_field(
             &self.abl_base_url_input,
             &self.settings_ui,
             "input:abl_url",
@@ -4863,7 +4908,7 @@ impl UtterApp {
             window,
             cx,
         );
-        let f_abl_model = provider_field(
+        let f_abl_model = settings_text_field(
             &self.abl_model_input,
             &self.settings_ui,
             "input:abl_model",
@@ -4874,7 +4919,7 @@ impl UtterApp {
             window,
             cx,
         );
-        let f_searxng_url = provider_field(
+        let f_searxng_url = settings_text_field(
             &self.searxng_endpoint_input,
             &self.settings_ui,
             "input:searxng",
@@ -6094,7 +6139,7 @@ fn field_label(theme: UtterTheme, text: &str) -> Div {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn provider_field(
+fn settings_text_field(
     input: &Entity<TextInput>,
     settings_ui: &SettingsUiState,
     focus_key: &'static str,

@@ -806,6 +806,10 @@ impl UtterApp {
         let limit = self.effective_context_window();
         self.sync_prediction_popup(window, cx);
         let hint = self.composer_hint(cx);
+        let flight = self.starter_flight.map_or(1.0, |(_, start)| {
+            mode.progress(MotionCue::StarterFlight, self.motion_age(start))
+        });
+        let arrival = ease_glide(((flight - 0.18) / 0.82).clamp(0.0, 1.0));
         let composer_view = self.composer_input.update(cx, |ti, cx| {
             ti.render_input(theme, window, cx, (px(36.0), px(15.0)), caret, hint)
                 .into_any_element()
@@ -1329,6 +1333,17 @@ impl UtterApp {
                             ))
                             .bg(theme.focus_fill(theme.surface, focus_p))
                             .shadow(composer_shadow)
+                            .when(flight < 1.0, |el| {
+                                let pulse = (std::f32::consts::PI * flight).sin();
+                                el.relative()
+                                    .bg(hover_mix(theme.focus_fill(theme.surface, focus_p), theme.accent_soft, pulse * 0.4))
+                                    .when(mode.expressive(), |el| {
+                                        // A short accent stroke catches the arriving row, then tapers away.
+                                        let width = 0.24 * pulse;
+                                        el.child(div().absolute().top(px(-1.0)).left(relative(0.03 + (0.94 - width) * arrival))
+                                            .w(relative(width)).h(px(2.0)).rounded_full().bg(theme.accent_ink).opacity(pulse))
+                                    })
+                            })
                             .p_2()
                             .flex()
                             .flex_col()
@@ -1684,6 +1699,10 @@ impl UtterApp {
                                 div()
                                     .px(px(2.0))
                                     .pt_0p5()
+                                    .when(flight < 1.0, |el| {
+                                        el.relative().top(px(-mode.travel(8.0, 2.0) * (1.0 - arrival)))
+                                            .opacity(0.28 + 0.72 * arrival)
+                                    })
                                     .capture_key_down(cx.listener(Self::prediction_key_down))
                                     .child(composer_view),
                             )

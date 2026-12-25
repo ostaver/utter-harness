@@ -326,6 +326,9 @@ pub struct Settings {
     pub temperature: f64,
     #[serde(default)]
     pub system_prompt: String,
+    /// Local welcome screen only; never part of model instructions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub greeting_name: String,
     #[serde(default)]
     pub abliterated: bool,
 
@@ -495,6 +498,7 @@ impl Default for Settings {
             reasoning_effort: String::new(),
             temperature: 0.7,
             system_prompt: String::new(),
+            greeting_name: String::new(),
             abliterated: false,
             provider_mode: None,
             chatgpt_host_id: String::new(),

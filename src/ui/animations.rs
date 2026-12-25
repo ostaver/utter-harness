@@ -30,7 +30,8 @@ pub(super) enum MotionCue {
     ToastIn,
     ToastOut,
     EmptyHero,
-    EmptyCard,
+    StarterRow,
+    StarterFlight,
     Message,
     Paragraph,
     ThinkingPanel,
@@ -79,7 +80,8 @@ impl MotionMode {
             ToastIn => (0.34, 0.16),
             ToastOut => (0.25, 0.12),
             EmptyHero => (0.48, 0.22),
-            EmptyCard => (0.46, 0.22),
+            StarterRow => (0.46, 0.22),
+            StarterFlight => (0.62, 0.26),
             Message => (0.32, 0.15),
             Paragraph => (0.52, 0.28),
             ThinkingPanel => (0.34, 0.18),
@@ -2334,7 +2336,7 @@ mod motion_tests {
         assert!(!mode.approach(MotionCue::Sidebar, &mut open, true, 0.0));
         assert!(!mode.approach(MotionCue::PopoverOut, &mut closed, false, 0.0));
         assert_eq!((open, closed), (1.0, 0.0));
-        assert_eq!(mode.reveal(MotionCue::EmptyCard, -0.5), (1.0, 0.0));
+        assert_eq!(mode.reveal(MotionCue::StarterRow, -0.5), (1.0, 0.0));
         assert_eq!(mode.stagger(100, 3), 0.0);
 
         let mut hover = HoverSet::default();

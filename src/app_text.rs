@@ -51,7 +51,6 @@ macro_rules! labels {
 pub struct StarterSuggestionCopy {
     pub icon: &'static str,
     pub label: &'static str,
-    pub subtitle: &'static str,
     pub prompt: &'static str,
 }
 
@@ -203,7 +202,7 @@ labels! {
     settings_tab_data => "tab.data", "Data & Reset";
     settings_reset_confirm => "settings.reset_confirm", "Confirm reset";
     settings_reset_cancel => "settings.reset_cancel", "Cancel";
-    empty_title => "empty.title", "Whenever you’re ready";
+    empty_title => "empty.title", "What should we build today?";
     empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
     message_placeholder => "composer.placeholder", "Message Utter…";
     deep_think => "deep.think", "Deep Think";
@@ -303,6 +302,10 @@ labels! {
     intro_start => "intro.start", "Start chatting";
     intro_skip => "intro.skip", "Skip";
     intro_appearance => "intro.appearance", "Appearance";
+    intro_name => "intro.name", "What should we call you?";
+    greeting_placeholder => "greeting.placeholder", "Your name (optional)";
+    greeting_label => "greeting.label", "Greeting name";
+    greeting_description => "greeting.description", "Only shown in new chats on this device.";
     intro_light => "intro.theme.light", "Light";
     intro_dark => "intro.theme.dark", "Dark";
     intro_cursor => "intro.theme.cursor", "Cursor";
@@ -948,39 +951,55 @@ impl Language {
         }
     }
 
-    pub fn starter_suggestions(self) -> [StarterSuggestionCopy; 4] {
+    pub fn welcome_title(self, name: &str) -> String {
+        phrase!(
+            self,
+            "empty.greeting",
+            "Hey {name}, what should we build today?",
+            name
+        )
+    }
+
+    pub fn starter_suggestions(self, project: bool) -> [StarterSuggestionCopy; 3] {
+        let build = StarterSuggestionCopy {
+            icon: "icons/code.svg",
+            label: term!(self, "starter.web.label", "Build a web app"),
+            prompt: "Help me build a web app. Ask me who it’s for and what it should do, then propose a small first version we can try.",
+        };
+        if project {
+            return [
+                build,
+                StarterSuggestionCopy {
+                    icon: "icons/folder.svg",
+                    label: term!(self, "starter.tour.label", "Walk me through this codebase"),
+                    prompt: "Give me a short tour of this project. Trace one feature from its entry point to the code that does the work, with file references. Don’t change any files.",
+                },
+                StarterSuggestionCopy {
+                    icon: "icons/search.svg",
+                    label: term!(
+                        self,
+                        "starter.review.label",
+                        "Review my uncommitted changes"
+                    ),
+                    prompt: "Review my staged and unstaged changes for regressions and missing tests. Start with the highest-impact findings and cite files and lines. Don’t edit anything.",
+                },
+            ];
+        }
         [
+            build,
             StarterSuggestionCopy {
-                icon: "sparkles",
-                label: term!(self, "starter.explain.label", "Explain a concept"),
-                subtitle: term!(
+                icon: "icons/sparkles.svg",
+                label: term!(
                     self,
-                    "starter.explain.subtitle",
-                    "Quantum entanglement, simply"
+                    "starter.feature.label",
+                    "Turn an idea into a feature plan"
                 ),
-                prompt: "Explain quantum entanglement with a clear everyday analogy.",
+                prompt: "Help me turn an idea into a feature plan. Ask about the problem and constraints first, then outline the smallest useful version and how to test it.",
             },
             StarterSuggestionCopy {
-                icon: "code",
-                label: term!(self, "starter.code.label", "Write code"),
-                subtitle: term!(self, "starter.code.subtitle", "TypeScript debounce helper"),
-                prompt: "Write a TypeScript function that debounces another function.",
-            },
-            StarterSuggestionCopy {
-                icon: "mail",
-                label: term!(self, "starter.email.label", "Draft an email"),
-                subtitle: term!(self, "starter.email.subtitle", "Post-interview follow-up"),
-                prompt: "Draft a friendly follow-up email after a job interview.",
-            },
-            StarterSuggestionCopy {
-                icon: "bulb",
-                label: term!(self, "starter.brainstorm.label", "Brainstorm"),
-                subtitle: term!(
-                    self,
-                    "starter.brainstorm.subtitle",
-                    "A weekend creative project"
-                ),
-                prompt: "Brainstorm five approachable creative projects I can finish in a weekend.",
+                icon: "icons/search.svg",
+                label: term!(self, "starter.debug.label", "Help me debug an error"),
+                prompt: "Help me debug an error. Ask for the error message, what I expected, and the smallest example that reproduces it. Then walk me through a fix.",
             },
         ]
     }
@@ -1098,7 +1117,7 @@ impl Language {
                 term!(
                     self,
                     "intro.welcome.body",
-                    "OSTAVER's AI assistant, a quiet order in the midst of chaos. Choose a look. You can change it later in Settings."
+                    "Choose a look and a name for your greeting. Your name stays on this device."
                 ),
             ),
             1 => (
@@ -1699,13 +1718,15 @@ mod tests {
     }
 
     #[test]
-    fn starter_cards_show_keys_but_submit_the_english_prompt() {
-        let [first, ..] = Language::DevTerms.starter_suggestions();
-        assert_eq!(first.label, "⟦starter.explain.label⟧");
-        assert_eq!(first.subtitle, "⟦starter.explain.subtitle⟧");
-        assert_eq!(
-            first.prompt,
-            "Explain quantum entanglement with a clear everyday analogy."
-        );
+    fn starter_rows_localize_labels_but_keep_drafts_in_english() {
+        for project in [false, true] {
+            let english = Language::English.starter_suggestions(project);
+            let dev = Language::DevTerms.starter_suggestions(project);
+            for (row, translated) in english.iter().zip(dev) {
+                assert!(translated.label.starts_with("⟦starter."));
+                assert_eq!(row.prompt, translated.prompt);
+                assert!(!row.prompt.contains('⟦'));
+            }
+        }
     }
 }

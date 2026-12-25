@@ -5,7 +5,7 @@ use crate::models::{AgentPhase, Message, Role};
 use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows};
 use crate::ui::animations::{
     HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack, ThinkingPanel,
-    render_dashed_rule, render_matrix_pill, render_ruled_scrollbar, render_slant_bar,
+    render_dashed_rule, render_matrix_pill, render_ruled_scrollbar,
 };
 use crate::ui::app::{CompletionOverrides, UtterApp};
 use crate::ui::icons::Icon;
@@ -279,20 +279,8 @@ impl UtterApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .w_full()
-                    .child(
-                        div()
-                            .mx_auto()
-                            .w_full()
-                            .min_h_full()
-                            .max_w(px(768.))
-                            .px_6()
-                            .pt(px(36.))
-                            .pb(px(64.))
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .child(self.render_empty_state(cx)),
-                    )
+                    .px_6()
+                    .child(self.render_empty_state(cx))
                     .into_any_element()
             })
             // Interactive precision ruled-lines scrollbar (`global.css` lines 194-297)
@@ -443,256 +431,201 @@ impl UtterApp {
     fn render_empty_state(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self.settings.language;
         let theme = self.theme();
-        let starters = text.starter_suggestions();
-        let keyboard_enabled = !self.has_blocking_modal();
-
         let mode = self.settings.motion;
         let age = self.motion_age(self.empty_opened_at);
         let (entrance, rest) = mode.reveal(MotionCue::EmptyHero, age);
-        let full = mode.expressive();
+        let flight = self.starter_flight.map(|(selected, start)| {
+            (
+                selected,
+                mode.progress(MotionCue::StarterFlight, self.motion_age(start)),
+            )
+        });
+        let show_starters = self.composer_input.read(cx).value.is_empty()
+            && self.pending_attachments.is_empty()
+            && self.active_chat().is_none_or(|chat| chat.goal.is_none());
+        let keyboard_enabled = !self.has_blocking_modal();
+
+        let name = self.settings.greeting_name.trim();
+        let title = if name.is_empty() {
+            SharedString::from(text.empty_title())
+        } else {
+            SharedString::from(text.welcome_title(name))
+        };
 
         div()
-            .relative()
-            .when(!full, |el| {
-                el.opacity(entrance).top(px(rest * mode.travel(0.0, 2.0)))
-            })
             .mx_auto()
-            .my_10()
             .w_full()
-            .max_w(px(576.0))
+            .max_w(px(768.0))
+            .min_h_full()
             .flex()
             .flex_col()
-            .items_center()
-            .gap_8()
-            // Full leads with the hero; Balanced reveals the hero and grid together.
             .child(
                 div()
                     .relative()
-                    .when(full, |el| el.top(px(rest * 8.0)).opacity(entrance))
+                    .flex_grow(1.0)
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .items_center()
-                    // Real apple-touch-icon.png emblem box (`size-16 rounded-[14px] bg-surface p-1.5 shadow-md`)
+                    .justify_center()
+                    .py_5()
+                    .gap_6()
+                    .opacity(entrance)
+                    .top(px(rest * mode.travel(8.0, 2.0)))
                     .child(
-                        div()
-                            .mb_5()
-                            .flex()
-                            .size(px(64.0))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(9.0))
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line_strong)
-                            })
-                            .bg(theme.surface)
-                            .p(px(6.0))
-                            .shadow(theme.shadow_md())
-                            .child(
-                                div()
-                                    .size_full()
-                                    .rounded(px(7.0))
-                                    .bg(theme.accent)
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .path("utter-swirl.svg")
-                                            .size_full()
-                                            .text_color(theme.on_accent),
-                                    ),
-                            ),
-                    )
-                    // Skewed `-18deg` Slant Emblem Rule
-                    .child(
-                        div()
-                            .mb_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(render_slant_bar(theme.accent, 32.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted)
-                                    .child("U\u{2009}T\u{2009}T\u{2009}E\u{2009}R"),
-                            )
-                            .child(render_slant_bar(theme.accent, 32.0)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .text_size(px(34.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.fg)
-                            .child(text.empty_title())
-                            .when(text == Language::English, |el| {
-                                el.child(div().text_color(theme.accent).child("."))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .mt_2p5()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
+                        svg()
+                            .path("utter-swirl.svg")
+                            .size(px(96.0))
                             .text_color(theme.muted)
-                            .child(text.empty_subtitle()),
+                            .opacity(if theme.contrast { 0.65 } else { 0.32 }),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(23.0))
+                            .line_height(px(30.0))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(theme.fg)
+                            .child(title),
                     ),
             )
-            // Staggered 2x2 Responsive Grid of Starter Cards (`.suggestion`)
-            .child({
-                let mut rows_col = div().w_full().flex().flex_col().gap_3();
-                for pair in starters.chunks(2).enumerate() {
-                    let (row_idx, chunk) = pair;
-                    let mut row = div().w_full().flex().gap_3();
-                    for (col_idx, s) in chunk.iter().enumerate() {
-                        let idx = row_idx * 2 + col_idx;
-                        let prompt = s.prompt.to_string();
-                        let icon_path = match s.icon {
-                            "sparkles" => "icons/sparkles.svg",
-                            "code" => "icons/code.svg",
-                            "mail" => "icons/mail.svg",
-                            _ => "icons/bulb.svg",
-                        };
-                        let hover_key = format!("starter:{idx}");
-                        let hp = self.hover_p(&hover_key, HOVER_CARD, cx);
-
-                        row = row.child(
-                            div().flex_1().min_w_0().pb(px(8.0)).child(
-                                div()
-                                    .id(("starter-card", idx))
-                                    .relative()
-                                    .when(full, |el| {
-                                        let (alpha, rest) = mode.reveal(
-                                            MotionCue::EmptyCard,
-                                            age - mode.stagger(idx, 3),
-                                        );
-                                        el.top(px(rest * 8.0)).opacity(alpha)
-                                    })
-                                    .when(keyboard_enabled, |el| el.tab_index(0))
-                                    .role(gpui::Role::Button)
-                                    .aria_label(s.label)
-                                    .cursor_pointer()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3p5()
-                                    .px_4()
-                                    .py_3p5()
-                                    .rounded(px(7.0))
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            theme.line,
-                                            theme.accent,
-                                            hp,
-                                        ))
-                                    })
-                                    .bg(theme.surface)
-                                    .shadow(mix_shadows(&theme.shadow_sm(), &theme.shadow_md(), hp))
-                                    .overflow_hidden()
-                                    .active(|st| st.shadow(theme.shadow_sm()).bg(theme.surface_2))
-                                    .focus_visible(|st| {
-                                        if theme.contrast {
-                                            st.border_color(theme.accent)
-                                        } else {
-                                            st.bg(theme.accent_soft)
-                                        }
-                                    })
-                                    .on_hover({
-                                        let key = hover_key.clone();
-                                        cx.listener(move |this, hovered: &bool, _, cx| {
-                                            this.set_hover(&key, *hovered, cx);
-                                        })
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.submit_prompt(
-                                            prompt.clone(),
-                                            CompletionOverrides::default(),
-                                            cx,
-                                        );
-                                        let focus =
-                                            this.composer_input.read(cx).focus_handle.clone();
-                                        focus.focus(window, cx);
-                                    }))
-                                    // Inset rounded Blurple accent pill visible on hover (never bleeds past rounded corners)
-                                    .child(
+            // Reserve the row space while typing so the greeting stays put.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(128.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .items_start()
+                    .when(
+                        show_starters || flight.is_some_and(|(_, p)| p < 0.6),
+                        |mut list| {
+                            let project = self.settings.harness_enabled
+                                && !self.settings.trusted_folders.is_empty();
+                            for (idx, row) in
+                                text.starter_suggestions(project).into_iter().enumerate()
+                            {
+                                // Paint-only copies: the composer already owns the entire draft.
+                                if let Some((selected, p)) = flight {
+                                    let chosen = selected == idx;
+                                    let t = (p / if chosen { 0.6 } else { 0.28 }).min(1.0);
+                                    let fade = if chosen { (t * 1.8 - 0.8).max(0.0) } else { t };
+                                    let distance = if chosen {
+                                        112.0 - idx as f32 * 37.0
+                                    } else {
+                                        -8.0
+                                    };
+                                    let travel = mode.travel(distance, 4.0) * t * t;
+                                    list = list.child(
                                         div()
-                                            .absolute()
-                                            .left(px(5.0))
-                                            .top(px(8.0))
-                                            .bottom(px(8.0))
-                                            .w(px(3.5))
-                                            .rounded_full()
-                                            .bg(theme.accent)
-                                            .opacity(hp),
-                                    )
-                                    // Icon box turning Blurple + Cloud on card hover
-                                    .child(
-                                        div()
+                                            .h(px(33.0))
+                                            .relative()
+                                            .top(px(travel))
+                                            .left(px(if chosen {
+                                                mode.travel(16.0, 0.0)
+                                                    * (t * std::f32::consts::PI).sin()
+                                            } else {
+                                                0.0
+                                            }))
                                             .flex()
-                                            .size(px(36.0))
-                                            .flex_shrink_0()
                                             .items_center()
-                                            .justify_center()
-                                            .rounded(px(7.0))
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    theme.line,
-                                                    theme.violet,
-                                                    hp,
-                                                ))
+                                            .gap_2p5()
+                                            .px_3()
+                                            .opacity(1.0 - ease_glide(fade))
+                                            .text_size(px(14.0))
+                                            .text_color(if chosen {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.muted
                                             })
-                                            .bg(hover_mix(theme.bg, theme.accent, hp))
                                             .child(
-                                                svg().path(icon_path).size(px(17.0)).text_color(
-                                                    hover_mix(theme.fg, theme.on_accent, hp),
-                                                ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.fg)
-                                                    .child(s.label),
+                                                svg()
+                                                    .path(row.icon)
+                                                    .size(px(16.0))
+                                                    .text_color(theme.accent_ink),
                                             )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.muted)
-                                                    .child(s.subtitle),
-                                            ),
-                                    )
-                                    // Right chevron fading in on hover
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron-right.svg")
-                                            .size(px(16.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme.accent_ink)
-                                            .opacity(hp),
-                                    ),
-                            ),
-                        );
-                    }
-                    rows_col = rows_col.child(row);
-                }
-                rows_col
-            })
+                                            .child(row.label),
+                                    );
+                                    continue;
+                                }
+                                let key = format!("starter:{idx}");
+                                let hp = self.hover_p(&key, HOVER_CONTROL, cx);
+                                let (alpha, shift) =
+                                    mode.reveal(MotionCue::StarterRow, age - mode.stagger(idx, 2));
+                                list = list.child(
+                                    div()
+                                        .id(("starter", idx))
+                                        .relative()
+                                        .top(px(shift * mode.travel(6.0, 2.0)))
+                                        .opacity(alpha)
+                                        .role(gpui::Role::Button)
+                                        .aria_label(row.label)
+                                        .when(keyboard_enabled, |el| el.tab_index(0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .max_w_full()
+                                        .h(px(33.0))
+                                        .px_3()
+                                        .gap_2p5()
+                                        .rounded(px(7.0))
+                                        .bg(hover_mix(theme.bg, theme.surface_2, hp))
+                                        .focus_visible(|st| st.bg(theme.accent_soft))
+                                        .active(|st| st.bg(theme.surface_2))
+                                        .on_hover(cx.listener(
+                                            move |this, hovered: &bool, _, cx| {
+                                                this.set_hover(&key, *hovered, cx);
+                                            },
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.has_blocking_modal()
+                                                || !this.composer_input.read(cx).value.is_empty()
+                                            {
+                                                return;
+                                            }
+                                            this.composer_input.update(cx, |input, cx| {
+                                                input.complete(row.prompt, cx);
+                                                input.focus_handle.focus(window, cx);
+                                            });
+                                            this.starter_flight = this
+                                                .settings
+                                                .motion
+                                                .animated()
+                                                .then(|| (idx, Instant::now()));
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(row.icon)
+                                                .size(px(16.0))
+                                                .flex_shrink_0()
+                                                .text_color(hover_mix(
+                                                    theme.accent_ink,
+                                                    theme.fg,
+                                                    hp,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(14.0))
+                                                .text_color(theme.fg)
+                                                .child(row.label),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path("icons/chevron-right.svg")
+                                                .size(px(14.0))
+                                                .text_color(theme.muted)
+                                                .opacity(hp),
+                                        ),
+                                );
+                            }
+                            list
+                        },
+                    ),
+            )
     }
 
     pub(super) fn response_markdown(

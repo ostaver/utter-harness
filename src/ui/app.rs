@@ -552,6 +552,7 @@ pub struct UtterApp {
     /// Animated phase age, independent of the status pill's real elapsed counter.
     pill_phase: Option<(Instant, f32)>,
     pub empty_opened_at: Instant,
+    pub(super) starter_flight: Option<(usize, Instant)>,
     pub popover_opened_at: Instant,
     header_popover_opened_at: Instant,
     /// `(which, started_at)` while a header popover is animating closed.
@@ -636,6 +637,7 @@ pub struct UtterApp {
     // Settings inputs
     pub settings_search_input: Entity<TextInput>,
     pub settings_search_query: String,
+    pub(super) greeting_input: Entity<TextInput>,
     pub system_prompt_input: Entity<TextInput>,
     pub api_key_input: Entity<TextInput>,
     pub api_base_url_input: Entity<TextInput>,
@@ -811,6 +813,11 @@ impl UtterApp {
         let settings_search_input =
             cx.new(|cx| TextInput::new(language.settings_search_placeholder(), false, cx));
 
+        let greeting_input = cx.new(|cx| {
+            TextInput::new(language.greeting_placeholder(), false, cx)
+                .with_max_len(32)
+                .with_value(persisted.settings.greeting_name.clone())
+        });
         let system_prompt_input = cx.new(|cx| {
             TextInput::new(language.system_prompt_placeholder(), true, cx)
                 .with_submit_on_enter(false)
@@ -860,6 +867,7 @@ impl UtterApp {
             &rename_input,
             &book_search_input,
             &settings_search_input,
+            &greeting_input,
             &system_prompt_input,
             &api_key_input,
             &api_base_url_input,
@@ -877,6 +885,9 @@ impl UtterApp {
         cx.observe(&hovers, |_, _, cx| cx.notify()).detach();
 
         cx.subscribe(&composer_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Change(_) | TextInputEvent::Submit(_)) {
+                this.starter_flight = None;
+            }
             if this.prediction_input_event(event, cx) {
                 return;
             }
@@ -1014,6 +1025,23 @@ impl UtterApp {
         .detach();
 
         // Settings input subscriptions (debounced async persistence + Escape dismiss)
+        cx.subscribe(
+            &greeting_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(value) => {
+                    this.settings.greeting_name = value.trim().to_owned();
+                    this.schedule_persist();
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) if this.intro.is_some() => this.intro_next(cx),
+                TextInputEvent::Escape if this.intro.is_some() => {
+                    this.handle_intro_key("escape", cx);
+                }
+                TextInputEvent::Escape => this.close_top_overlay(cx),
+                _ => {}
+            },
+        )
+        .detach();
         cx.subscribe(
             &system_prompt_input,
             |this, _, event: &TextInputEvent, cx| match event {
@@ -1305,6 +1333,7 @@ impl UtterApp {
             star_border: StarBorderState::new(),
             pill_phase: None,
             empty_opened_at: now,
+            starter_flight: None,
             popover_opened_at: now,
             header_popover_opened_at: now,
             popover_exit: None,
@@ -1374,6 +1403,7 @@ impl UtterApp {
             pending_import: None,
             settings_search_input,
             settings_search_query: String::new(),
+            greeting_input,
             system_prompt_input,
             api_key_input,
             api_base_url_input,
@@ -1574,10 +1604,23 @@ impl UtterApp {
 
         let settings_animating = self.advance_settings_motion(window, dt, now, cx);
         let slash_animating = self.slash_palette.advance(now, motion);
+        if let Some((_, started)) = self.starter_flight
+            && (!decor_live
+                || self.empty_opened_at > started
+                || self
+                    .active_chat()
+                    .is_some_and(|chat| !chat.messages.is_empty())
+                || self.composer_input.read(cx).value.is_empty()
+                || now.saturating_duration_since(started).as_secs_f32()
+                    >= motion.duration(StarterFlight))
+        {
+            self.starter_flight = None;
+        }
         let composer_animating =
             self.composer_motion
                 .advance(motion, now, dt, self.slash_palette.is_open())
-                || slash_animating;
+                || slash_animating
+                || self.starter_flight.is_some();
         let chrome_animating = self.advance_chrome_selection(now);
         let tabs_animating = self.advance_tab_motion(now);
         let header_animating = self.popover_exit.is_some()
@@ -1626,7 +1669,7 @@ impl UtterApp {
                 && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0);
         let empty_span = motion
             .duration(EmptyHero)
-            .max(motion.stagger(3, 3) + motion.duration(EmptyCard));
+            .max(motion.stagger(2, 2) + motion.duration(StarterRow));
         let empty_animating = self
             .active_chat()
             .is_none_or(|chat| chat.messages.is_empty())
@@ -1778,6 +1821,7 @@ impl UtterApp {
             glide.started_at = motion_start_at(now, p, mode.duration(MotionCue::TailGlide));
         }
         self.motion_settled_at = Some(now);
+        self.starter_flight = None;
         self.slash_palette.settle();
         self.tab_motion.settle(
             &self.open_tabs,
@@ -1855,6 +1899,7 @@ impl UtterApp {
             &self.rename_input,
             &self.book_search_input,
             &self.settings_search_input,
+            &self.greeting_input,
             &self.system_prompt_input,
             &self.api_key_input,
             &self.api_base_url_input,
@@ -2746,6 +2791,7 @@ impl UtterApp {
         let language = self.settings.language;
         for (input, placeholder) in [
             (&self.composer_input, language.message_placeholder()),
+            (&self.greeting_input, language.greeting_placeholder()),
             (&self.search_input, language.search_chats_placeholder()),
             (&self.thread_find_input, language.find_placeholder()),
             (&self.rename_input, language.rename_placeholder()),
@@ -2814,6 +2860,7 @@ impl UtterApp {
             self.settings_ui.invalidate_layout_caches();
             self.update_language_placeholders(cx);
         }
+        self.greeting_input.update(cx, |ti, cx| ti.clear(cx));
         self.system_prompt_input.update(cx, |ti, cx| ti.clear(cx));
         self.searxng_endpoint_input
             .update(cx, |ti, cx| ti.clear(cx));
@@ -4796,8 +4843,11 @@ impl Render for UtterApp {
                                         .bg(theme.bg)
                                         .shadow(theme.shadow_md())
                                         .overflow_hidden()
-                                        // Crisp architectural -9deg slant backdrop behind content
-                                        .child(render_slant_backdrop(theme))
+                                        .when(
+                                            self.active_chat()
+                                                .is_some_and(|chat| !chat.messages.is_empty()),
+                                            |el| el.child(render_slant_backdrop(theme)),
+                                        )
                                         // Header
                                         .child(self.render_header(window, cx))
                                         // Scrollable chat area (empty state or messages)
