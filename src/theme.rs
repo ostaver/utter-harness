@@ -1434,7 +1434,9 @@ pub(crate) async fn reveal_in_file_explorer(path: std::path::PathBuf) -> std::io
             let target = if path.is_dir() {
                 Some(path)
             } else {
-                path.parent().filter(|p| p.is_dir()).map(PathBuf::from)
+                path.parent()
+                    .filter(|p| p.is_dir())
+                    .map(std::path::PathBuf::from)
             };
             let result = match target {
                 Some(dir) => open::that(dir),

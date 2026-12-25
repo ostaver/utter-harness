@@ -6,17 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 
-- Verified `<session_context>` runtime capability manifest (`src/harness/runtime_context.rs`) injected per turn with live OS/version/arch, shell, trusted workspace roots, exact exposed tools, observation limits (separating shell execution from visual/GUI confirmation), and live MCP server status.
-- First-class stdio MCP host (`src/harness/mcp.rs`) reading standard `"mcpServers"` configuration from `<data_dir>/mcp.json`, with **Settings → Agent Harness → MCP servers** UI (open config, reload, distinct lifecycle badges), JSON-RPC 2.0 `initialize`/`tools/list`/`tools/call`, stripped child credentials, redacted `Debug`, and permission-engine integration.
-- Open-source community and governance documentation: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and this changelog.
-- Structured GitHub issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml`), pull request template, and Dependabot configuration for Cargo and GitHub Actions.
-- Linux (`ubuntu-24.04`) build and isolated test job in [Platform checks](.github/workflows/check.yml).
-- Standard open-source package metadata (`repository`, `readme`, `keywords`, `categories`) in [Cargo.toml](Cargo.toml).
+- **Verified `<session_context>` & MCP host**: runtime capability manifest (`src/harness/runtime_context.rs`) with live OS/version/arch, shell, trusted workspace roots, exposed tools, OS-aware local desktop app discovery, and live MCP server status; first-class stdio MCP host (`src/harness/mcp.rs`) reading `"mcpServers"` from `<data_dir>/mcp.json`, capturing `initialize.instructions`, with **Settings → Agent Harness → MCP servers** UI, JSON-RPC 2.0, stripped child credentials, redacted `Debug`, and permission-engine integration.
+- **Skills & workspace context**: cross-harness `SKILL.md` discovery with `read_skill` progressive disclosure, workspace `AGENTS.md`/`CLAUDE.md`/`RULES.md` project context loading, and on-demand Aside CLI context pulling.
+- **Persistent chat goals**: budgeted execution, evidence review, and dashboard controls for long-running goal mode.
+- **Desktop UI & theming overhaul**: Cursor theme preset, Default/Strong contrast modes, shared squircle corner radius tokens, centered Settings modal overhaul, redesigned new-chat view with personalized greetings and animated editable starters, inline context meter ring (including baseline system prompt and tool schema tokens), and Utter logo gradient.
+- **Tabs, timeline & navigation**: tab context menu, pinned tabs, Chrome-like dynamic tab sizing, conversation timeline bar, sticky prompts, collapsible turns, sidebar scrollbar, and smoother sidebar/UI animations.
+- **Open-source governance & CI**: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), this changelog, structured GitHub issue/PR templates, Dependabot configuration, Linux (`ubuntu-24.04`) CI job in [Platform checks](.github/workflows/check.yml), and standard Cargo metadata.
+
+### Changed
+
+- Removed the `gpt-5` block and curated allowlist exclusions from model discovery.
+- Tightened markdown cache memory usage, capped Tokio worker threads, and lazy-loaded inactive chats.
+- Updated dependencies (`reqwest` 0.13, `rfd` 0.18, `quick-xml` 0.43, `sha2` 0.11).
 
 ### Fixed
 
+- Fixed Linux build error in `reveal_in_file_explorer` (`std::path::PathBuf` qualifier in `src/theme.rs`).
 - Fixed Usage modal rolling 5h/7d fallback, January month label, and check latency.
 - Fixed variable-length RFC 3339 timestamps in JSON export bundles (`src/storage.rs`) that could make export size-limit tests flaky across sub-second boundaries.
 - Updated the `web_fetch` HTTP `User-Agent` to embed `CARGO_PKG_VERSION` and point to `https://github.com/ostaver/utter-harness`.
@@ -42,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Windows, macOS (selectable runner and architecture), and Linux packaging workflows and desktop scripts.
 
-[Unreleased]: https://github.com/ostaver/utter-harness/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ostaver/utter-harness/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ostaver/utter-harness/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ostaver/utter-harness/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/ostaver/utter-harness/releases/tag/v0.2.1
