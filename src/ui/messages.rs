@@ -191,7 +191,7 @@ impl UtterApp {
             || desired_active_idx.map(|i| i as f32),
             |track| Some(track.sample(now_anim, mode, MotionCue::TimelineActive)),
         );
-        let live_sticky = if find_open || self.is_prompt_gliding() {
+        let live_sticky = if find_open || self.is_prompt_gliding() || !self.is_scrolled_up() {
             None
         } else {
             timeline
@@ -1101,11 +1101,24 @@ impl UtterApp {
                     .opacity(entrance)
                     .top(px(rest * mode.travel(8.0, 2.0)))
                     .child(
-                        svg()
-                            .path("utter-swirl.svg")
+                        div()
+                            .relative()
                             .size(px(96.0))
-                            .text_color(theme.muted)
-                            .opacity(if theme.contrast { 0.65 } else { 0.32 }),
+                            .child(
+                                svg()
+                                    .path("utter-swirl.svg")
+                                    .size(px(96.0))
+                                    .text_color(theme.muted)
+                                    .opacity(if theme.contrast { 0.72 } else { 0.42 }),
+                            )
+                            .child(div().absolute().inset_0().bg(linear_gradient(
+                                160.0,
+                                linear_color_stop(with_alpha(theme.bg, 0.0), 0.12),
+                                linear_color_stop(
+                                    with_alpha(theme.bg, if theme.contrast { 0.72 } else { 0.88 }),
+                                    1.0,
+                                ),
+                            ))),
                     )
                     .child(
                         div()

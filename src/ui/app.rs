@@ -2374,7 +2374,11 @@ impl UtterApp {
 
     /// Cheap check used by `step_frame` to drive the sticky user prompt reveal.
     pub(super) fn has_sticky_prompt_now(&self) -> bool {
-        if self.thread_find_open || self.prompt_glide.is_some() || self.activity_rows.len() == 0 {
+        if self.thread_find_open
+            || self.prompt_glide.is_some()
+            || self.activity_rows.len() == 0
+            || !self.is_scrolled_up()
+        {
             return false;
         }
         let Some(chat) = self.active_chat() else {
