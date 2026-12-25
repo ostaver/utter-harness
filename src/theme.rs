@@ -827,6 +827,20 @@ pub fn blend_themes(from: UtterTheme, to: UtterTheme, p: f32) -> UtterTheme {
     blended
 }
 
+/// Multiplies the alpha channel of each shadow in `shadows` by `alpha_scale.clamp(0.0, 1.0)`
+/// so fading modals and popovers never paint full-strength drop shadows on translucent cards.
+pub fn scale_shadows(shadows: &[BoxShadow], alpha_scale: f32) -> Vec<BoxShadow> {
+    let s = alpha_scale.clamp(0.0, 1.0);
+    shadows
+        .iter()
+        .map(|sh| {
+            let mut c = sh.color;
+            c.a *= s;
+            BoxShadow { color: c, ..*sh }
+        })
+        .collect()
+}
+
 /// Linearly interpolates two equal-length shadow stacks (color, offset, blur, spread)
 /// using premultiplied RGBA color blending to avoid gray/muddy fringes during fades.
 pub fn mix_shadows(a: &[BoxShadow], b: &[BoxShadow], p: f32) -> Vec<BoxShadow> {
@@ -1206,4 +1220,31 @@ pub fn open_external_url(url: &str, cx: &mut gpui::App) {
         return;
     }
     cx.open_url(trimmed);
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::{UtterTheme, scale_shadows};
+
+    #[test]
+    fn scale_shadows_scales_alpha_preserving_geometry() {
+        let base = UtterTheme::dark().shadow_lg();
+        let zero = scale_shadows(&base, 0.0);
+        let half = scale_shadows(&base, 0.5);
+        let full = scale_shadows(&base, 1.0);
+        assert_eq!(zero.len(), base.len());
+        for i in 0..base.len() {
+            assert_eq!(zero[i].color.a, 0.0);
+            assert!((half[i].color.a - base[i].color.a * 0.5).abs() < 1e-5);
+            assert!((full[i].color.a - base[i].color.a).abs() < 1e-5);
+            assert_eq!(half[i].offset, base[i].offset);
+            assert_eq!(half[i].blur_radius, base[i].blur_radius);
+            assert_eq!(half[i].spread_radius, base[i].spread_radius);
+            assert_eq!(half[i].inset, base[i].inset);
+        }
+        let clamped_neg = scale_shadows(&base, -2.0);
+        let clamped_hi = scale_shadows(&base, 4.0);
+        assert_eq!(clamped_neg[0].color.a, 0.0);
+        assert!((clamped_hi[0].color.a - base[0].color.a).abs() < 1e-5);
+    }
 }
