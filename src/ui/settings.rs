@@ -1006,7 +1006,7 @@ fn should_dim_trusted_folders(searching: bool, results: &[SettingsSearchEntry]) 
     searching && !results.iter().any(|r| r.tab == SettingsTab::Harness)
 }
 
-/// Computes `(top_px, left_px, width_px)` for the 16 px circular toggle knob inside the
+/// Computes `(top_px, left_px, width_px)` for the 16 px squircle toggle knob inside the
 /// 38×21 px switch pill, compensating for the 1 px border-box stroke drawn in Contrast mode
 /// and adding subtle tactile squish in Full mode mid-transition.
 fn toggle_knob_geometry(contrast: bool, progress: f32, expressive: bool) -> (f32, f32, f32) {
@@ -1902,7 +1902,7 @@ impl UtterApp {
                             .left(px(knob_left))
                             .w(px(knob_w))
                             .h(px(16.0))
-                            .rounded_full()
+                            .rounded(radius::XS)
                             .bg(hover_mix(theme.cloud, theme.on_accent, t))
                             .shadow(mix_shadows(
                                 &theme.shadow_sm(),
@@ -2013,6 +2013,7 @@ impl UtterApp {
             }
         };
 
+        let modal_inner_r = (radius::XL - px(theme.border_width())).max(px(0.0));
         let hp_close = self.hover_p("set:close", HOVER_ICON, cx);
         let interactive = self.settings_open;
 
@@ -2077,6 +2078,8 @@ impl UtterApp {
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .rounded_tr(modal_inner_r)
+                            .rounded_br(modal_inner_r)
                             .flex()
                             .flex_col()
                             .bg(theme.bg)
@@ -2628,10 +2631,13 @@ impl UtterApp {
         };
         let hp_identity = self.hover_p("set:nav:identity", HOVER_CONTROL, cx);
 
+        let modal_inner_r = (radius::XL - px(theme.border_width())).max(px(0.0));
         div()
             .w(sidebar_w)
             .flex_shrink_0()
             .h_full()
+            .rounded_tl(modal_inner_r)
+            .rounded_bl(modal_inner_r)
             .bg(theme.sidebar)
             .border_r(px(theme.border_width()))
             .border_color(theme.hairline())
@@ -5829,6 +5835,7 @@ fn render_color_token(color: Rgba, theme: UtterTheme) -> Div {
 
 /// Compact 3-tone palette swatch preview shown beside each preset in the theme dropdown.
 fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
+    let inner_r = (radius::SM - px(1.0)).max(px(0.0));
     let swatch = |preview: UtterTheme| {
         div()
             .w(px(32.0))
@@ -5840,11 +5847,20 @@ fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
             .border_color(host_theme.border_strong())
             .bg(preview.bg)
             .flex()
-            .child(div().w(px(10.0)).h_full().bg(preview.sidebar))
+            .child(
+                div()
+                    .w(px(10.0))
+                    .h_full()
+                    .rounded_tl(inner_r)
+                    .rounded_bl(inner_r)
+                    .bg(preview.sidebar),
+            )
             .child(
                 div()
                     .flex_1()
                     .h_full()
+                    .rounded_tr(inner_r)
+                    .rounded_br(inner_r)
                     .p(px(3.5))
                     .flex()
                     .flex_col()
@@ -5884,6 +5900,8 @@ fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
                 div()
                     .flex_1()
                     .h_full()
+                    .rounded_tl(inner_r)
+                    .rounded_bl(inner_r)
                     .bg(UtterTheme::light().bg)
                     .flex()
                     .items_center()
@@ -5899,6 +5917,8 @@ fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
                 div()
                     .flex_1()
                     .h_full()
+                    .rounded_tr(inner_r)
+                    .rounded_br(inner_r)
                     .bg(UtterTheme::dark().bg)
                     .flex()
                     .items_center()
