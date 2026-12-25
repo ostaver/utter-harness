@@ -1240,6 +1240,7 @@ fn test_storage_export_import() {
         updated_at: 200,
         skill: None,
         compaction: None,
+        goal: None,
         prediction_usage: Vec::new(),
     };
 

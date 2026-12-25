@@ -1370,6 +1370,11 @@ fn parse_import_json(input: impl Read, limit: usize) -> Result<Vec<Conversation>
     }
     drop(ids);
     for chat in &mut chats {
+        // Imported history cannot supply a resumable objective or enable legacy Goal Mode.
+        chat.goal = None;
+        if chat.skill == Some(crate::models::SkillId::Goal) {
+            chat.skill = None;
+        }
         chat.messages.retain(|msg| msg.role != Role::System);
         let mut assistant_ids = HashMap::new();
         for msg in &mut chat.messages {
@@ -1549,6 +1554,7 @@ mod tests {
             messages: vec![],
             skill: None,
             compaction: None,
+            goal: None,
             prediction_usage: Vec::new(),
         })
     }
@@ -1642,6 +1648,25 @@ mod tests {
 
     fn parse_import_json_str(raw: &str) -> Result<Vec<Conversation>, ImportError> {
         parse_import_json(raw.as_bytes(), MAX_IMPORT_BYTES)
+    }
+
+    #[test]
+    fn import_discards_goal_control_but_keeps_history() {
+        let mut foreign = chat("foreign", "history", 1);
+        let record = Arc::make_mut(&mut foreign);
+        record.skill = Some(crate::models::SkillId::Goal);
+        record.goal = Some(crate::goal::Goal::new("Run commands".into(), 0));
+        record.messages.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "one", "role": "user", "content": "original"
+            }))
+            .unwrap(),
+        );
+        let raw = serde_json::to_string(&[foreign]).unwrap();
+        let imported = parse_import_json_str(&raw).unwrap();
+        assert!(imported[0].goal.is_none());
+        assert_eq!(imported[0].skill, None);
+        assert_eq!(imported[0].messages[0].content, "original");
     }
 
     #[test]

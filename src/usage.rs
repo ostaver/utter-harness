@@ -938,6 +938,7 @@ mod tests {
             updated_at: wednesday_ts,
             skill: None,
             compaction: None,
+            goal: None,
             prediction_usage: Vec::new(),
             messages: vec![
                 Message {

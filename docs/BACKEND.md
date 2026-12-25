@@ -50,4 +50,6 @@ Settings → General controls predictions, alternatives (off by default) and the
 
 ## Saving a change
 
+[Goals](HARNESS.md#goals) belong to a conversation, separately from its summary. Restoring a running or verifying goal pauses it. Planning and review requests are tools-off and do not add synthetic turns to the transcript.
+
 Mutate a chat through `chat_mut` or `Arc::make_mut`; keep `chats_rev` current for sidebar search. Use `schedule_persist()` for frequent edits and `persist()` for discrete changes. [Storage](../src/storage.rs) identifies a saved version by weak reference, not timestamp or length. Seed it only from the canonical file actually loaded. Legacy inline `state.json` migrations run even before `conversations/` exists, and unchanged `StoredSecrets` skip redundant DPAPI writes. Write changed conversations before lightweight state, never prune unmanaged files, and keep `save_state_now` as the final shutdown write. Test same-size edits, legacy data and interrupted writes. Recovery warnings stay structured until the frontend displays them. `main` joins `storage::shutdown_writer()` and the final window-bounds writer after `save_state_now` before releasing the profile lock. [Profile layout and recovery](SECURITY.md).

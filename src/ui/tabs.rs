@@ -1185,6 +1185,7 @@ mod tests {
             updated_at: 0,
             skill: None,
             compaction: None,
+            goal: None,
             prediction_usage: Vec::new(),
         })
     }

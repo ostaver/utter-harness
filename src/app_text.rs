@@ -170,7 +170,7 @@ labels! {
     tab_new_chat => "tab.new_chat", "New chat";
     command_new_desc => "command.new_desc", "Start a fresh chat in a new tab";
     command_export_desc => "command.export_desc", "Save this chat as a Markdown file";
-    command_goal_desc => "command.goal_desc", "Autonomous goal mode with expanded tool budget: /goal [objective|off]";
+    command_goal_desc => "command.goal_desc", "Set and verify a goal: /goal [objective|pause|resume|edit|verify|budget|off]";
     command_switch_desc => "command.switch_desc", "Switch model for this session only: /switch [model|reset]";
     command_effort_desc => "command.effort_desc", "Set reasoning effort: auto, low, medium, high, max";
     command_usage_desc => "command.usage_desc", "Show session, workspace and provider usage";
@@ -238,10 +238,27 @@ labels! {
     book_skill_attach => "book.skill_attach", "Attach book";
     book_skill_context => "book.skill_context", "Book Mode (Full-Book Study)";
     goal_skill_context => "goal.skill_context", "Goal Mode (Autonomous Execution)";
-    goal_mode_title => "goal.mode_title", "Goal Mode";
-    goal_mode_subtitle => "goal.mode_subtitle", "Autonomous execution · expanded tool budget";
-    toast_goal_activated => "toast.goal_activated", "Goal Mode active — thorough autonomous execution with an expanded tool budget.";
-    toast_goal_deactivated => "toast.goal_deactivated", "Goal Mode turned off.";
+    goal_running => "goal.running", "Goal running";
+    goal_verifying => "goal.verifying", "Verifying goal";
+    goal_status_paused => "goal.status_paused", "Goal paused";
+    goal_complete => "goal.complete", "Goal complete";
+    goal_elapsed => "goal.elapsed", "Elapsed";
+    goal_rounds => "goal.rounds", "Rounds";
+    goal_pause => "goal.pause", "Pause";
+    goal_resume => "goal.resume", "Resume";
+    goal_verify => "goal.verify", "Verify";
+    goal_stop => "goal.stop", "Stop goal";
+    goal_missing => "goal.missing", "No goal in this chat. Start one with /goal followed by an objective.";
+    goal_invalid => "goal.invalid", "Invalid goal command. Use /goal followed by an objective, pause, resume, edit, verify, budget or off.";
+    goal_busy => "goal.busy", "Pause the goal or wait for the current turn to finish first.";
+    goal_edit_draft => "goal.edit_draft", "Clear the draft before editing the goal.";
+    goal_limit => "goal.limit", "Goal budget reached. Adjust it with /goal budget before resuming.";
+    goal_paused => "goal.paused", "Execution paused. Resume when you’re ready.";
+    goal_stalled => "goal.stalled", "No further progress. Review the criteria or edit the goal before resuming.";
+    goal_review_failed => "goal.review_failed", "Verification failed. Review the work and try again.";
+    goal_denied => "goal.denied", "A tool request was denied. Review the goal before resuming.";
+    goal_failed => "goal.failed", "The goal run failed. Check the last response before resuming.";
+    toast_goal_deactivated => "toast.goal_deactivated", "Goal stopped.";
     workspace_tokens => "usage.workspace_tokens", "All chats tokens";
     provider_label => "usage.provider", "Provider";
     usage_modal_title => "usage.modal_title", "Usage";
@@ -470,6 +487,33 @@ impl Language {
             "Priority backends: {backends} · Keyless fallback: DuckDuckGo, Bing, Wikipedia",
             backends
         )
+    }
+
+    pub fn goal_verifier(self, model: &str) -> String {
+        phrase!(self, "goal.verifier", "Verifier: {model}", model)
+    }
+
+    pub fn goal_evidence(self, evidence: &str) -> String {
+        phrase!(self, "goal.evidence", "Evidence: {evidence}", evidence)
+    }
+
+    // Saved reasons are English fallbacks or feedback from the model.
+    pub fn goal_reason(self, reason: &str) -> &str {
+        if self == Self::DevTerms {
+            for label in [
+                Self::goal_limit,
+                Self::goal_paused,
+                Self::goal_stalled,
+                Self::goal_review_failed,
+                Self::goal_denied,
+                Self::goal_failed,
+            ] {
+                if reason == label(Self::English) {
+                    return label(self);
+                }
+            }
+        }
+        reason
     }
 
     pub fn settings_search_count(self, count: usize, query: &str) -> String {

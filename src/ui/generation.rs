@@ -159,6 +159,7 @@ impl UtterApp {
             self.pending_approval = None;
             self.last_focused_approval_id = None;
         }
+        self.pause_active_goal(id, Language::English.goal_paused());
         let Some(assistant) = run.assistant_id else {
             return;
         };

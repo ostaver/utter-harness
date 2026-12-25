@@ -10,6 +10,8 @@ Web search and page fetching are always enabled for chats (no trusted folder req
 
 Use HTTPS for remote providers. [Settings keys](../src/models.rs) are bound to scheme, host and effective port, **not** URL path. Clearing a saved key can reactivate an environment key for the same origin. The [HTTP client](../src/api.rs) does not follow redirects.
 
+[Goals](HARNESS.md#goals) can send additional requests without further prompts, including a planning request and separate reviews of the objective, criteria, recent answers, tool results and diff excerpts. A custom verifier uses the same provider endpoint. Goal state and evidence are saved in plaintext with the chat and included in JSON exports. Imports discard goal controls. Stop or pause before switching away if you do not want work to continue.
+
 ## Treat content as untrusted
 
 - Documents, imported chats, model replies and tool output can contain misleading instructions. Review links and code. Attached images travel out-of-band in structured `ModelMessage.images` rather than in-band prompt tags, so text content cannot spoof or strip image payloads. [Preview](../src/ui/markdown.rs) opens temporary HTML or SVG files in the system handler, not a sandbox. They may run scripts or contact external sites.

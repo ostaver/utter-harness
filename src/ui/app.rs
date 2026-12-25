@@ -131,6 +131,7 @@ pub struct PendingImport {
 
 #[derive(Clone, Default)]
 pub struct CompletionOverrides {
+    pub start_goal: bool,
     pub route: Option<Route>,
     pub abliterated: Option<bool>,
     pub disable_tools: bool,
@@ -409,6 +410,11 @@ fn apply_message_edit(
     }
     chat.invalidate_prediction();
     chat.messages.truncate(pos + 1);
+    // A rewritten transcript is no longer evidence for a saved goal.
+    chat.goal = None;
+    if chat.skill == Some(SkillId::Goal) {
+        chat.skill = None;
+    }
     chat.updated_at = Utc::now().timestamp_millis();
     rejected_images
 }
@@ -1147,6 +1153,7 @@ impl UtterApp {
                 let Ok(next_wait) = this.update(cx, |this, cx| {
                     let now = Instant::now();
                     let mut next_wait = INTERVAL;
+                    this.enforce_goal_deadlines(cx);
                     if crate::storage::take_save_failure() {
                         this.show_toast(this.settings.language.save_failed().to_owned(), None, cx);
                     }
@@ -2101,13 +2108,6 @@ impl UtterApp {
             .and_then(|c| c.skill)
             .or(self.pending_skill)
             == Some(SkillId::Book)
-    }
-
-    pub fn is_goal_mode(&self) -> bool {
-        self.active_chat()
-            .and_then(|c| c.skill)
-            .or(self.pending_skill)
-            == Some(SkillId::Goal)
     }
 
     pub fn resolve_route(&self, override_abl: Option<bool>) -> crate::provider::Route {
@@ -3380,23 +3380,7 @@ impl UtterApp {
                     self.submit_prompt(args.trim().to_string(), CompletionOverrides::default(), cx);
                 }
             }
-            SlashCommandId::Goal => {
-                if args.trim().eq_ignore_ascii_case("off") && self.is_goal_mode() {
-                    self.exit_goal_mode(cx);
-                    return;
-                }
-                if let Some(chat) = self.active_chat_mut() {
-                    chat.skill = Some(SkillId::Goal);
-                } else {
-                    self.pending_skill = Some(SkillId::Goal);
-                }
-                self.persist();
-                let msg = self.settings.language.toast_goal_activated();
-                self.show_toast(msg, None, cx);
-                if !args.trim().is_empty() {
-                    self.submit_prompt(args.trim().to_string(), CompletionOverrides::default(), cx);
-                }
-            }
+            SlashCommandId::Goal => self.goal_command(args, cx),
             SlashCommandId::Switch => {
                 let query = args.trim();
                 let lang = self.settings.language;
@@ -3590,16 +3574,6 @@ impl UtterApp {
         self.pending_skill = None;
         self.persist();
         let msg = self.settings.language.toast_book_deactivated();
-        self.show_toast(msg, None, cx);
-    }
-
-    pub fn exit_goal_mode(&mut self, cx: &mut Context<Self>) {
-        if let Some(chat) = self.active_chat_mut() {
-            chat.skill = None;
-        }
-        self.pending_skill = None;
-        self.persist();
-        let msg = self.settings.language.toast_goal_deactivated();
         self.show_toast(msg, None, cx);
     }
 
@@ -3802,10 +3776,12 @@ impl UtterApp {
         args: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_submit(cx)
-            || (matches!(id, SlashCommandId::Book | SlashCommandId::Goal)
-                && !args.trim().is_empty()
-                && !self.draft_fits(matches!(id, SlashCommandId::Book), cx))
+        if !(id == SlashCommandId::Goal && self.can_submit_goal_control(cx)
+            || self.guard_submit(cx))
+            || (id == SlashCommandId::Book && !args.trim().is_empty() && !self.draft_fits(true, cx))
+            || (id == SlashCommandId::Goal
+                && super::goals::starts_goal(args)
+                && !self.draft_fits(false, cx))
         {
             return;
         }
@@ -3822,7 +3798,7 @@ impl UtterApp {
     }
 
     pub fn send_current_input(&mut self, cx: &mut Context<Self>) {
-        if !self.guard_submit(cx) {
+        if !self.can_submit_goal_control(cx) && !self.guard_submit(cx) {
             return;
         }
         let trimmed = self.composer_input.read(cx).value.trim();
@@ -3941,6 +3917,7 @@ impl UtterApp {
                 created_at: now,
                 updated_at: now,
                 skill: self.pending_skill.take(),
+                goal: None,
                 compaction: None,
                 prediction_usage: Vec::new(),
             };
@@ -3980,11 +3957,31 @@ impl UtterApp {
         }
 
         if let Some(chat) = self.active_chat_mut() {
+            if overrides.start_goal {
+                let mut goal =
+                    crate::goal::Goal::new(user_msg.content.clone(), chat.messages.len());
+                if let Some(old) = chat.goal.take() {
+                    goal.token_limit = old.token_limit;
+                    goal.cost_limit = old.cost_limit;
+                    goal.time_limit_ms = old.time_limit_ms;
+                    goal.verifier = old.verifier;
+                }
+                chat.goal = Some(goal);
+                chat.skill = Some(SkillId::Goal);
+            } else if chat.skill == Some(SkillId::Goal) {
+                chat.skill = None;
+            }
             chat.messages.push(user_msg);
             chat.updated_at = now;
         }
         self.persist();
-        self.run_completion(overrides, cx);
+        if overrides.start_goal {
+            if let Some(id) = self.active_id.clone() {
+                self.plan_goal(id, self.resolve_route(None), cx);
+            }
+        } else {
+            self.run_completion(overrides, cx);
+        }
     }
 
     pub fn regenerate_last(&mut self, mut overrides: CompletionOverrides, cx: &mut Context<Self>) {

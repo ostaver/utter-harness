@@ -5,6 +5,7 @@ mod completion;
 pub mod composer;
 mod conversations;
 mod generation;
+mod goals;
 pub mod harness;
 pub mod header;
 mod icon_motion;

@@ -9,6 +9,7 @@ mod chatgpt_auth;
 mod code_file;
 mod commands;
 mod compaction;
+mod goal;
 mod harness;
 mod model_filter;
 mod models;

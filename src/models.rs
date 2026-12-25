@@ -266,6 +266,12 @@ pub struct Conversation {
     pub skill: Option<SkillId>,
     #[serde(
         default,
+        deserialize_with = "deserialize_display_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub goal: Option<crate::goal::Goal>,
+    #[serde(
+        default,
         deserialize_with = "deserialize_compaction",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1162,6 +1168,7 @@ mod tests {
             updated_at: 0,
             skill: Some(SkillId::Book),
             compaction: None,
+            goal: None,
             prediction_usage: Vec::new(),
         }
     }

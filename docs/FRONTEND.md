@@ -48,6 +48,8 @@ With [next-message predictions](BACKEND.md#next-message-predictions), **Tab** or
 
 ## Frames and tasks
 
+The [goal dashboard](HARNESS.md#goals) above the composer shows the objective, scrollable checklist and supporting quotes, budgets and current status. Pause preserves progress. Stop goal removes the dashboard and ends autonomous work.
+
 Answers flow in by paragraph. A blank line releases the preceding text, and long unbroken streams (>360 bytes) flush at newline or space boundaries so answers do not stall behind “Thinking…”; the final paragraph appears when the response finishes. New Markdown blocks glide into place and prose sharpens from a soft blur. Only the display is paced: saving, tools and cancellation use the received response immediately. Switching chats or opening Find shows received text without replay. None shows received text immediately and keeps the waiting state still.
 
 The animated dot matrix and clock stay beside “Thinking…” while the model reasons. A tool turn shows “Working…” above progress updates and actions in order. Click a group to see individual actions, then click an action for its output (collapsed above 4,000 characters with a Show all / Show less toggle), copy control or diff. Restore remains available on eligible writes. After completion, click “Worked for…” to reopen the timeline without hiding the answer. Model reasoning is separate from progress updates and available on demand when the provider supplied it. Older conversations without a duration omit the time. Find shows individual matching messages rather than folding them into a timeline.

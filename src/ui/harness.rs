@@ -1062,6 +1062,7 @@ impl UtterApp {
                 };
 
                 let started = Instant::now();
+                let denied = matches!(outcome, Some(ApprovalOutcome::Deny) | None);
                 let result = match outcome {
                     Some(ApprovalOutcome::Deny) | None => {
                         let msg = if let Some(reason) = deny_reason {
@@ -1195,6 +1196,10 @@ impl UtterApp {
                             }
                             chat.updated_at = chrono::Utc::now().timestamp_millis();
                         }
+                        if denied && this.chats.iter().find(|c| c.id==chat_id).and_then(|c|c.goal.as_ref()).is_some_and(crate::goal::Goal::active) {
+                            this.halt_goal(&chat_id, crate::app_text::Language::English.goal_denied(),cx);
+                            return false;
+                        }
                         this.persist();
                         cx.notify();
                         true
@@ -1209,18 +1214,19 @@ impl UtterApp {
                 if !this.is_current(&chat_id, &cancel) {
                     return;
                 }
-                let used = this.harness_round_count(&chat_id);
-                let is_goal = this
-                    .chats
-                    .iter()
-                    .find(|c| c.id == chat_id)
-                    .is_some_and(|c| c.skill == Some(crate::models::SkillId::Goal));
-                let budget = if is_goal {
-                    this.settings.harness_max_iterations.max(50)
-                } else {
-                    this.settings.harness_max_iterations
-                };
-                if used >= budget {
+                let is_goal = this.chats.iter().find(|c| c.id==chat_id).and_then(|c|c.goal.as_ref()).is_some_and(crate::goal::Goal::active);
+                if is_goal {
+                    let chat = this.chat_mut(&chat_id).unwrap();
+                    let first = chat.messages.iter().rposition(|m|m.role!=Role::Tool).map_or(0,|i|i+1);
+                    let goal = chat.goal.as_mut().unwrap();
+                    let stalled = goal.record_round(&chat.messages[first..]);
+                    if stalled || goal.exhausted() {
+                        let en=crate::app_text::Language::English;
+                        this.halt_goal(&chat_id, if stalled {en.goal_stalled()} else {en.goal_limit()},cx);
+                        return;
+                    }
+                    this.persist();
+                } else if this.harness_round_count(&chat_id) >= this.settings.harness_max_iterations {
                     let msg = this.settings.language.toast_harness_budget();
                     this.show_toast(msg, None, cx);
                     this.run_completion(

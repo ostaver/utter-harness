@@ -20,6 +20,18 @@ Only requests that offered tools can start a tool round. Turning the local harne
 2. Before granting or dispatching, require the same live, uncancelled run, enabled harness, identical re-canonicalized arguments and unchanged decision. Execute via Tokio `spawn_blocking`; discard stale results.
 3. Stop synthesizes cancelled replies for missing IDs. [Pairing repair](../src/compaction.rs) removes duplicates. Keep the provider `Route` across rounds. Count tool batches since the last user message, not calls. At the configured limit (default 25, range 1–50), request one final tools-disabled synthesis.
 
+## Goals
+
+`/goal <objective>` starts a goal in this chat. A tools-off planning request prepares acceptance criteria. After each answer, a separate tools-off reviewer checks the objective and criteria against recent transcript excerpts, including tool output and diffs. A pass requires an answer and an exact supporting quote per check; if tools ran, at least one quote must come from successful, unrestored tool output. The reviewer can miss mistakes. It cannot inspect the current filesystem, rerun tests or independently browse sources. Check the evidence before relying on a result.
+
+When the reviewer finds a fixable gap, Utter gives the worker its feedback and continues automatically. The goal replaces the normal round cap with cumulative budgets and progress checks. Repeated tool results, repeated unsuccessful reviews without progress, denied approvals, missing input, provider failures and invalid reviews pause work. Normal tool permissions still apply. Switching tabs doesn't stop work; reopening the app restores unfinished goals paused.
+
+- `/goal` or `/goal show` displays the objective. The composer tracks criteria, evidence, status, active time, tokens, estimated spend and tool rounds.
+- `/goal pause` or the ordinary Stop button interrupts work. `/goal resume` uses the currently selected route, keeps usage and resets stall detection. Supply any missing information in chat before resuming. `/goal verify` reviews again without automatically starting work.
+- `/goal edit` loads the objective into an empty draft. `/goal edit <objective>` or `/goal set <objective>` starts over with fresh counters, keeping the limits and verifier. Use `set` for objectives starting with a reserved command. Editing earlier chat history clears the goal. `/goal off` stops and removes the goal, not the conversation.
+- While idle, `/goal budget 200k`, `/goal budget time 45m` and `/goal budget cost 2.50` set total token, active time and estimated USD limits. Defaults: 200,000 tokens, one hour, no dollar limit. Time accepts `s`, `m`, `h`; tokens accept `k`, `m`. Use `tokens off`, `time off` or `cost off` after `/goal budget` for individual limits. `/goal budget off` removes all three. Token and cost limits are checked after requests, not billing caps: a request can overshoot, pricing is approximate and missing usage is estimated. Interrupted requests may not report charges.
+- `/goal verifier <model-id>` selects another review model on the same provider endpoint; `/goal verifier off` restores the worker model. Planning, work and review can all incur charges.
+
 ## Permission order
 
 When agent tools are enabled, **YOLO auto-approval** is on by default. It allows tool calls without a matching rule, including complex, guarded or destructive shell commands. Turn it off in **Settings → Agent Harness** to review unmatched calls. Turning it on does not override explicit `Deny`/`Ask` rules, trust boundaries or restore consent.

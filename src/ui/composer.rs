@@ -3,6 +3,7 @@ use crate::assets::FONT_MONO;
 use crate::commands::{
     SLASH_COMMANDS, SlashCommandDef, SlashCommandId, SlashCommandKind, match_slash_menu,
 };
+use crate::goal::Status as GoalStatus;
 use crate::models::MotionMode;
 use crate::theme::{
     ease_crossfade, ease_glide, ease_spring, hover_mix, mix_shadows, reveal, with_alpha,
@@ -500,9 +501,219 @@ impl UtterApp {
         )
     }
 
+    fn goal_action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        command: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = self.theme();
+        let hover = self.hover_p(id, HOVER_CONTROL, cx);
+        div()
+            .id(id)
+            .role(Role::Button)
+            .hint(label, cx)
+            .flex_none()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .border(px(theme.border_width()))
+            .border_color(hover_mix(theme.hairline(), theme.accent, hover))
+            .bg(hover_mix(theme.surface, theme.surface_2, hover))
+            .text_color(if command == "off" {
+                theme.danger
+            } else {
+                theme.fg
+            })
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(!self.has_blocking_modal(), |el| {
+                el.tab_index(0)
+                    .cursor_pointer()
+                    .focus_visible(|s| s.border_color(theme.accent_ink))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(id, *hovered, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Left, keep_composer_focus)
+                    .on_click(cx.listener(move |this, ev, window, cx| {
+                        if !this.has_blocking_modal() {
+                            this.goal_command(command, cx);
+                            this.restore_composer_focus_on_key_click(ev, window, cx);
+                        }
+                    }))
+            })
+            .child(label)
+    }
+
+    fn render_goal_dashboard(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let chat = self.active_chat()?;
+        let goal = chat.goal.as_ref()?;
+        let theme = self.theme();
+        let text = self.settings.language;
+        let status = match goal.status {
+            GoalStatus::Running => text.goal_running(),
+            GoalStatus::Verifying => text.goal_verifying(),
+            GoalStatus::Paused => text.goal_status_paused(),
+            GoalStatus::Complete => text.goal_complete(),
+        };
+        let total = goal.criteria.len();
+        let done = goal
+            .criteria
+            .iter()
+            .filter(|c| c.evidence.is_some())
+            .count();
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_grow(1.0)
+                    .gap_1p5()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.accent_ink)
+                    .child(Icon::Bolt.render(px(14.0), theme.accent_ink, 0.0))
+                    .child(status)
+                    .when(total > 0, |el| {
+                        el.child(render_progress_ring(
+                            14.0,
+                            2.0,
+                            done as f32 / total as f32,
+                            with_alpha(theme.muted, 0.3),
+                            theme.accent.into(),
+                        ))
+                        .child(format!("{done}/{total}"))
+                    }),
+            )
+            .when(goal.active(), |el| {
+                el.child(self.goal_action("goal-pause", text.goal_pause(), "pause", cx))
+            })
+            .when(!goal.active(), |el| {
+                el.child(self.goal_action("goal-edit", text.edit(), "edit", cx))
+                    .when(goal.status == GoalStatus::Paused, |el| {
+                        el.child(self.goal_action("goal-resume", text.goal_resume(), "resume", cx))
+                    })
+                    .child(self.goal_action("goal-verify", text.goal_verify(), "verify", cx))
+            })
+            .child(self.goal_action("goal-off", text.goal_stop(), "off", cx));
+
+        let metric = |label: &'static str, value: String, limit: Option<String>| {
+            div().flex().items_center().gap_1().child(label).child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_color(theme.fg)
+                    .child(match limit {
+                        Some(limit) => format!("{value}/{limit}"),
+                        None => value,
+                    }),
+            )
+        };
+        let metrics = div()
+            .flex()
+            .flex_wrap()
+            .gap_x_3()
+            .text_color(theme.muted)
+            .child(metric(
+                text.goal_elapsed(),
+                goal_time(goal.elapsed_ms()),
+                goal.time_limit_ms.map(goal_time),
+            ))
+            .child(metric(
+                text.settings_usage_tokens(),
+                goal.tokens.to_string(),
+                goal.token_limit.map(|limit| limit.to_string()),
+            ))
+            .child(metric(
+                text.settings_usage_est_cost(),
+                goal_cost(goal.cost_usd),
+                goal.cost_limit.map(goal_cost),
+            ))
+            .child(metric(text.goal_rounds(), goal.rounds.to_string(), None));
+
+        // Keep the controls reachable even for long objectives and verifier reports.
+        let details = div()
+            .id(SharedString::from(format!(
+                "goal-details:{}:{}",
+                chat.id, goal.start_index
+            )))
+            .max_h(px(96.0))
+            .overflow_y_scroll()
+            .text_size(px(12.0))
+            .text_color(theme.fg)
+            .when_some(goal.reason.as_deref(), |el, reason| {
+                el.child(
+                    div()
+                        .text_color(theme.accent_ink)
+                        .child(SharedString::from(text.goal_reason(reason))),
+                )
+            })
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(goal.objective.as_str())),
+            )
+            .when_some(goal.verifier.as_deref(), |el, model| {
+                el.child(
+                    div()
+                        .text_color(theme.muted)
+                        .child(text.goal_verifier(model)),
+                )
+            })
+            .children(goal.criteria.iter().map(|criterion| {
+                let checked = criterion.evidence.is_some();
+                div()
+                    .flex()
+                    .gap_1p5()
+                    .pt_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(if checked {
+                                theme.accent_ink
+                            } else {
+                                theme.muted
+                            })
+                            .child(if checked { "✓" } else { "○" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().child(SharedString::from(criterion.text.as_str())))
+                            .when_some(criterion.evidence.as_deref(), |el, evidence| {
+                                el.child(
+                                    div()
+                                        .text_color(theme.muted)
+                                        .child(text.goal_evidence(evidence)),
+                                )
+                            }),
+                    )
+            }));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .rounded(px(7.0))
+                .border(px(theme.border_width()))
+                .border_color(theme.hairline())
+                .bg(theme.skill_banner_bg())
+                .px_2p5()
+                .py_1p5()
+                .text_size(px(11.0))
+                .child(header)
+                .child(details)
+                .child(metrics),
+        )
+    }
+
     /// The enabled Send button and its orbit must share the same frame demand.
     pub(super) fn send_enabled(&self, cx: &App) -> bool {
-        self.can_submit()
+        (self.can_submit() || self.can_submit_goal_control(cx))
             && (!self.composer_input.read(cx).value.trim().is_empty()
                 || !self.pending_attachments.is_empty()
                 || self.editing_message_id.as_deref().is_some_and(|eid| {
@@ -570,7 +781,6 @@ impl UtterApp {
             0.0
         };
         let book_mode = self.is_book_mode();
-        let goal_mode = self.is_goal_mode();
         let book_readiness = self.book_readiness(cx);
         let books = book_readiness.books();
 
@@ -1362,117 +1572,7 @@ impl UtterApp {
                                         ),
                                 )
                             })
-                            // Active Skill Banner (`/goal`)
-                            .when(goal_mode, |el| {
-                                let hp_gx = self.hover_p("cmp:goal-exit", HOVER_ICON, cx);
-                                el.child(
-                                    div()
-                                        .relative()
-                                        .overflow_hidden()
-                                        .rounded(px(6.0))
-                                        .when(theme.contrast, |el| {
-                                            el.border(px(1.5))
-                                                .border_color(theme.accent_soft_border())
-                                        })
-                                        .bg(theme.skill_banner_bg())
-                                        .px_2p5()
-                                        .py_2()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(4.5))
-                                                .top(px(6.0))
-                                                .bottom(px(6.0))
-                                                .w(px(3.0))
-                                                .rounded_full()
-                                                .bg(theme.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .pl_1()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2p5()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .size(px(28.0))
-                                                        .flex_shrink_0()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(px(6.0))
-                                                        .when(theme.contrast, |el| {
-                                                            el.border(px(1.5))
-                                                                .border_color(theme.violet)
-                                                        })
-                                                        .bg(theme.accent)
-                                                        .child(Icon::Bolt.render(
-                                                            px(14.0),
-                                                            theme.on_accent,
-                                                            0.0,
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(theme.fg)
-                                                                .child(text.goal_mode_title()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_size(px(11.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(theme.muted)
-                                                                .child(text.goal_mode_subtitle()),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("goal-exit-btn")
-                                                .cursor_pointer()
-                                                .flex()
-                                                .size(px(24.0))
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(6.0))
-                                                .bg(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.surface_2,
-                                                    hp_gx,
-                                                ))
-                                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                    this.set_hover("cmp:goal-exit", *hovered, cx);
-                                                }))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.exit_goal_mode(cx);
-                                                    }),
-                                                )
-                                                .child(Icon::Close.render(
-                                                    px(13.0),
-                                                    hover_mix(theme.muted, theme.fg, hp_gx),
-                                                    hp_gx,
-                                                )),
-                                        ),
-                                )
-                            })
+                            .children(self.render_goal_dashboard(cx))
                             .children(
                                 self.render_attachment_progress("cmp:attachment-cancel", cx)
                                     .map(|progress| div().px_1p5().pt_1().child(progress)),
@@ -1702,7 +1802,7 @@ impl UtterApp {
                                                         )),
                                                 )
                                             })
-                                            .child(if self.streaming() {
+                                            .child(if self.streaming() && !can_send {
                                                 let stop_hp = self.hover_p("cmp:stop", HOVER_CONTROL, cx);
                                                 div()
                                                     .id("stop-btn")
@@ -1994,6 +2094,24 @@ impl UtterApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+fn goal_time(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        format!("{minutes:02}:{:02}", seconds % 60)
+    } else {
+        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
+    }
+}
+
+fn goal_cost(usd: f64) -> String {
+    if usd > 0.0 && usd < 0.01 {
+        crate::usage::format_cost_compact(usd)
+    } else {
+        format!("${usd:.2}")
     }
 }
 

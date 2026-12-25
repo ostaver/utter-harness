@@ -62,7 +62,7 @@ impl UtterApp {
         };
         let replace_id = overrides.replace_id;
 
-        let route = overrides
+        let mut route = overrides
             .route
             .unwrap_or_else(|| self.resolve_route(overrides.abliterated));
         let Route {
@@ -110,12 +110,18 @@ impl UtterApp {
             .cloned()
             .expect("chat pushed above");
         let book_mode = chat_snapshot.skill == Some(SkillId::Book);
+        let goal_active = chat_snapshot
+            .goal
+            .as_ref()
+            .is_some_and(crate::goal::Goal::active);
 
         let today = Utc::now().format("%Y-%m-%d").to_string();
         let mut system_prompt = compose_system_prompt(
             &self.settings.system_prompt,
             &self.env.default_system_prompt,
-            chat_snapshot.skill,
+            chat_snapshot
+                .skill
+                .filter(|s| *s != SkillId::Goal || goal_active),
             &today,
         );
 
@@ -215,7 +221,9 @@ impl UtterApp {
         let tool_choice = harness_tools.as_ref().map(|_| "auto".to_string());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(128);
         let (prefix_tx, mut prefix_rx) = tokio::sync::oneshot::channel();
-        let cache_key = self.settings.composer.predictions.then(|| chat_id.clone());
+        let cache_key =
+            (self.settings.composer.predictions && !goal_active).then(|| chat_id.clone());
+        let (input_tx, mut input_rx) = tokio::sync::oneshot::channel();
 
         rt.spawn(async move {
             // Progressive-disclosure skill metadata + on-demand context
@@ -258,7 +266,7 @@ impl UtterApp {
             }
 
             let mut effective_reasoning = reasoning_effort.clone();
-            let outgoing = if let Some(job) = turn_books {
+            let mut outgoing = if let Some(job) = turn_books {
                 let cancel_wait = cancel.clone();
                 let wait_cancel_idx = async move {
                     while !cancel_wait.load(Ordering::Relaxed) {
@@ -360,6 +368,26 @@ impl UtterApp {
                     replace_id.as_deref(),
                 )
             };
+            if let Some(goal) = chat_snapshot.goal.as_ref().filter(|g| g.active()) {
+                super::goals::add_context(goal, &mut outgoing);
+                let bytes = system_prompt.len()
+                    + outgoing
+                        .iter()
+                        .map(|m| {
+                            m.content.len()
+                                + m.images.len() * 4096
+                                + m.tool_calls
+                                    .iter()
+                                    .flatten()
+                                    .map(|c| c.function.arguments.len())
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+                    + harness_tools
+                        .as_ref()
+                        .map_or(0, |tools| serde_json::to_vec(tools).map_or(0, |v| v.len()));
+                let _ = input_tx.send(crate::compaction::estimate_tokens(bytes) as u64);
+            }
             // Release the pinned chat before the stream so later saves and deltas
             // are the only owners of the live conversation.
             drop(chat_snapshot);
@@ -422,6 +450,8 @@ impl UtterApp {
                                     }
                                 }
                                 StreamEvent::AuthRefreshed(auth) => {
+                                    route.api_key.clone_from(&auth.access_token);
+                                    route.chatgpt_auth = Some((*auth).clone());
                                     this.apply_refreshed_chatgpt_auth(*auth);
                                 }
                                 StreamEvent::Thinking(chunk) => {
@@ -543,14 +573,42 @@ impl UtterApp {
                                     }
                                     let mut success =
                                         !msg.error.unwrap_or(false) && msg.interruption.is_none();
-                                    let kick_tool_round =
-                                        success && tools_enabled && !calls.is_empty();
+                                    let mut budget_hit = false;
+                                    if let Some(goal) = chat.goal.as_mut().filter(|g| g.active()) {
+                                        let output = (approx_toks.ceil() as u64)
+                                            + calls
+                                                .iter()
+                                                .map(|c| {
+                                                    crate::compaction::estimate_tokens(
+                                                        c.arguments.len(),
+                                                    )
+                                                        as u64
+                                                })
+                                                .sum::<u64>();
+                                        super::goals::charge(
+                                            goal,
+                                            msg.model.as_deref().unwrap_or(&route.model),
+                                            msg.usage.as_ref(),
+                                            input_rx.try_recv().unwrap_or_default(),
+                                            output,
+                                        );
+                                        budget_hit = goal.exhausted();
+                                    }
+                                    let kick_tool_round = success
+                                        && !budget_hit
+                                        && tools_enabled
+                                        && !calls.is_empty();
                                     if !kick_tool_round {
                                         msg.work_ms =
                                             work_started.map(|at| at.elapsed().as_millis() as u64);
                                     }
                                     if kick_tool_round {
                                         msg.tool_calls = Some(std::mem::take(&mut calls));
+                                    } else if budget_hit && !calls.is_empty() {
+                                        // Never commit unexecuted tool calls to provider history.
+                                        if msg.content.is_empty() {
+                                            chat.messages.pop();
+                                        }
                                     } else if success && msg.content.trim().is_empty() {
                                         let notice = Notice::NoResponse;
                                         msg.content = notice.render(Language::English).into_owned();
@@ -577,7 +635,26 @@ impl UtterApp {
                                             this.show_toast(reason, None, cx);
                                         }
                                         this.generations.remove(&chat_id);
-                                        if success && this.active_id.as_deref() == Some(&chat_id) {
+                                        if goal_active {
+                                            if budget_hit || !success {
+                                                this.pause_active_goal(
+                                                    &chat_id,
+                                                    if budget_hit {
+                                                        Language::English.goal_limit()
+                                                    } else {
+                                                        Language::English.goal_failed()
+                                                    },
+                                                );
+                                            } else {
+                                                this.review_goal(
+                                                    chat_id.clone(),
+                                                    route.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        } else if success
+                                            && this.active_id.as_deref() == Some(&chat_id)
+                                        {
                                             this.done_pill_state = Some((
                                                 assistant_id.clone(),
                                                 Instant::now(),
