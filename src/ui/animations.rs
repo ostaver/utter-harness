@@ -1550,7 +1550,7 @@ impl ReplyReveal {
             blocks: if prefix.is_empty() {
                 0
             } else {
-                super::markdown::markdown_blocks(message, prefix).len()
+                super::markdown::markdown_blocks_streaming(message, prefix).len()
             },
             starts: Default::default(),
             now: Instant::now(),
@@ -1593,7 +1593,9 @@ impl ReplyReveal {
             self.visible = end;
             // Keep a single Markdown document: lists, fences and references may
             // span several blank lines. Only new top-level blocks get an entrance.
-            let count = super::markdown::markdown_blocks(&self.message, &content[..end]).len();
+            let count =
+                super::markdown::markdown_blocks_for(&self.message, &content[..end], streaming)
+                    .len();
             let step = Duration::from_secs_f32(self.mode.travel(0.145, 0.075));
             let latest = now + step * 5;
             for index in self.blocks..count {

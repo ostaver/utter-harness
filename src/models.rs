@@ -254,6 +254,48 @@ fn deserialize_compaction<'de, D: Deserializer<'de>>(
         .filter(|state| !state.summary.trim().is_empty()))
 }
 
+/// Compact per-request usage record retained in memory for unloaded conversations.
+#[derive(Debug, Clone, Copy)]
+pub struct ActivityUsageEvent {
+    pub ts_ms: i64,
+    pub tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Lightweight usage rollup retained in memory while a closed conversation's
+/// full messages and attachments remain on disk.
+#[derive(Debug, Clone, Default)]
+pub struct UnloadedConversationMeta {
+    pub reported_tokens: Option<u64>,
+    pub activity_events: Vec<ActivityUsageEvent>,
+}
+
+impl UnloadedConversationMeta {
+    pub fn from_conversation(conv: &Conversation) -> Self {
+        let reported_tokens = conv.session_usage().reported_tokens;
+        let activity_events = crate::usage::collect_activity_events_from_messages(
+            conv.created_at,
+            conv.updated_at,
+            conv.messages.iter().map(|m| {
+                (
+                    m.role,
+                    m.error.unwrap_or(false),
+                    m.created_at,
+                    m.model.as_deref(),
+                    m.usage.as_ref(),
+                )
+            }),
+            conv.prediction_usage
+                .iter()
+                .map(|p| (p.model.as_str(), p.usage.as_ref())),
+        );
+        Self {
+            reported_tokens,
+            activity_events,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
@@ -278,6 +320,30 @@ pub struct Conversation {
     pub compaction: Option<CompactionState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prediction_usage: Vec<crate::prediction_usage::PredictionUsage>,
+    #[serde(skip)]
+    pub unloaded_meta: Option<Arc<UnloadedConversationMeta>>,
+}
+
+impl Conversation {
+    pub fn is_unloaded(&self) -> bool {
+        self.unloaded_meta.is_some()
+    }
+
+    pub fn to_unloaded_stub(&self) -> Self {
+        let meta = UnloadedConversationMeta::from_conversation(self);
+        Self {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            messages: Vec::new(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            skill: self.skill,
+            goal: None,
+            compaction: None,
+            prediction_usage: Vec::new(),
+            unloaded_meta: Some(Arc::new(meta)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1174,6 +1240,7 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            unloaded_meta: None,
         }
     }
 

@@ -947,9 +947,16 @@ pub fn search_settings(text: Language, query: &str) -> Vec<SettingsSearchEntry> 
 
 fn folder_display_name(raw: &str) -> String {
     let trimmed = raw.trim_end_matches(['/', '\\']);
-    std::path::Path::new(trimmed)
-        .file_name()
-        .and_then(|s| s.to_str())
+    if trimmed.is_empty()
+        || (trimmed.len() == 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return raw.to_string();
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(raw)
         .to_string()
@@ -6409,6 +6416,8 @@ mod settings_ui {
         );
         assert_eq!(folder_display_name("/home/dev/project/"), "project");
         assert_eq!(folder_display_name("workspace"), "workspace");
+        assert_eq!(folder_display_name("/"), "/");
+        assert_eq!(folder_display_name("C:\\"), "C:\\");
     }
 
     #[test]

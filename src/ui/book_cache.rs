@@ -262,9 +262,7 @@ mod tests {
     }
 
     fn poll(job: &BookJob) -> Poll<Option<Books>> {
-        Box::pin(job.wait())
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
+        std::pin::pin!(job.wait()).poll(&mut Context::from_waker(Waker::noop()))
     }
 
     #[test]

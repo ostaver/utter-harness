@@ -1,11 +1,14 @@
 use crate::app_text::Language;
-use crate::models::{Conversation, ExportBundle, PersistedState, Role, Settings};
+use crate::models::{
+    Conversation, ExportBundle, PersistedState, Role, Settings, SkillId, UnloadedConversationMeta,
+    Usage,
+};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -323,6 +326,243 @@ pub fn window_bounds_path() -> PathBuf {
 /// Standard MCP server configuration file (`mcp.json`) inside the active profile.
 pub fn mcp_config_path() -> PathBuf {
     data_dir().join("mcp.json")
+}
+
+fn open_json_reader(path: &Path) -> io::Result<BufReader<fs::File>> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let first = reader.fill_buf()?;
+    if first.starts_with(b"\xef\xbb\xbf") {
+        reader.consume(3);
+    }
+    Ok(reader)
+}
+
+/// Reads a full conversation from disk via buffered streaming JSON and clears
+/// any stale `tool_info.running` flags left behind by a prior crash.
+fn read_full_conversation_file(path: &Path) -> Result<(Conversation, bool)> {
+    let mut reader = open_json_reader(path).with_context(|| format!("open {}", path.display()))?;
+    let mut conv: Conversation = serde_json::from_reader(&mut reader)
+        .with_context(|| format!("parse {}", path.display()))?;
+    anyhow::ensure!(!conv.id.trim().is_empty(), "blank conversation id");
+    let mut repaired_running = false;
+    for m in &mut conv.messages {
+        if let Some(info) = m.tool_info.as_mut()
+            && info.running
+        {
+            info.running = false;
+            repaired_running = true;
+        }
+    }
+    Ok((conv, repaired_running))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageSummaryRaw {
+    role: Role,
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    error: Option<bool>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PredictionUsageSummaryRaw {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+/// Streaming metadata-only projection: skips message bodies, thinking,
+/// attachments, tool payloads, diffs, compaction summaries, and goals.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationSummaryRaw {
+    id: String,
+    title: String,
+    #[serde(default)]
+    messages: Vec<MessageSummaryRaw>,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(default)]
+    skill: Option<SkillId>,
+    #[serde(default)]
+    prediction_usage: Vec<PredictionUsageSummaryRaw>,
+}
+
+impl ConversationSummaryRaw {
+    fn into_stub(self) -> Conversation {
+        let mut reported_tokens: Option<u64> = None;
+        let mut add_reported = |usage: Option<&Usage>| {
+            if let Some(u) = usage
+                && let Some(tokens) = crate::prediction_usage::reported_tokens(u)
+            {
+                reported_tokens = Some(reported_tokens.unwrap_or(0).saturating_add(tokens));
+            }
+        };
+        for m in &self.messages {
+            add_reported(m.usage.as_ref());
+        }
+        for p in &self.prediction_usage {
+            add_reported(p.usage.as_ref());
+        }
+        let activity_events = crate::usage::collect_activity_events_from_messages(
+            self.created_at,
+            self.updated_at,
+            self.messages.iter().map(|m| {
+                (
+                    m.role,
+                    m.error.unwrap_or(false),
+                    m.created_at,
+                    m.model.as_deref(),
+                    m.usage.as_ref(),
+                )
+            }),
+            self.prediction_usage
+                .iter()
+                .map(|p| (p.model.as_str(), p.usage.as_ref())),
+        );
+        Conversation {
+            id: self.id,
+            title: self.title,
+            messages: Vec::new(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            skill: self.skill,
+            goal: None,
+            compaction: None,
+            prediction_usage: Vec::new(),
+            unloaded_meta: Some(Arc::new(UnloadedConversationMeta {
+                reported_tokens,
+                activity_events,
+            })),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchAttachmentRaw {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchToolInfoRaw {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    args: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchMessageRaw {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    attachments: Vec<SearchAttachmentRaw>,
+    #[serde(default)]
+    tool_info: Option<SearchToolInfoRaw>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchConversationRaw {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    messages: Vec<SearchMessageRaw>,
+}
+
+/// Checks whether a persisted conversation matches `matches_text` across the
+/// same fields as `ChatQuery::matches` (title, message content, thinking,
+/// attachment names, tool name/args/summary) while skipping attachment bodies
+/// and diffs during JSON deserialization.
+pub fn conversation_text_matches_on_disk(id: &str, matches_text: impl Fn(&str) -> bool) -> bool {
+    if id.trim().is_empty() {
+        return false;
+    }
+    let path = conversations_dir().join(format!("{}.json", sanitize_chat_id(id)));
+    let Ok(mut reader) = open_json_reader(&path) else {
+        return false;
+    };
+    let Ok(conv) = serde_json::from_reader::<_, SearchConversationRaw>(&mut reader) else {
+        return false;
+    };
+    matches_text(&conv.title)
+        || conv.messages.iter().any(|m| {
+            matches_text(&m.content)
+                || m.thinking.as_deref().is_some_and(&matches_text)
+                || m.attachments.iter().any(|f| matches_text(&f.name))
+                || m.tool_info.as_ref().is_some_and(|i| {
+                    matches_text(&i.name)
+                        || matches_text(&i.args)
+                        || i.summary.as_deref().is_some_and(&matches_text)
+                })
+        })
+}
+
+/// Loads the full body and attachments of a conversation from its canonical
+/// file on demand, seeding `SAVED_CHATS` when no stale flags were repaired.
+pub fn load_conversation(id: &str) -> Result<Arc<Conversation>> {
+    anyhow::ensure!(!id.trim().is_empty(), "blank conversation id");
+    let _access = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = conversations_dir().join(format!("{}.json", sanitize_chat_id(id)));
+    let (conv, repaired_running) = read_full_conversation_file(&path)?;
+    anyhow::ensure!(
+        conv.id == id,
+        "conversation id mismatch in {}",
+        path.display()
+    );
+    let arc = Arc::new(conv);
+    let mut saved = SAVED_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    if repaired_running {
+        saved.remove(id);
+    } else {
+        saved.insert(id.to_owned(), Arc::downgrade(&arc));
+    }
+    Ok(arc)
+}
+
+/// Replaces a saved in-memory conversation with a lightweight metadata stub if
+/// and only if no save is pending/failed and the exact `Arc` pointer matches
+/// the canonical file on disk.
+pub fn unload_if_saved(conv: &Arc<Conversation>) -> Option<Arc<Conversation>> {
+    if conv.is_unloaded() {
+        return None;
+    }
+    if SAVE_GEN.load(Ordering::SeqCst) != LAST_WRITTEN_GEN.load(Ordering::SeqCst) {
+        return None;
+    }
+    let _access = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if SAVE_GEN.load(Ordering::SeqCst) != LAST_WRITTEN_GEN.load(Ordering::SeqCst) {
+        return None;
+    }
+    let path = conversations_dir().join(format!("{}.json", sanitize_chat_id(&conv.id)));
+    let mut saved = SAVED_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let matches_disk = saved
+        .get(&conv.id)
+        .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(conv)))
+        && path.is_file();
+    if !matches_disk {
+        return None;
+    }
+    let stub = Arc::new(conv.to_unloaded_stub());
+    saved.insert(conv.id.clone(), Arc::downgrade(&stub));
+    Some(stub)
 }
 
 pub(crate) fn sanitize_chat_id(id: &str) -> String {
@@ -752,47 +992,34 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(|s| s.to_string());
-            match fs::read_to_string(&p) {
-                Ok(raw) => {
-                    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-                    match serde_json::from_str::<Conversation>(clean) {
-                        Ok(mut conv) if !conv.id.trim().is_empty() => {
-                            // Clear any stale `running: true` tool cards left by a prior crash.
-                            for m in &mut conv.messages {
-                                if let Some(info) = m.tool_info.as_mut()
-                                    && info.running
-                                {
-                                    info.running = false;
-                                }
-                            }
-                            let duplicate = by_id.contains_key(&conv.id);
+            match open_json_reader(&p) {
+                Ok(mut reader) => {
+                    match serde_json::from_reader::<_, ConversationSummaryRaw>(&mut reader) {
+                        Ok(raw) if !raw.id.trim().is_empty() => {
+                            let duplicate = by_id.contains_key(&raw.id);
                             if duplicate {
-                                duplicate_ids.insert(conv.id.clone());
+                                duplicate_ids.insert(raw.id.clone());
                             }
                             if let Some(name) = fname.clone() {
-                                file_ids.insert(name, conv.id.clone());
+                                file_ids.insert(name, raw.id.clone());
                             }
                             let replace = by_id
-                                .get(&conv.id)
-                                .is_none_or(|prev| conv.updated_at >= prev.updated_at);
+                                .get(&raw.id)
+                                .is_none_or(|prev| raw.updated_at >= prev.updated_at);
                             if replace {
                                 if let Some(name) = fname.clone() {
                                     managed.insert(name.clone());
-                                    winner_files.insert(conv.id.clone(), name);
+                                    winner_files.insert(raw.id.clone(), name);
                                 }
-                                let conv = Arc::new(conv);
+                                let conv = Arc::new(raw.into_stub());
                                 // A previous duplicate may have seeded this
                                 // weak ref; never leave it pointing at a file
                                 // that is about to be quarantined.
                                 saved.remove(&conv.id);
-                                if p == conv_dir
-                                    .join(format!("{}.json", sanitize_chat_id(&conv.id)))
-                                {
-                                    saved.insert(conv.id.clone(), Arc::downgrade(&conv));
-                                }
                                 by_id.insert(conv.id.clone(), conv);
                             }
                         }
+                        Err(err) if err.is_io() => unreadable = true,
                         _ => {
                             corrupt_chats += 1;
                             if backup_corrupt_file(&p).is_some()
@@ -816,6 +1043,37 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
                 if quarantine_conversation_file(&conv_dir.join(name)).is_none() {
                     unreadable = true;
                 }
+            }
+        }
+
+        // Eagerly load the active conversation and any non-canonical winning
+        // files; keep closed canonical conversations as lightweight stubs.
+        let active_id = state.active_id.as_deref();
+        for (id, conv) in &mut by_id {
+            if !conv.is_unloaded() {
+                continue;
+            }
+            let Some(fname) = winner_files.get(id) else {
+                continue;
+            };
+            let winner_path = conv_dir.join(fname);
+            let canonical = conv_dir.join(format!("{}.json", sanitize_chat_id(id)));
+            let is_canonical = winner_path == canonical;
+            if active_id == Some(id.as_str()) || !is_canonical {
+                match read_full_conversation_file(&winner_path) {
+                    Ok((full, repaired_running)) => {
+                        let full = Arc::new(full);
+                        if is_canonical && !repaired_running {
+                            saved.insert(id.clone(), Arc::downgrade(&full));
+                        } else {
+                            saved.remove(id);
+                        }
+                        *conv = full;
+                    }
+                    Err(_) => unreadable = true,
+                }
+            } else {
+                saved.insert(id.clone(), Arc::downgrade(conv));
             }
         }
     }
@@ -1066,7 +1324,22 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
                     next_managed.contains(&fname) || !path.try_exists()?,
                     "unmanaged conversation file"
                 );
-                transaction.write(&path, &serde_json::to_vec_pretty(conv)?)?;
+                if conv.is_unloaded() {
+                    // Fail closed: never overwrite a full conversation file with an unloaded stub.
+                    anyhow::ensure!(path.try_exists()?, "missing file for unloaded conversation");
+                    let (mut full, _) = read_full_conversation_file(&path)?;
+                    anyhow::ensure!(
+                        full.id == conv.id,
+                        "conversation id mismatch in {}",
+                        path.display()
+                    );
+                    full.title = conv.title.clone();
+                    full.updated_at = conv.updated_at;
+                    full.skill = conv.skill;
+                    transaction.write(&path, &serde_json::to_vec_pretty(&full)?)?;
+                } else {
+                    transaction.write(&path, &serde_json::to_vec_pretty(conv)?)?;
+                }
                 next_managed.insert(fname);
                 next_saved.insert(conv.id.clone(), Arc::downgrade(conv));
             }
@@ -1267,6 +1540,35 @@ pub(crate) fn export_all_json(path: &Path, conversations: &[Arc<Conversation>]) 
     })
 }
 
+struct BundleConversations<'a>(&'a [Arc<Conversation>]);
+
+impl Serialize for BundleConversations<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeSeq};
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        let conv_dir = conversations_dir();
+        for conv in self.0 {
+            if conv.is_unloaded() {
+                let path = conv_dir.join(format!("{}.json", sanitize_chat_id(&conv.id)));
+                let (full, _) = read_full_conversation_file(&path).map_err(S::Error::custom)?;
+                if full.id != conv.id {
+                    return Err(S::Error::custom(format!(
+                        "conversation id mismatch in {}",
+                        path.display()
+                    )));
+                }
+                seq.serialize_element(&full)?;
+            } else {
+                seq.serialize_element(conv.as_ref())?;
+            }
+        }
+        seq.end()
+    }
+}
+
 fn write_bundle(
     file: &mut fs::File,
     conversations: &[Arc<Conversation>],
@@ -1277,12 +1579,12 @@ fn write_bundle(
     struct Export<'a> {
         version: u32,
         exported_at: String,
-        conversations: &'a [Arc<Conversation>],
+        conversations: BundleConversations<'a>,
     }
     let bundle = Export {
         version: 1,
         exported_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        conversations,
+        conversations: BundleConversations(conversations),
     };
     let mut writer = BufWriter::new(ExportWriter {
         writer: file,
@@ -1556,6 +1858,7 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            unloaded_meta: None,
         })
     }
 
@@ -2206,5 +2509,242 @@ mod tests {
             upgraded.settings.provider_mode,
             Some(crate::models::ProviderMode::ApiKey)
         );
+    }
+
+    #[test]
+    fn lazy_load_preserves_usage_search_export_and_unsaved_guard() {
+        const CHILD: &str = "UTTER_STORAGE_LAZY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("utter-lazy-{}", uuid::Uuid::new_v4()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::lazy_load_preserves_usage_search_export_and_unsaved_guard",
+                    "--nocapture",
+                ])
+                .env_remove("API_KEY")
+                .env_remove("ABL_API_KEY")
+                .env_remove("SUBQ_API_KEY")
+                .env_remove("TAVILY_API_KEY")
+                .env("UTTER_STATE_DIR", &dir)
+                .env("UTTER_ENV_FILE", dir.join("missing.env"))
+                .env(CHILD, &dir)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let _lock = lock_profile(&dir).unwrap();
+        let now_ms = 1_798_000_000_000i64;
+        let today = chrono::Utc::now().date_naive();
+        let ts_ms = today
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        let mk_msg = |id: &str,
+                      role: Role,
+                      content: &str,
+                      thinking: Option<&str>,
+                      attach: Option<&str>,
+                      total_tokens: Option<u64>| {
+            crate::models::Message {
+                id: id.into(),
+                role,
+                content: content.into(),
+                created_at: Some(ts_ms),
+                error: None,
+                interruption: None,
+                notice: None,
+                thinking: thinking.map(str::to_owned),
+                thought_ms: None,
+                work_ms: None,
+                model: Some("luna-6".into()),
+                usage: total_tokens.map(|t| Usage {
+                    prompt_tokens: Some(t),
+                    cached_tokens: Some(t / 2),
+                    completion_tokens: Some(0),
+                    total_tokens: Some(t),
+                    completion_tokens_details: None,
+                }),
+                tokens_per_second: None,
+                attachments: attach
+                    .map(|name| {
+                        vec![crate::models::AttachmentFile {
+                            id: format!("att-{id}"),
+                            name: name.into(),
+                            kind: "TXT".into(),
+                            size: 64_000,
+                            chars: 64_000,
+                            text: Arc::from("x".repeat(64_000)),
+                            truncated: None,
+                            book_meta: None,
+                            error: None,
+                        }]
+                    })
+                    .unwrap_or_default(),
+                suggestion: None,
+                tool_calls: None,
+                tool_call_id: None,
+                tool_info: None,
+            }
+        };
+
+        let active = Arc::new(Conversation {
+            id: "active".into(),
+            title: "Active".into(),
+            messages: vec![mk_msg(
+                "a1",
+                Role::Assistant,
+                "active body",
+                None,
+                None,
+                Some(100),
+            )],
+            created_at: ts_ms,
+            updated_at: ts_ms,
+            skill: None,
+            compaction: None,
+            goal: None,
+            prediction_usage: Vec::new(),
+            unloaded_meta: None,
+        });
+        let closed = Arc::new(Conversation {
+            id: "closed".into(),
+            title: "Closed".into(),
+            messages: vec![
+                mk_msg(
+                    "c1",
+                    Role::User,
+                    "needle in body",
+                    None,
+                    Some("notes-alpha.txt"),
+                    None,
+                ),
+                mk_msg(
+                    "c2",
+                    Role::Assistant,
+                    "reply text",
+                    Some("secret thought"),
+                    None,
+                    Some(250),
+                ),
+            ],
+            created_at: ts_ms,
+            updated_at: ts_ms,
+            skill: None,
+            compaction: None,
+            goal: None,
+            prediction_usage: Vec::new(),
+            unloaded_meta: None,
+        });
+
+        let expected_activity = crate::usage::build_activity_summary_at(
+            &[active.clone(), closed.clone()],
+            today,
+            now_ms,
+        );
+        let state = PersistedState {
+            conversations: vec![active, closed],
+            active_id: Some("active".into()),
+            ..Default::default()
+        };
+        save_state_now(&state).unwrap();
+
+        let (mut loaded, warning) = load_state_with_warning();
+        assert!(warning.is_none(), "{warning:?}");
+        let loaded_active = loaded
+            .conversations
+            .iter()
+            .find(|c| c.id == "active")
+            .unwrap();
+        let loaded_closed = loaded
+            .conversations
+            .iter()
+            .find(|c| c.id == "closed")
+            .unwrap();
+        assert!(!loaded_active.is_unloaded());
+        assert_eq!(loaded_active.messages.len(), 1);
+        assert!(loaded_closed.is_unloaded());
+        assert!(loaded_closed.messages.is_empty());
+        assert_eq!(loaded_closed.session_usage().reported_tokens, Some(250));
+
+        let lazy_activity =
+            crate::usage::build_activity_summary_at(&loaded.conversations, today, now_ms);
+        assert_eq!(
+            lazy_activity.total_requests,
+            expected_activity.total_requests
+        );
+        assert_eq!(lazy_activity.total_tokens, expected_activity.total_tokens);
+        assert!(
+            (lazy_activity.estimated_cost_usd - expected_activity.estimated_cost_usd).abs() < 1e-9
+        );
+
+        // Disk search inspects content, thinking, and attachment names without loading bodies.
+        assert!(conversation_text_matches_on_disk("closed", |t| {
+            t.contains("needle in body")
+        }));
+        assert!(conversation_text_matches_on_disk("closed", |t| {
+            t.contains("secret thought")
+        }));
+        assert!(conversation_text_matches_on_disk("closed", |t| {
+            t.contains("notes-alpha.txt")
+        }));
+        assert!(!conversation_text_matches_on_disk("closed", |t| {
+            t.contains("xxxxxxxx")
+        }));
+
+        // Exports and pre-import backups stream unloaded conversations in full.
+        let export_path = dir.join("export.json");
+        export_all_json(&export_path, &loaded.conversations).unwrap();
+        let exported = read_import_json(&export_path).unwrap();
+        let exported_closed = exported.iter().find(|c| c.title == "Closed").unwrap();
+        assert_eq!(exported_closed.messages.len(), 2);
+        assert_eq!(exported_closed.messages[0].attachments.len(), 1);
+
+        // Saving a metadata edit on an unloaded stub preserves all messages & attachments.
+        let closed_pos = loaded
+            .conversations
+            .iter()
+            .position(|c| c.id == "closed")
+            .unwrap();
+        Arc::make_mut(&mut loaded.conversations[closed_pos]).title = "Renamed Closed".into();
+        save_state_now(&loaded).unwrap();
+
+        let full_closed = load_conversation("closed").unwrap();
+        assert!(!full_closed.is_unloaded());
+        assert_eq!(full_closed.title, "Renamed Closed");
+        assert_eq!(full_closed.messages.len(), 2);
+        assert_eq!(full_closed.messages[0].attachments.len(), 1);
+
+        // Unloading succeeds only when the exact Arc matches disk and no edits are unsaved.
+        let stub = unload_if_saved(&full_closed).unwrap();
+        assert!(stub.is_unloaded());
+        assert!(stub.messages.is_empty());
+        assert_eq!(stub.session_usage().reported_tokens, Some(250));
+
+        let mut dirty = full_closed;
+        Arc::make_mut(&mut dirty).title = "Unsaved Edit".into();
+        assert!(unload_if_saved(&dirty).is_none());
+
+        let dirty_state = PersistedState {
+            conversations: vec![
+                loaded
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == "active")
+                    .unwrap()
+                    .clone(),
+                dirty.clone(),
+            ],
+            active_id: Some("active".into()),
+            ..Default::default()
+        };
+        save_state_now(&dirty_state).unwrap();
+        assert!(unload_if_saved(&dirty).is_some());
     }
 }

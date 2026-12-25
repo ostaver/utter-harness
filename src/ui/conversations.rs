@@ -58,6 +58,8 @@ impl UtterApp {
             cache.clear_current();
         }
         self.empty_opened_at = Instant::now();
+        self.trim_markdown_cache();
+        self.unload_inactive_chats();
         self.persist();
         cx.notify();
     }
@@ -102,6 +104,8 @@ impl UtterApp {
                 }
             }
         }
+        self.trim_markdown_cache();
+        self.unload_inactive_chats();
         self.persist();
         cx.notify();
     }
@@ -136,8 +140,10 @@ impl UtterApp {
         if self.active_id.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.ensure_chat_loaded(&id, cx);
         self.reset_chat_motion();
         self.active_id = Some(id.clone());
+        self.record_recent_chat(&id);
         self.restore_prediction();
         if self
             .active_chat()
@@ -164,12 +170,18 @@ impl UtterApp {
         self.thread_find_query.clear();
         self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
         self.messages_scroll.set_follow_mode(FollowMode::Tail);
+        self.trim_markdown_cache();
+        self.unload_inactive_chats();
         self.persist();
         cx.notify();
     }
 
     pub fn delete_chat(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(pos) = self.chats.iter().position(|c| c.id == id) {
+            if self.chats[pos].is_unloaded() {
+                // Load before removal so UndoDelete holds the full conversation body.
+                self.ensure_chat_loaded_sync(id);
+            }
             let deleting_active = self.active_id.as_deref() == Some(id);
             self.cancel_run(id);
             if self.renaming_chat_id.as_deref() == Some(id) {
@@ -177,7 +189,11 @@ impl UtterApp {
             }
             let removed = self.chats.remove(pos);
             self.chats_rev += 1;
+            self.recent_chats.retain(|cid| cid != id);
             self.expanded_compaction.remove(&removed.id);
+            super::markdown::evict_markdown_messages(
+                removed.messages.iter().map(|m| m.id.as_str()),
+            );
             for m in &removed.messages {
                 self.expanded_thinking.remove(&m.id);
                 self.expanded_tools.remove(&m.id);
@@ -208,6 +224,10 @@ impl UtterApp {
                     })
                     .or_else(|| self.chats.first().map(|c| c.id.clone()));
                 self.active_id = neighbor;
+                if let Some(a) = &self.active_id.clone() {
+                    self.ensure_chat_loaded(a, cx);
+                    self.record_recent_chat(a);
+                }
                 self.restore_prediction();
                 if let Some(a) = &self.active_id
                     && !self.open_tabs.iter().any(|t| t == a)
@@ -222,6 +242,7 @@ impl UtterApp {
                 }
                 self.messages_scroll.set_follow_mode(FollowMode::Tail);
             }
+            self.trim_markdown_cache();
             self.persist();
             let text = self.settings.language;
             let msg = text.toast_deleted(&removed.title);
@@ -244,6 +265,7 @@ impl UtterApp {
         self.chats.insert(idx, chat);
         self.chats_rev += 1;
         self.active_id = Some(id.clone());
+        self.record_recent_chat(&id);
         self.restore_prediction();
         // Undo re-opens the restored chat as a tab.
         if !self.open_tabs.contains(&id) {
@@ -260,6 +282,7 @@ impl UtterApp {
         self.thread_find_query.clear();
         self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
         self.messages_scroll.set_follow_mode(FollowMode::Tail);
+        self.trim_markdown_cache();
         self.persist();
         cx.notify();
     }

@@ -1290,17 +1290,24 @@ impl ChatQuery {
     }
 
     pub fn matches(&self, chat: &Conversation) -> bool {
-        self.is_match(&chat.title)
-            || chat.messages.iter().any(|m| {
-                self.is_match(&m.content)
-                    || m.thinking.as_deref().is_some_and(|t| self.is_match(t))
-                    || m.attachments.iter().any(|f| self.is_match(&f.name))
-                    || m.tool_info.as_ref().is_some_and(|i| {
-                        self.is_match(&i.name)
-                            || self.is_match(&i.args)
-                            || i.summary.as_deref().is_some_and(|s| self.is_match(s))
-                    })
-            })
+        if self.is_match(&chat.title) {
+            return true;
+        }
+        if chat.is_unloaded() {
+            return crate::storage::conversation_text_matches_on_disk(&chat.id, |t| {
+                self.is_match(t)
+            });
+        }
+        chat.messages.iter().any(|m| {
+            self.is_match(&m.content)
+                || m.thinking.as_deref().is_some_and(|t| self.is_match(t))
+                || m.attachments.iter().any(|f| self.is_match(&f.name))
+                || m.tool_info.as_ref().is_some_and(|i| {
+                    self.is_match(&i.name)
+                        || self.is_match(&i.args)
+                        || i.summary.as_deref().is_some_and(|s| self.is_match(s))
+                })
+        })
     }
 }
 
@@ -1375,6 +1382,7 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            unloaded_meta: None,
         }
     }
 

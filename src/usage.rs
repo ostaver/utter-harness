@@ -3,7 +3,7 @@
 
 use crate::api::{MAX_RESPONSE_BODY_BYTES, read_body_capped};
 use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, base64url_decode, refresh_tokens};
-use crate::models::{Conversation, Role, Usage};
+use crate::models::{ActivityUsageEvent, Conversation, Role, Usage};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use reqwest::header::HeaderMap;
 use serde_json::Value;
@@ -592,13 +592,67 @@ fn timestamp_ms_to_local_date(ts_ms: i64) -> Option<NaiveDate> {
         })
 }
 
-fn usage_total_tokens(usage: &Usage) -> u64 {
+pub(crate) fn usage_total_tokens(usage: &Usage) -> u64 {
     usage.total_tokens.unwrap_or_else(|| {
         usage
             .prompt_tokens
             .unwrap_or(0)
             .saturating_add(usage.completion_tokens.unwrap_or(0))
     })
+}
+
+/// Computes activity heatmap events identically for loaded conversations,
+/// unloaded stubs, and streaming disk metadata summaries.
+pub(crate) fn collect_activity_events_from_messages<'a>(
+    created_at: i64,
+    updated_at: i64,
+    messages: impl IntoIterator<Item = (Role, bool, Option<i64>, Option<&'a str>, Option<&'a Usage>)>,
+    predictions: impl IntoIterator<Item = (&'a str, Option<&'a Usage>)>,
+) -> Vec<ActivityUsageEvent> {
+    let assistants: Vec<(Option<i64>, Option<&'a str>, Option<&'a Usage>)> = messages
+        .into_iter()
+        .filter_map(|(role, is_error, msg_ts, model, usage)| {
+            (role == Role::Assistant && !is_error).then_some((msg_ts, model, usage))
+        })
+        .collect();
+    let n_assistant = assistants.len();
+    let span_start = created_at.min(updated_at);
+    let span_end = created_at.max(updated_at);
+    let mut events = Vec::with_capacity(n_assistant);
+
+    for (rank, (msg_ts, model, usage)) in assistants.into_iter().enumerate() {
+        let ts_ms = msg_ts.unwrap_or_else(|| {
+            if n_assistant <= 1 || span_end <= span_start {
+                span_end
+            } else {
+                let frac = rank as f64 / (n_assistant - 1) as f64;
+                span_start + ((span_end - span_start) as f64 * frac).round() as i64
+            }
+        });
+        let (tokens, cost_usd) = match usage {
+            Some(u) => (usage_total_tokens(u), estimate_usage_cost_usd(model, u)),
+            None => (0, 0.0),
+        };
+        events.push(ActivityUsageEvent {
+            ts_ms,
+            tokens,
+            cost_usd,
+        });
+    }
+
+    for (raw_model, usage) in predictions {
+        let Some(u) = usage else {
+            continue;
+        };
+        let model = (!raw_model.trim().is_empty()).then_some(raw_model);
+        events.push(ActivityUsageEvent {
+            ts_ms: updated_at,
+            tokens: usage_total_tokens(u),
+            cost_usd: estimate_usage_cost_usd(model, u),
+        });
+    }
+
+    events
 }
 
 /// Aggregate local conversations into a Monday-aligned 53-week activity heatmap
@@ -657,56 +711,33 @@ pub fn build_activity_summary_at(
     };
 
     for chat in chats {
-        let assistant_indices: Vec<usize> = chat
-            .messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.role == Role::Assistant && !m.error.unwrap_or(false))
-            .map(|(i, _)| i)
-            .collect();
-        let n_assistant = assistant_indices.len();
-        let span_start = chat.created_at.min(chat.updated_at);
-        let span_end = chat.created_at.max(chat.updated_at);
-
-        for (rank, &idx) in assistant_indices.iter().enumerate() {
-            let msg = &chat.messages[idx];
-            let ts = msg.created_at.unwrap_or_else(|| {
-                if n_assistant <= 1 || span_end <= span_start {
-                    span_end
-                } else {
-                    let frac = rank as f64 / (n_assistant - 1) as f64;
-                    span_start + ((span_end - span_start) as f64 * frac).round() as i64
+        if let Some(meta) = &chat.unloaded_meta {
+            for ev in &meta.activity_events {
+                if let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) {
+                    record(ev.ts_ms, date, 1, ev.tokens, ev.cost_usd);
                 }
-            });
-            let Some(date) = timestamp_ms_to_local_date(ts) else {
-                continue;
-            };
-            let (tokens, cost) = match &msg.usage {
-                Some(u) => (
-                    usage_total_tokens(u),
-                    estimate_usage_cost_usd(msg.model.as_deref(), u),
-                ),
-                None => (0, 0.0),
-            };
-            record(ts, date, 1, tokens, cost);
+            }
+            continue;
         }
-
-        // Include side-turn prediction usage on the conversation's update date.
-        if !chat.prediction_usage.is_empty()
-            && let Some(date) = timestamp_ms_to_local_date(chat.updated_at)
-        {
-            for pred in &chat.prediction_usage {
-                let Some(u) = pred.usage.as_ref() else {
-                    continue;
-                };
-                let model = (!pred.model.trim().is_empty()).then_some(pred.model.as_str());
-                record(
-                    chat.updated_at,
-                    date,
-                    1,
-                    usage_total_tokens(u),
-                    estimate_usage_cost_usd(model, u),
-                );
+        let events = collect_activity_events_from_messages(
+            chat.created_at,
+            chat.updated_at,
+            chat.messages.iter().map(|m| {
+                (
+                    m.role,
+                    m.error.unwrap_or(false),
+                    m.created_at,
+                    m.model.as_deref(),
+                    m.usage.as_ref(),
+                )
+            }),
+            chat.prediction_usage
+                .iter()
+                .map(|p| (p.model.as_str(), p.usage.as_ref())),
+        );
+        for ev in events {
+            if let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) {
+                record(ev.ts_ms, date, 1, ev.tokens, ev.cost_usd);
             }
         }
     }
@@ -940,6 +971,7 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            unloaded_meta: None,
             messages: vec![
                 Message {
                     id: "m1".into(),

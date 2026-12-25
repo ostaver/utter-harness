@@ -11,7 +11,9 @@ use pulldown_cmark::{
     BrokenLink, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -166,48 +168,71 @@ pub struct InlineSpan {
 }
 
 /// Parsed blocks of all cached messages are kept under this approximate size.
-const MARKDOWN_CACHE_BUDGET: usize = 32 << 20;
+const MARKDOWN_CACHE_BUDGET: usize = 8 << 20;
 
 thread_local! {
     static MARKDOWN_CACHE: RefCell<MarkdownCache> =
         RefCell::new(MarkdownCache::new(MARKDOWN_CACHE_BUDGET));
 }
 
+enum EntrySource {
+    /// Settled non-streaming message: validated by exact byte length + 128-bit keyed digest,
+    /// storing neither a raw markdown copy nor incremental block checkpoints.
+    Final { len: usize, hash: (u64, u64) },
+    /// Actively streaming message: keeps raw prefix + checkpoints for incremental append parsing.
+    Streaming {
+        text: String,
+        /// Top-level block starts as `(byte offset of the line, blocks before it)`.
+        checkpoints: Vec<(usize, usize)>,
+        /// Link reference definitions resolve across blocks, so any definition
+        /// rules out reusing earlier blocks.
+        has_refdefs: bool,
+        /// Offset of the first unresolved `[reference]` (`usize::MAX` if none). A
+        /// definition appended later could turn it into a link.
+        first_broken: usize,
+    },
+}
+
 struct CacheEntry {
     tick: u64,
-    bytes: usize,
-    text: String,
+    blocks_bytes: usize,
+    source: EntrySource,
     blocks: Arc<Vec<Block>>,
-    /// Top-level block starts as `(byte offset of the line, blocks before it)`.
-    checkpoints: Vec<(usize, usize)>,
-    /// Link reference definitions resolve across blocks, so any definition
-    /// rules out reusing earlier blocks.
-    has_refdefs: bool,
-    /// Offset of the first unresolved `[reference]` (`usize::MAX` if none). A
-    /// definition appended later could turn it into a link.
-    first_broken: usize,
 }
 
 impl CacheEntry {
-    /// Latest checkpoint from which a reparse of an appended text reproduces a
-    /// full parse. A block start is only final once its own line and the next
-    /// one are complete (a table needs its delimiter row; `#` alone becomes a
-    /// paragraph continuation when more text follows).
-    fn resume_point(&self) -> Option<usize> {
-        if self.has_refdefs {
-            return None;
-        }
-        let last_nl = self.text.rfind('\n')?;
-        let limit = self.text[..last_nl].rfind('\n')?;
-        self.checkpoints.iter().rposition(|&(off, _)| off <= limit)
+    fn total_bytes(&self) -> usize {
+        self.blocks_bytes
+            + match &self.source {
+                EntrySource::Final { .. } => 0,
+                EntrySource::Streaming {
+                    text, checkpoints, ..
+                } => text.len() + checkpoints.len() * CHECKPOINT_BYTES,
+            }
     }
+}
+
+/// Latest checkpoint from which a reparse of an appended text reproduces a
+/// full parse. A block start is only final once its own line and the next
+/// one are complete (a table needs its delimiter row; `#` alone becomes a
+/// paragraph continuation when more text follows).
+fn resume_point(text: &str, checkpoints: &[(usize, usize)], has_refdefs: bool) -> Option<usize> {
+    if has_refdefs {
+        return None;
+    }
+    let last_nl = text.rfind('\n')?;
+    let limit = text[..last_nl].rfind('\n')?;
+    checkpoints.iter().rposition(|&(off, _)| off <= limit)
 }
 
 /// Per-message parsed markdown, validated against the full text on every
 /// lookup. A pure append (streaming) reparses only from the last stable
-/// top-level block; any other change (edit, Retry, imported chat) parses in full.
+/// top-level block; settled non-streaming entries drop their raw text copy and
+/// checkpoints, validating hits with byte length and a 128-bit keyed digest.
 pub struct MarkdownCache {
     entries: HashMap<Box<str>, CacheEntry>,
+    hasher_a: RandomState,
+    hasher_b: RandomState,
     tick: u64,
     bytes: usize,
     budget: usize,
@@ -217,10 +242,16 @@ impl MarkdownCache {
     pub fn new(budget: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            hasher_a: RandomState::new(),
+            hasher_b: RandomState::new(),
             tick: 0,
             bytes: 0,
             budget,
         }
+    }
+
+    fn fingerprint(&self, input: &str) -> (u64, u64) {
+        (self.hasher_a.hash_one(input), self.hasher_b.hash_one(input))
     }
 
     /// Approximate bytes held by all entries.
@@ -229,74 +260,138 @@ impl MarkdownCache {
         self.bytes
     }
 
+    #[cfg(test)]
     pub fn blocks(&mut self, id: &str, input: &str) -> Arc<Vec<Block>> {
+        self.blocks_with_mode(id, input, false)
+    }
+
+    #[cfg(test)]
+    pub fn blocks_streaming(&mut self, id: &str, input: &str) -> Arc<Vec<Block>> {
+        self.blocks_with_mode(id, input, true)
+    }
+
+    pub fn blocks_with_mode(&mut self, id: &str, input: &str, streaming: bool) -> Arc<Vec<Block>> {
         self.tick += 1;
         let tick = self.tick;
+        let input_hash = (!streaming).then(|| self.fingerprint(input));
+        let (hasher_a, hasher_b) = (&self.hasher_a, &self.hasher_b);
         if let Some(entry) = self.entries.get_mut(id) {
             entry.tick = tick;
-            if entry.text == input {
-                return Arc::clone(&entry.blocks);
-            }
-            if input.len() > entry.text.len()
-                && input.starts_with(entry.text.as_str())
-                && let Some(idx) = entry.resume_point()
-                && let (start, kept) = entry.checkpoints[idx]
-                && let parsed = parse_from(&input[start..], start)
-                // A new definition could resolve a reused `[reference]`.
-                && !(parsed.has_refdefs && entry.first_broken < start)
-            {
-                let old_bytes = entry.bytes;
-                let old_checkpoints = entry.checkpoints.len();
-                entry.checkpoints.truncate(idx);
-                let blocks = Arc::make_mut(&mut entry.blocks);
-                let dropped: usize = blocks[kept..].iter().map(block_bytes).sum();
-                blocks.truncate(kept);
-                let added: usize = parsed.blocks.iter().map(block_bytes).sum();
-                blocks.extend(parsed.blocks);
-                entry
-                    .checkpoints
-                    .extend(parsed.checkpoints.iter().map(|&(off, n)| (off, kept + n)));
-                entry.has_refdefs = parsed.has_refdefs;
-                let kept_broken = if entry.first_broken < start {
-                    entry.first_broken
-                } else {
-                    usize::MAX
-                };
-                entry.first_broken = kept_broken.min(parsed.first_broken);
-                let appended = input.len() - entry.text.len();
-                entry.text.push_str(&input[entry.text.len()..]);
-                entry.bytes = old_bytes - dropped
-                    + added
-                    + appended
-                    + entry.checkpoints.len() * CHECKPOINT_BYTES
-                    - old_checkpoints * CHECKPOINT_BYTES;
-                self.bytes = self.bytes - old_bytes + entry.bytes;
-                let blocks = Arc::clone(&entry.blocks);
-                self.evict(id);
-                return blocks;
+            match &mut entry.source {
+                EntrySource::Final { len, hash } => {
+                    let digest = input_hash
+                        .unwrap_or_else(|| (hasher_a.hash_one(input), hasher_b.hash_one(input)));
+                    if *len == input.len() && *hash == digest {
+                        return Arc::clone(&entry.blocks);
+                    }
+                }
+                EntrySource::Streaming {
+                    text,
+                    checkpoints,
+                    has_refdefs,
+                    first_broken,
+                } => {
+                    if text == input {
+                        if !streaming {
+                            let old_total = entry.blocks_bytes
+                                + text.len()
+                                + checkpoints.len() * CHECKPOINT_BYTES;
+                            entry.source = EntrySource::Final {
+                                len: input.len(),
+                                hash: input_hash.unwrap_or_else(|| {
+                                    (hasher_a.hash_one(input), hasher_b.hash_one(input))
+                                }),
+                            };
+                            self.bytes = self.bytes - old_total + entry.blocks_bytes;
+                        }
+                        return Arc::clone(&entry.blocks);
+                    }
+                    if streaming
+                        && input.len() > text.len()
+                        && input.starts_with(text.as_str())
+                        && let Some(idx) = resume_point(text, checkpoints, *has_refdefs)
+                        && let (start, kept) = checkpoints[idx]
+                        && let parsed = parse_from(&input[start..], start)
+                        // A new definition could resolve a reused `[reference]`.
+                        && !(parsed.has_refdefs && *first_broken < start)
+                    {
+                        let old_total =
+                            entry.blocks_bytes + text.len() + checkpoints.len() * CHECKPOINT_BYTES;
+                        checkpoints.truncate(idx);
+                        let blocks = Arc::make_mut(&mut entry.blocks);
+                        let dropped: usize = blocks[kept..].iter().map(block_bytes).sum();
+                        blocks.truncate(kept);
+                        let added: usize = parsed.blocks.iter().map(block_bytes).sum();
+                        blocks.extend(parsed.blocks);
+                        checkpoints
+                            .extend(parsed.checkpoints.iter().map(|&(off, n)| (off, kept + n)));
+                        *has_refdefs = parsed.has_refdefs;
+                        let kept_broken = if *first_broken < start {
+                            *first_broken
+                        } else {
+                            usize::MAX
+                        };
+                        *first_broken = kept_broken.min(parsed.first_broken);
+                        text.push_str(&input[text.len()..]);
+                        entry.blocks_bytes = entry.blocks_bytes - dropped + added;
+                        let new_total =
+                            entry.blocks_bytes + text.len() + checkpoints.len() * CHECKPOINT_BYTES;
+                        self.bytes = self.bytes - old_total + new_total;
+                        let blocks = Arc::clone(&entry.blocks);
+                        self.evict(id);
+                        return blocks;
+                    }
+                }
             }
         }
 
         let parsed = parse_from(input, 0);
-        let bytes = input.len()
-            + parsed.blocks.iter().map(block_bytes).sum::<usize>()
-            + parsed.checkpoints.len() * CHECKPOINT_BYTES;
+        let blocks_bytes = parsed.blocks.iter().map(block_bytes).sum::<usize>();
         let blocks = Arc::new(parsed.blocks);
+        let source = if streaming {
+            EntrySource::Streaming {
+                text: input.to_string(),
+                checkpoints: parsed.checkpoints,
+                has_refdefs: parsed.has_refdefs,
+                first_broken: parsed.first_broken,
+            }
+        } else {
+            EntrySource::Final {
+                len: input.len(),
+                hash: input_hash.unwrap_or_else(|| self.fingerprint(input)),
+            }
+        };
         let entry = CacheEntry {
             tick,
-            bytes,
-            text: input.to_string(),
+            blocks_bytes,
+            source,
             blocks: Arc::clone(&blocks),
-            checkpoints: parsed.checkpoints,
-            has_refdefs: parsed.has_refdefs,
-            first_broken: parsed.first_broken,
         };
+        let new_bytes = entry.total_bytes();
         if let Some(old) = self.entries.insert(id.into(), entry) {
-            self.bytes -= old.bytes;
+            self.bytes -= old.total_bytes();
         }
-        self.bytes += bytes;
+        self.bytes += new_bytes;
         self.evict(id);
         blocks
+    }
+
+    pub fn evict_messages<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        for id in ids {
+            if let Some(old) = self.entries.remove(id) {
+                self.bytes -= old.total_bytes();
+            }
+        }
+    }
+
+    pub fn retain_messages(&mut self, keep: &HashSet<&str>) {
+        self.entries.retain(|id, entry| {
+            let kept = keep.contains(id.as_ref());
+            if !kept {
+                self.bytes -= entry.total_bytes();
+            }
+            kept
+        });
     }
 
     /// Drops least recently used entries until under budget, keeping `keep`.
@@ -319,7 +414,7 @@ impl MarkdownCache {
                 break;
             }
             if let Some(old) = self.entries.remove(&key) {
-                self.bytes -= old.bytes;
+                self.bytes -= old.total_bytes();
             }
         }
     }
@@ -359,8 +454,26 @@ fn block_bytes(block: &Block) -> usize {
 }
 
 /// Parsed blocks for message `id`, reusing the previous parse of the same message.
+#[cfg(test)]
 pub fn markdown_blocks(id: &str, input: &str) -> Arc<Vec<Block>> {
-    MARKDOWN_CACHE.with_borrow_mut(|cache| cache.blocks(id, input))
+    markdown_blocks_for(id, input, false)
+}
+
+/// Parsed blocks for a streaming message `id`, retaining incremental checkpoints.
+pub fn markdown_blocks_streaming(id: &str, input: &str) -> Arc<Vec<Block>> {
+    markdown_blocks_for(id, input, true)
+}
+
+pub fn markdown_blocks_for(id: &str, input: &str, streaming: bool) -> Arc<Vec<Block>> {
+    MARKDOWN_CACHE.with_borrow_mut(|cache| cache.blocks_with_mode(id, input, streaming))
+}
+
+pub fn evict_markdown_messages<'a>(ids: impl IntoIterator<Item = &'a str>) {
+    MARKDOWN_CACHE.with_borrow_mut(|cache| cache.evict_messages(ids));
+}
+
+pub fn retain_markdown_messages(keep: &HashSet<&str>) {
+    MARKDOWN_CACHE.with_borrow_mut(|cache| cache.retain_messages(keep));
 }
 
 // The browser opens the file asynchronously. Keep it available for reloads,
@@ -1348,7 +1461,7 @@ pub(super) fn render_markdown<C: AppContext>(
     on_copy_code: impl Fn(String, String, &mut App) + Clone + 'static,
     on_save_code: impl Fn(String, Arc<str>, &mut App) + Clone + 'static,
 ) -> Div {
-    let blocks = markdown_blocks(msg_id, content);
+    let blocks = markdown_blocks_for(msg_id, content, is_streaming);
     let total = blocks.len();
     let mut root = div().flex().flex_col().gap(px(12.5)).w_full();
 
@@ -2030,15 +2143,19 @@ pub(crate) mod corpus {
 mod perf_tests {
     use super::{
         Block, Duration, StyledText, UtterTheme, build_span_runs, corpus, markdown_blocks,
-        parse_code_info,
+        markdown_blocks_streaming, parse_code_info,
     };
     use crate::app_text::Language;
     use std::time::Instant;
 
     /// Theme-dependent data work `render_markdown` does per frame (parse, highlight,
     /// text + run construction), without element building that needs a window.
-    fn frame(id: &str, content: &str, theme: UtterTheme) -> usize {
-        let blocks = markdown_blocks(id, content);
+    fn frame(id: &str, content: &str, theme: UtterTheme, streaming: bool) -> usize {
+        let blocks = if streaming {
+            markdown_blocks_streaming(id, content)
+        } else {
+            markdown_blocks(id, content)
+        };
         let mut bytes = 0;
         for block in blocks.iter() {
             match block {
@@ -2082,12 +2199,12 @@ mod perf_tests {
         let theme = UtterTheme::dark();
         let doc = corpus::document(7, 300_000, 40);
         let start = Instant::now();
-        let bytes = frame("perf-doc", &doc, theme);
+        let bytes = frame("perf-doc", &doc, theme, false);
         let cold = start.elapsed();
         let frames = 60;
         let start = Instant::now();
         for _ in 0..frames {
-            std::hint::black_box(frame("perf-doc", &doc, theme));
+            std::hint::black_box(frame("perf-doc", &doc, theme, false));
         }
         let warm = start.elapsed() / frames;
         println!(
@@ -2126,8 +2243,8 @@ mod perf_tests {
             cut = next;
             let t = Instant::now();
             // One render for the new batch plus one caret-blink frame without new text.
-            std::hint::black_box(frame("perf-stream", &content, theme));
-            std::hint::black_box(frame("perf-stream", &content, theme));
+            std::hint::black_box(frame("perf-stream", &content, theme, true));
+            std::hint::black_box(frame("perf-stream", &content, theme, true));
             last = t.elapsed();
             chunks += 1;
         }
@@ -2142,8 +2259,12 @@ mod perf_tests {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{Block, MarkdownCache, UtterTheme, build_span_runs, corpus, parse_markdown};
+    use super::{
+        Block, MARKDOWN_CACHE_BUDGET, MarkdownCache, UtterTheme, build_span_runs, corpus,
+        parse_markdown,
+    };
     use crate::app_text::Language;
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     /// Hand-written cases for the constructs whose meaning depends on later lines.
@@ -2221,7 +2342,7 @@ mod cache_tests {
                         cut += 1;
                     }
                     let prefix = &doc[..cut];
-                    let got = cache.blocks(&id, prefix);
+                    let got = cache.blocks_streaming(&id, prefix);
                     assert_eq!(
                         *got,
                         parse_markdown(prefix),
@@ -2229,6 +2350,11 @@ mod cache_tests {
                         &prefix[prefix.len().saturating_sub(80)..]
                     );
                 }
+                let streaming_bytes = cache.bytes();
+                let last_streaming = cache.blocks_streaming(&id, doc);
+                let finalized = cache.blocks(&id, doc);
+                assert!(Arc::ptr_eq(&last_streaming, &finalized));
+                assert!(cache.bytes() < streaming_bytes);
             }
         }
     }
@@ -2245,24 +2371,29 @@ mod cache_tests {
         assert_eq!(a.len(), b.len());
         assert_eq!(*cache.blocks("m", b), parse_markdown(b));
 
+        // Streaming mode handles same-id edits and shrinking restarts too.
+        let _ = cache.blocks_streaming("ms", a);
+        assert_eq!(*cache.blocks_streaming("ms", b), parse_markdown(b));
+
         // Shrinking (Retry restart), then text that only shares a prefix.
-        assert_eq!(*cache.blocks("m", "Fir"), parse_markdown("Fir"));
+        assert_eq!(*cache.blocks_streaming("m", "Fir"), parse_markdown("Fir"));
         let c = "Fir\n\n| A |\n|---|\n| 1 |\n";
-        assert_eq!(*cache.blocks("m", c), parse_markdown(c));
+        assert_eq!(*cache.blocks_streaming("m", c), parse_markdown(c));
         let d = "Fix\n\n| A |\n|---|\n| 1 |\n";
-        assert_eq!(*cache.blocks("m", d), parse_markdown(d));
+        assert_eq!(*cache.blocks_streaming("m", d), parse_markdown(d));
 
         // A definition appended later must resolve an earlier reference.
         let e = "[ref] here\n\nmore\n\nand more\n\n";
-        assert_eq!(*cache.blocks("r", e), parse_markdown(e));
+        assert_eq!(*cache.blocks_streaming("r", e), parse_markdown(e));
         let f = format!("{e}[ref]: https://gpui.rs/\n");
-        let parsed = cache.blocks("r", &f);
+        let parsed = cache.blocks_streaming("r", &f);
         assert_eq!(*parsed, parse_markdown(&f));
         assert!(format!("{parsed:?}").contains("https://gpui.rs/"));
     }
 
     #[test]
     fn cache_is_bounded_by_bytes() {
+        assert_eq!(MARKDOWN_CACHE_BUDGET, 8 << 20);
         let budget = 64 * 1024;
         let mut cache = MarkdownCache::new(budget);
         let doc = corpus::document(9, 6_000, 2);
@@ -2270,7 +2401,7 @@ mod cache_tests {
             let _ = cache.blocks(&format!("msg-{i}"), &doc);
             assert!(cache.bytes() <= budget, "{} > {budget}", cache.bytes());
         }
-        assert!(cache.bytes() > doc.len());
+        assert!(cache.bytes() > 0);
         // The most recent entry survives eviction and still hits.
         let last = cache.blocks("msg-199", &doc);
         assert!(Arc::ptr_eq(&last, &cache.blocks("msg-199", &doc)));
@@ -2278,6 +2409,29 @@ mod cache_tests {
         let big = corpus::document(1, 200_000, 4);
         let _ = cache.blocks("big", &big);
         assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn evict_and_retain_messages_reclaim_bytes() {
+        let mut cache = MarkdownCache::new(usize::MAX);
+        let a = cache.blocks("a", "Hello **world**\n");
+        let _ = cache.blocks_streaming("b", "Streaming\n\nline\n");
+        let _ = cache.blocks("c", "Third entry\n");
+        assert_eq!(cache.entries.len(), 3);
+        let before_evict = cache.bytes();
+
+        cache.evict_messages(["b"]);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.bytes() < before_evict);
+
+        let keep: HashSet<&str> = ["a"].into_iter().collect();
+        cache.retain_messages(&keep);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(Arc::ptr_eq(&a, &cache.blocks("a", "Hello **world**\n")));
+
+        cache.evict_messages(["a"]);
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.bytes(), 0);
     }
 
     #[test]

@@ -1188,6 +1188,7 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            unloaded_meta: None,
         })
     }
 

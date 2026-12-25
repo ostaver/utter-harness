@@ -1234,6 +1234,7 @@ fn test_storage_export_import() {
         compaction: None,
         goal: None,
         prediction_usage: Vec::new(),
+        unloaded_meta: None,
     };
 
     let md = export_conversation_markdown(&conv);

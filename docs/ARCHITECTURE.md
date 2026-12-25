@@ -32,7 +32,7 @@ flowchart LR
 | Execution context | Responsibilities | Boundary |
 |---|---|---|
 | [GPUI foreground](FRONTEND.md) | `UtterApp`, inputs, tabs, overlays, generation identity and painting (with isolated child entities such as `DnaHelixView` for continuous ambient animation) | `cx.spawn` is still foreground. Mutate entities inside `update`; notify after visible changes. |
-| Tokio runtime | HTTP, timers, stream parsing and tool coordination | Send data, not GPUI entities. Check cancellation before applying results. |
+| Tokio runtime (capped at 2 workers) | HTTP, timers, stream parsing and tool coordination | Send data, not GPUI entities. Check cancellation before applying results. |
 | Blocking workers and GPUI background executor | Tool I/O, approval previews/diffs, compaction prep, document extraction, book indexing, file dialogs and sidebar search | Snapshot inputs first. Results may arrive after a window closes or a draft changes. |
 | [State writer](../src/storage.rs) | Coalesce immutable snapshots, replace changed files and report failures | A newer save must win, including shutdown. |
 

@@ -186,6 +186,12 @@ pub(super) struct PendingRestore {
     review: Option<RestoreReview>,
 }
 
+impl PendingRestore {
+    pub(super) fn chat_id(&self) -> &str {
+        &self.card.chat_id
+    }
+}
+
 impl UtterApp {
     fn restore_card(&self, msg_id: &str) -> Option<RestoreCard> {
         let chat = self.active_chat()?;

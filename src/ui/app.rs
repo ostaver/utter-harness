@@ -49,6 +49,19 @@ use uuid::Uuid;
 
 const COPIED_FEEDBACK_TTL: Duration = Duration::from_millis(1200);
 const DONE_PILL_TTL: Duration = Duration::from_millis(850);
+const MAX_TOKIO_WORKERS: usize = 2;
+const MARKDOWN_RECENT_CHAT_WINDOW: usize = 3;
+
+fn tokio_worker_threads_for(available: usize) -> usize {
+    available.clamp(1, MAX_TOKIO_WORKERS)
+}
+
+fn tokio_worker_threads() -> usize {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(MAX_TOKIO_WORKERS);
+    tokio_worker_threads_for(available)
+}
 
 /// Which header popover is currently playing its close animation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,6 +430,11 @@ fn apply_message_edit(
         }
     }
     chat.invalidate_prediction();
+    if pos + 1 < chat.messages.len() {
+        super::markdown::evict_markdown_messages(
+            chat.messages[pos + 1..].iter().map(|m| m.id.as_str()),
+        );
+    }
     chat.messages.truncate(pos + 1);
     // A rewritten transcript is no longer evidence for a saved goal.
     chat.goal = None;
@@ -523,6 +541,8 @@ pub struct UtterApp {
     pub intro_seen: bool,
     /// Chats currently open as tabs (ordered); `active_id` is the active tab.
     pub open_tabs: Vec<String>,
+    /// Most-recently-selected chat IDs used to bound cached Markdown across tabs.
+    pub(super) recent_chats: Vec<String>,
     /// The composer holds an unsent new chat that has no id yet — rendered as
     /// a transient "New chat" tab until the first message creates the chat.
     pub new_tab_pending: bool,
@@ -799,6 +819,8 @@ impl UtterApp {
         shutdown_reporter: crate::shutdown::ShutdownReporter,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(tokio_worker_threads())
+            .thread_name("utter-tokio")
             .enable_all()
             .build()
             .expect("tokio runtime");
@@ -807,17 +829,32 @@ impl UtterApp {
         let env = EnvConfig::load();
         let (persisted, load_warnings) = load_state_with_warning();
         let language = persisted.settings.language;
-        let load_warning = load_warnings.map(|warnings| warnings.message(language));
+        let mut load_warning = load_warnings.map(|warnings| warnings.message(language));
         let now = Instant::now();
         let system_dark = !matches!(
             window.appearance(),
             gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
         );
-        let chats = persisted.conversations;
+        let mut chats = persisted.conversations;
         // Repair persisted selection defensively: invalid active IDs and
         // non-consecutive duplicate tabs must not survive a restart.
         let (active_id, open_tabs) =
             repair_chat_selection(&chats, persisted.active_id.clone(), &persisted.open_tabs);
+        if let Some(id) = active_id.as_deref()
+            && let Some(pos) = chats.iter().position(|c| c.id == id && c.is_unloaded())
+        {
+            match crate::storage::load_conversation(id) {
+                Ok(full) => chats[pos] = full,
+                Err(_) => {
+                    let msg = language.unreadable_chat().to_owned();
+                    load_warning = Some(match load_warning {
+                        Some(existing) => format!("{existing}; {msg}"),
+                        None => msg,
+                    });
+                }
+            }
+        }
+        let recent_chats: Vec<String> = active_id.clone().into_iter().collect();
 
         sync_native_titlebar_theme(window, persisted.theme.resolve(system_dark));
         apply_window_icons(window);
@@ -1240,6 +1277,9 @@ impl UtterApp {
                     {
                         this.persist();
                     }
+                    if this.persist_dirty_at.is_none() {
+                        this.unload_inactive_chats();
+                    }
 
                     let mode = this.settings.motion;
                     let caret = this.caret_on();
@@ -1359,6 +1399,7 @@ impl UtterApp {
             sidebar_collapsed: persisted.sidebar_collapsed,
             intro_seen: persisted.intro_seen,
             open_tabs,
+            recent_chats,
             new_tab_pending: false,
             last_tick_at: now,
             frame_was_animating: false,
@@ -2491,12 +2532,114 @@ impl UtterApp {
         self.chats.iter().find(|c| c.id == id).map(Arc::as_ref)
     }
 
+    pub(super) fn ensure_chat_loaded_sync(&mut self, id: &str) -> bool {
+        let Some(pos) = self.chats.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if !self.chats[pos].is_unloaded() {
+            return true;
+        }
+        match crate::storage::load_conversation(id) {
+            Ok(full) => {
+                self.chats[pos] = full;
+                true
+            }
+            Err(error) => {
+                eprintln!("[utter] failed to load chat {id}: {error:#}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn ensure_chat_loaded(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if self.ensure_chat_loaded_sync(id) {
+            true
+        } else {
+            let msg = self.settings.language.unreadable_chat().to_owned();
+            self.show_toast(msg, None, cx);
+            false
+        }
+    }
+
+    pub(super) fn record_recent_chat(&mut self, id: &str) {
+        self.recent_chats.retain(|cid| cid != id);
+        self.recent_chats.insert(0, id.to_owned());
+        self.recent_chats.truncate(16);
+    }
+
+    pub(super) fn trim_markdown_cache(&self) {
+        let mut keep_chats: HashSet<&str> = HashSet::new();
+        if let Some(active) = self.active_id.as_deref() {
+            keep_chats.insert(active);
+        }
+        for id in self.generations.keys() {
+            keep_chats.insert(id.as_str());
+        }
+        let mut recent_kept = 0usize;
+        for id in &self.recent_chats {
+            if recent_kept >= MARKDOWN_RECENT_CHAT_WINDOW {
+                break;
+            }
+            if self.open_tabs.iter().any(|t| t == id)
+                && self.chats.iter().any(|c| &c.id == id && !c.is_unloaded())
+            {
+                keep_chats.insert(id.as_str());
+                recent_kept += 1;
+            }
+        }
+        let mut keep_msgs: HashSet<&str> = HashSet::new();
+        for chat in &self.chats {
+            if keep_chats.contains(chat.id.as_str()) {
+                for m in &chat.messages {
+                    keep_msgs.insert(m.id.as_str());
+                }
+            }
+        }
+        super::markdown::retain_markdown_messages(&keep_msgs);
+    }
+
+    pub(super) fn unload_inactive_chats(&mut self) {
+        if self.persist_dirty_at.is_some() {
+            return;
+        }
+        let active_id = self.active_id.as_deref();
+        let approval_chat = self.pending_approval.as_ref().map(|a| a.chat_id.as_str());
+        let restore_chat = self.pending_restore.as_ref().map(|r| r.chat_id());
+        let suggestion_chat = self.suggestion_modal.as_ref().map(|(id, _)| id.as_str());
+        let rename_chat = self.renaming_chat_id.as_deref();
+        let mut evicted_ids: Vec<String> = Vec::new();
+        for chat in &mut self.chats {
+            if chat.is_unloaded() {
+                continue;
+            }
+            let id = chat.id.as_str();
+            if active_id == Some(id)
+                || self.open_tabs.iter().any(|t| t == id)
+                || self.generations.contains_key(id)
+                || approval_chat == Some(id)
+                || restore_chat == Some(id)
+                || suggestion_chat == Some(id)
+                || rename_chat == Some(id)
+            {
+                continue;
+            }
+            if let Some(stub) = crate::storage::unload_if_saved(chat) {
+                evicted_ids.extend(chat.messages.iter().map(|m| m.id.clone()));
+                *chat = stub;
+            }
+        }
+        if !evicted_ids.is_empty() {
+            super::markdown::evict_markdown_messages(evicted_ids.iter().map(String::as_str));
+        }
+    }
+
     pub(super) fn chat_mut(&mut self, id: &str) -> Option<&mut Conversation> {
+        let pos = self.chats.iter().position(|c| c.id == id)?;
+        if self.chats[pos].is_unloaded() && !self.ensure_chat_loaded_sync(id) {
+            return None;
+        }
         self.chats_rev += 1;
-        self.chats
-            .iter_mut()
-            .find(|c| c.id == id)
-            .map(Arc::make_mut)
+        self.chats.get_mut(pos).map(Arc::make_mut)
     }
 
     pub fn active_chat_mut(&mut self) -> Option<&mut Conversation> {
@@ -3428,6 +3571,11 @@ impl UtterApp {
             }
             self.new_tab_pending = false;
         }
+        if let Some(active) = self.active_id.clone() {
+            self.ensure_chat_loaded(&active, cx);
+            self.record_recent_chat(&active);
+        }
+        self.trim_markdown_cache();
         self.persist();
         let msg = self.settings.language.toast_imported_outcome(
             outcome.added,
@@ -4316,10 +4464,12 @@ impl UtterApp {
                 goal: None,
                 compaction: None,
                 prediction_usage: Vec::new(),
+                unloaded_meta: None,
             };
             self.chats.insert(0, Arc::new(conv));
             self.chats_rev += 1;
             self.active_id = Some(new_id.clone());
+            self.record_recent_chat(&new_id);
             // The freshly created chat replaces the transient "New chat" tab.
             if !self.open_tabs.iter().any(|t| t == &new_id) {
                 self.open_tabs.push(new_id);
@@ -5400,6 +5550,14 @@ mod selection_tests {
         let (active, tabs) = repair_chat_selection(&chats, Some("b".into()), &["a".into()]);
         assert_eq!(active.as_deref(), Some("b"));
         assert_eq!(tabs, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn tokio_worker_threads_are_capped() {
+        assert_eq!(super::tokio_worker_threads_for(0), 1);
+        assert_eq!(super::tokio_worker_threads_for(1), 1);
+        assert_eq!(super::tokio_worker_threads_for(2), 2);
+        assert_eq!(super::tokio_worker_threads_for(16), 2);
     }
 }
 

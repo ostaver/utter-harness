@@ -86,7 +86,7 @@ pub struct SessionUsage {
     pub prediction_requests: usize,
 }
 
-fn reported_tokens(usage: &Usage) -> Option<u64> {
+pub(crate) fn reported_tokens(usage: &Usage) -> Option<u64> {
     usage
         .total_tokens
         .or_else(|| match (usage.prompt_tokens, usage.completion_tokens) {
@@ -97,6 +97,12 @@ fn reported_tokens(usage: &Usage) -> Option<u64> {
 
 impl Conversation {
     pub fn session_usage(&self) -> SessionUsage {
+        if let Some(meta) = &self.unloaded_meta {
+            return SessionUsage {
+                reported_tokens: meta.reported_tokens,
+                ..Default::default()
+            };
+        }
         let mut totals = SessionUsage {
             prediction_requests: self.prediction_usage.len(),
             ..Default::default()
