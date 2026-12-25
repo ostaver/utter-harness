@@ -976,54 +976,18 @@ pub fn render_ruled_scrollbar(
     .size_full()
 }
 
-const ROUNDED_RECT_K: f32 = 0.552_284_8;
-
-/// Traces a subpixel-centered rounded square into `pb` for analytically antialiased vector fills/strokes.
-fn trace_rounded_square(pb: &mut PathBuilder, cx: f32, cy: f32, half: f32, radius: f32) {
-    let r = radius.clamp(0.0, half);
-    let k = r * ROUNDED_RECT_K;
-    let l = cx - half;
-    let t = cy - half;
-    let ri = cx + half;
-    let b = cy + half;
-
-    pb.move_to(point(px(l + r), px(t)));
-    pb.line_to(point(px(ri - r), px(t)));
-    if r > 0.05 {
-        pb.cubic_bezier_to(
-            point(px(ri), px(t + r)),
-            point(px(ri - r + k), px(t)),
-            point(px(ri), px(t + r - k)),
-        );
-    }
-    pb.line_to(point(px(ri), px(b - r)));
-    if r > 0.05 {
-        pb.cubic_bezier_to(
-            point(px(ri - r), px(b)),
-            point(px(ri), px(b - r + k)),
-            point(px(ri - r + k), px(b)),
-        );
-    }
-    pb.line_to(point(px(l + r), px(b)));
-    if r > 0.05 {
-        pb.cubic_bezier_to(
-            point(px(l), px(b - r)),
-            point(px(l + r - k), px(b)),
-            point(px(l), px(b - r + k)),
-        );
-    }
-    pb.line_to(point(px(l), px(t + r)));
-    if r > 0.05 {
-        pb.cubic_bezier_to(
-            point(px(l + r), px(t)),
-            point(px(l), px(t + r - k)),
-            point(px(l + r - k), px(t)),
-        );
-    }
-    pb.close();
+/// Builds a square centered on `(cx, cy)` with edges snapped to physical pixels so
+/// sharp corners and borders render cleanly with zero corner overhang on 1x/1.5x/2x DPI.
+fn sharp_square_bounds(cx: f32, cy: f32, half: f32, scale: f32) -> Bounds<Pixels> {
+    let l = ((cx - half) * scale).round() / scale;
+    let t = ((cy - half) * scale).round() / scale;
+    let r = ((cx + half) * scale).round() / scale;
+    let b = ((cy + half) * scale).round() / scale;
+    let side = (r - l).max(b - t).max(1.0 / scale);
+    Bounds::new(point(px(l), px(t)), size(px(side), px(side)))
 }
 
-/// Per-marker visual state passed into the antialiased timeline rail canvas.
+/// Per-marker visual state passed into the timeline rail canvas.
 #[derive(Clone, Copy)]
 pub struct TimelineCubeVisual {
     pub hover_p: f32,
@@ -1032,8 +996,8 @@ pub struct TimelineCubeVisual {
     pub press_w: f32,
 }
 
-/// Antialiased vector canvas for the left-side conversation timeline rail.
-/// Draws subpixel-centered rounded cubes with analytically antialiased Bezier corners,
+/// Vector canvas for the left-side conversation timeline rail.
+/// Draws crisp, sharp-cornered square cubes with physical-pixel-aligned borders,
 /// gentle active/hover halos, and an expanding accent click ripple.
 pub fn render_timeline_rail_canvas(
     theme: UtterTheme,
@@ -1076,7 +1040,6 @@ pub fn render_timeline_rail_canvas(
                 let size_px = (cube_base + 1.45 * aw + 1.95 * hp + 0.65 * pw - 0.9 * press)
                     .clamp(4.2, step_px - 1.5);
                 let half = size_px * 0.5;
-                let corner_r = (size_px * 0.32).clamp(1.6, 3.2);
 
                 let neighbor_c = hover_mix(rest_color, theme.muted, pw * 0.65);
                 let active_c = hover_mix(neighbor_c, theme.fg, aw);
@@ -1088,15 +1051,13 @@ pub fn render_timeline_rail_canvas(
                 if halo_strength > 0.02 {
                     let halo_rgb = hover_mix(theme.fg, theme.accent, hp);
                     let halo_half = half + 1.45 * halo_strength;
-                    let halo_r = (corner_r + 0.95 * halo_strength).min(halo_half);
-                    let mut halo_pb = PathBuilder::fill();
-                    trace_rounded_square(&mut halo_pb, cx, cy, halo_half, halo_r);
-                    if let Ok(path) = halo_pb.build() {
-                        window.paint_path(path, with_alpha(halo_rgb, 0.14 * halo_strength));
-                    }
+                    window.paint_quad(fill(
+                        sharp_square_bounds(cx, cy, halo_half, scale),
+                        with_alpha(halo_rgb, 0.14 * halo_strength),
+                    ));
                 }
 
-                // Expanding rounded-square click ripple ring.
+                // Expanding sharp-square click ripple ring.
                 if let Some((ridx, p)) = ripple
                     && ridx == i
                     && (0.0..1.0).contains(&p)
@@ -1105,32 +1066,36 @@ pub fn render_timeline_rail_canvas(
                     let alpha = (1.0 - eased) * 0.58;
                     if alpha > 0.01 {
                         let ring_half = half + 0.9 + 5.6 * eased;
-                        let ring_r = (corner_r + 1.8 * eased).min(ring_half);
                         let stroke_w = lerp(1.35, 0.7, eased);
-                        let mut ring_pb = PathBuilder::stroke(px(stroke_w));
-                        trace_rounded_square(&mut ring_pb, cx, cy, ring_half, ring_r);
-                        if let Ok(path) = ring_pb.build() {
-                            window.paint_path(path, with_alpha(theme.accent, alpha));
-                        }
+                        window.paint_quad(quad(
+                            sharp_square_bounds(cx, cy, ring_half, scale),
+                            Corners::default(),
+                            transparent_black(),
+                            Edges::all(px(stroke_w)),
+                            with_alpha(theme.accent, alpha),
+                            BorderStyle::Solid,
+                        ));
                     }
                 }
 
-                // Main analytically antialiased rounded cube.
-                let mut pb = PathBuilder::fill();
-                trace_rounded_square(&mut pb, cx, cy, half, corner_r);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, fill_c);
-                }
-
-                // Strong-contrast crisp outer edge on active or hovered cubes.
-                if theme.contrast && (aw > 0.05 || hp > 0.05) {
+                // Main sharp-cornered square cube with optional Strong-contrast border.
+                let (border_w, border_c) = if theme.contrast && (aw > 0.05 || hp > 0.05) {
                     let rim_alpha = (0.35 * aw + 0.45 * hp).clamp(0.0, 0.8);
-                    let mut rim_pb = PathBuilder::stroke(px(1.0));
-                    trace_rounded_square(&mut rim_pb, cx, cy, half, corner_r);
-                    if let Ok(path) = rim_pb.build() {
-                        window.paint_path(path, with_alpha(theme.accent, rim_alpha));
-                    }
-                }
+                    (
+                        px(1.0 / scale.max(1.0)),
+                        with_alpha(theme.accent, rim_alpha),
+                    )
+                } else {
+                    (px(0.0), transparent_black())
+                };
+                window.paint_quad(quad(
+                    sharp_square_bounds(cx, cy, half, scale),
+                    Corners::default(),
+                    fill_c,
+                    Edges::all(border_w),
+                    border_c,
+                    BorderStyle::Solid,
+                ));
             }
         },
     )
