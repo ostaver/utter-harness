@@ -79,4 +79,4 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for issue and
 
 Utter Harness is released under the [MIT License](LICENSE).
 
-The bundled typefaces are not covered by that license: [Inter](assets/fonts/OFL-Inter.txt) by The Inter Project Authors and [JetBrains Mono](assets/fonts/OFL-JetBrainsMono.txt) by JetBrains are each distributed under the SIL Open Font License 1.1. Their license texts ship alongside the font files in `assets/fonts/`.
+The bundled typefaces are not covered by that license: [Inter](assets/system/fonts/OFL-Inter.txt) by The Inter Project Authors and [JetBrains Mono](assets/system/fonts/OFL-JetBrainsMono.txt) by JetBrains are each distributed under the SIL Open Font License 1.1. Their license texts ship alongside the font files in `assets/system/fonts/`.

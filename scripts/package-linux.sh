@@ -65,10 +65,10 @@ mkdir -p "$STAGE_DIR" "$OUT_DIR"
 cp "$BIN_PATH" "$STAGE_DIR/utter-harness"
 cp "$REPO_ROOT/assets/chat-start-suggestions.json" "$STAGE_DIR/"
 chmod 755 "$STAGE_DIR/utter-harness"
-cp "$REPO_ROOT/assets/apple-touch-icon.png" "$STAGE_DIR/utter-harness.png"
+cp "$REPO_ROOT/assets/system/apple-touch-icon.png" "$STAGE_DIR/utter-harness.png"
 cp "$REPO_ROOT/LICENSE" "$STAGE_DIR/LICENSE"
-cp "$REPO_ROOT/assets/fonts/OFL-Inter.txt" "$STAGE_DIR/OFL-Inter.txt"
-cp "$REPO_ROOT/assets/fonts/OFL-JetBrainsMono.txt" "$STAGE_DIR/OFL-JetBrainsMono.txt"
+cp "$REPO_ROOT/assets/system/fonts/OFL-Inter.txt" "$STAGE_DIR/OFL-Inter.txt"
+cp "$REPO_ROOT/assets/system/fonts/OFL-JetBrainsMono.txt" "$STAGE_DIR/OFL-JetBrainsMono.txt"
 
 cat > "$STAGE_DIR/utter-harness.desktop" <<'EOF'
 [Desktop Entry]

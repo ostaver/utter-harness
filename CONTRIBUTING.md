@@ -90,4 +90,4 @@ rm -rf "$tmp"
 
 Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-By submitting a contribution, you agree that your work will be licensed under the [MIT License](LICENSE). Bundled fonts remain under their respective SIL Open Font License 1.1 terms in `assets/fonts/`.
+By submitting a contribution, you agree that your work will be licensed under the [MIT License](LICENSE). Bundled fonts remain under their respective SIL Open Font License 1.1 terms in `assets/system/fonts/`.
