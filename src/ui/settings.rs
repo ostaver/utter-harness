@@ -61,9 +61,8 @@ impl SettingsTab {
     /// Parses a `/settings <section>` argument into a tab.
     pub fn from_arg(arg: &str) -> Option<Self> {
         match arg.trim().to_ascii_lowercase().as_str() {
-            "general" | "gen" | "input" | "language" | "composer" | "predictions" => {
-                Some(Self::General)
-            }
+            "general" | "gen" | "input" | "language" | "composer" | "predictions" | "tray"
+            | "overlay" | "hotkey" => Some(Self::General),
             "appearance" | "theme" | "motion" | "contrast" | "look" => Some(Self::Appearance),
             "shortcuts" | "shortcut" | "keys" | "keybindings" | "keyboard" => Some(Self::Shortcuts),
             "model" | "models" | "prompt" | "reasoning" | "temperature" => Some(Self::Model),
@@ -163,6 +162,10 @@ pub struct SettingsUiState {
     value_pulses: HashMap<&'static str, Instant>,
     predictions_expand: f32,
     predictions_h: Rc<Cell<f32>>,
+    quick_overlay_expand: f32,
+    quick_overlay_h: Rc<Cell<f32>>,
+    pub(super) recording_quick_hotkey: bool,
+    pub(super) quick_hotkey_record_hint: Option<&'static str>,
     model_menu_p: f32,
     theme_menu_p: f32,
     override_banner_p: f32,
@@ -214,6 +217,10 @@ impl Default for SettingsUiState {
             value_pulses: HashMap::new(),
             predictions_expand: 0.0,
             predictions_h: Rc::new(Cell::new(0.0)),
+            quick_overlay_expand: 0.0,
+            quick_overlay_h: Rc::new(Cell::new(0.0)),
+            recording_quick_hotkey: false,
+            quick_hotkey_record_hint: None,
             model_menu_p: 0.0,
             theme_menu_p: 0.0,
             override_banner_p: 0.0,
@@ -596,6 +603,8 @@ impl SettingsUiState {
     /// Resets transient confirmation and animation state when Settings closes while preserving `active_tab`.
     pub fn on_close(&mut self) {
         self.confirm_reset = false;
+        self.recording_quick_hotkey = false;
+        self.quick_hotkey_record_hint = None;
         self.modal_anim = None;
         self.pane_opened_at = None;
         self.search_results_opened_at = None;
@@ -715,6 +724,24 @@ pub struct SettingsSearchEntry {
     pub keywords: &'static str,
 }
 
+fn tray_description(text: Language, available: bool) -> &'static str {
+    if !available {
+        text.settings_minimize_to_tray_unavailable()
+    } else if cfg!(target_os = "macos") {
+        text.settings_minimize_to_tray_desc_macos()
+    } else {
+        text.settings_minimize_to_tray_desc()
+    }
+}
+
+fn overlay_description(text: Language) -> &'static str {
+    if crate::tray::GLOBAL_HOTKEY_SUPPORTED {
+        text.settings_quick_overlay_desc()
+    } else {
+        text.settings_quick_overlay_unavailable()
+    }
+}
+
 /// Returns all searchable settings entries in display order.
 pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
     vec![
@@ -780,6 +807,20 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             title: text.settings_prediction_timeout(),
             description: text.settings_prediction_timeout_desc(),
             keywords: "predict timeout ms milliseconds latency",
+        },
+        SettingsSearchEntry {
+            id: "minimize-to-tray",
+            tab: SettingsTab::General,
+            title: text.settings_minimize_to_tray(),
+            description: tray_description(text, cfg!(any(windows, target_os = "macos"))),
+            keywords: "tray minimize close background hide dock taskbar efficiency",
+        },
+        SettingsSearchEntry {
+            id: "quick-overlay",
+            tab: SettingsTab::General,
+            title: text.settings_quick_overlay(),
+            description: overlay_description(text),
+            keywords: "quick composer overlay global hotkey shortcut always on top alt+space option+space ctrl+space",
         },
         SettingsSearchEntry {
             id: "version",
@@ -1285,6 +1326,11 @@ impl UtterApp {
             } else {
                 0.0
             };
+            self.settings_ui.quick_overlay_expand = if self.settings.quick_overlay_enabled {
+                1.0
+            } else {
+                0.0
+            };
             self.settings_ui.model_menu_p = if self.model_dropdown_open { 1.0 } else { 0.0 };
             self.settings_ui.theme_menu_p = if self.theme_dropdown_open { 1.0 } else { 0.0 };
             self.settings_ui.override_banner_p = if self.session_model_override.is_some() {
@@ -1352,6 +1398,11 @@ impl UtterApp {
         if !self.settings_ui.initialized_live {
             self.settings_ui.initialized_live = true;
             self.settings_ui.predictions_expand = if self.settings.composer.predictions {
+                1.0
+            } else {
+                0.0
+            };
+            self.settings_ui.quick_overlay_expand = if self.settings.quick_overlay_enabled {
                 1.0
             } else {
                 0.0
@@ -1439,6 +1490,12 @@ impl UtterApp {
             MotionCue::SettingsAccordion,
             &mut ui.predictions_expand,
             self.settings.composer.predictions,
+            dt,
+        );
+        running |= mode.approach(
+            MotionCue::SettingsAccordion,
+            &mut ui.quick_overlay_expand,
+            self.settings.quick_overlay_enabled,
             dt,
         );
         running |= mode.approach(
@@ -3171,6 +3228,338 @@ impl UtterApp {
             input_rows.push(acc);
         }
 
+        let can_hide = self.tray.can_hide_to_tray();
+        let tray_desc = tray_description(text, can_hide);
+        let overlay_desc = overlay_description(text);
+        let overlay_expand = self.settings_ui.quick_overlay_expand;
+        let bw = px(theme.border_width());
+        let hp_open = self.hover_p("gen:overlay_open", HOVER_CONTROL, cx);
+        let open_now = div()
+            .id("quick-overlay-open-now-btn")
+            .role(Role::Button)
+            .tab_index(0)
+            .px_2p5()
+            .py_1()
+            .rounded(radius::MD)
+            .border(bw)
+            .border_color(hover_mix(theme.hairline(), theme.border_strong(), hp_open))
+            .bg(hover_mix(
+                theme.control_track_bg(),
+                theme.surface_2,
+                hp_open,
+            ))
+            .text_size(typography::SM)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg)
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                this.set_hover("gen:overlay_open", *h, cx);
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.settings_open {
+                    cx.stop_propagation();
+                    let _ = this
+                        .tray_events_tx
+                        .send(crate::tray::TrayEvent::ToggleQuickOverlay);
+                }
+            }))
+            .child(text.settings_quick_overlay_open_now());
+
+        let mut desktop_rows = vec![if can_hide {
+            self.settings_toggle_row(
+                "minimize-to-tray",
+                text.settings_minimize_to_tray(),
+                Some(tray_desc.into()),
+                self.settings.minimize_to_tray,
+                theme,
+                cx,
+                |this, on, cx| {
+                    this.settings.minimize_to_tray = on;
+                    this.persist();
+                    cx.notify();
+                },
+            )
+            .into_any_element()
+        } else {
+            settings_row_layout(
+                theme,
+                text.settings_minimize_to_tray(),
+                Some(tray_desc.into()),
+                div().into_any_element(),
+            )
+            .into_any_element()
+        }];
+        if crate::tray::GLOBAL_HOTKEY_SUPPORTED {
+            desktop_rows.push(
+                self.settings_toggle_row(
+                    "quick-overlay-toggle",
+                    text.settings_quick_overlay(),
+                    Some(overlay_desc.into()),
+                    self.settings.quick_overlay_enabled,
+                    theme,
+                    cx,
+                    |this, on, cx| {
+                        this.settings.quick_overlay_enabled = on;
+                        if !on {
+                            this.settings_ui.recording_quick_hotkey = false;
+                            this.settings_ui.quick_hotkey_record_hint = None;
+                        }
+                        this.sync_quick_overlay_hotkey();
+                        this.persist();
+                        cx.notify();
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+        if !crate::tray::GLOBAL_HOTKEY_SUPPORTED {
+            desktop_rows.push(
+                settings_row_layout(
+                    theme,
+                    text.settings_quick_overlay(),
+                    Some(overlay_desc.into()),
+                    open_now.into_any_element(),
+                )
+                .into_any_element(),
+            );
+        } else if overlay_expand > 0.001 {
+            let hotkey_pulse =
+                self.settings_ui
+                    .value_pulse_amount("gen:quick_hotkey", Instant::now(), motion);
+            let recording = self.settings_ui.recording_quick_hotkey;
+            let record_hint = self.settings_ui.quick_hotkey_record_hint;
+            let current_hotkey = self.settings.quick_overlay_hotkey.clone();
+            let parsed = crate::tray::GlobalHotkey::parse(&current_hotkey);
+            let hotkey_keys = parsed.map(|hk| hk.display_keys()).unwrap_or_default();
+            let status = self.tray.hotkey_status();
+            let hp_record = self.hover_p("gen:hotkey_record", HOVER_CONTROL, cx);
+            let preset_pills = crate::tray::PRESET_QUICK_OVERLAY_HOTKEYS
+                .into_iter()
+                .enumerate()
+                .map(|(idx, preset)| {
+                    let is_active = current_hotkey.eq_ignore_ascii_case(preset);
+                    let label = crate::tray::GlobalHotkey::parse(preset)
+                        .map(|hk| hk.display_keys().join("+"))
+                        .unwrap_or_else(|| preset.to_string());
+                    let key_id: &'static str = match idx {
+                        0 => "gen:hk_preset_0",
+                        1 => "gen:hk_preset_1",
+                        2 => "gen:hk_preset_2",
+                        _ => "gen:hk_preset_3",
+                    };
+                    let hp = self.hover_p(key_id, HOVER_CONTROL, cx);
+                    div()
+                        .id(key_id)
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .px_2p5()
+                        .py_1()
+                        .rounded(radius::MD)
+                        .border(bw)
+                        .border_color(if is_active {
+                            theme.accent
+                        } else {
+                            hover_mix(theme.hairline(), theme.border_strong(), hp)
+                        })
+                        .bg(if is_active {
+                            theme.accent_soft
+                        } else {
+                            hover_mix(theme.control_track_bg(), theme.surface_2, hp)
+                        })
+                        .text_size(typography::CAPTION)
+                        .font_family(FONT_MONO)
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            theme.accent_ink
+                        } else {
+                            hover_mix(theme.muted, theme.fg, hp)
+                        })
+                        .cursor_pointer()
+                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                            this.set_hover(key_id, *h, cx);
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.settings_open {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            this.pending_settings_focus = true;
+                            this.settings_ui.recording_quick_hotkey = false;
+                            this.settings_ui.quick_hotkey_record_hint = None;
+                            this.settings.quick_overlay_hotkey = preset.to_string();
+                            this.sync_quick_overlay_hotkey();
+                            this.settings_ui.trigger_value_pulse(
+                                "gen:quick_hotkey",
+                                Instant::now(),
+                                this.settings.motion,
+                            );
+                            this.persist();
+                            cx.notify();
+                        }))
+                        .child(label)
+                })
+                .collect::<Vec<_>>();
+
+            let overlay_sub_block = div()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(setting_row_copy(
+                            theme,
+                            text.settings_quick_overlay_hotkey(),
+                            Some(text.settings_quick_overlay_hotkey_desc().into()),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(hotkey_pulse > 0.01, |el| {
+                                            el.bg(with_alpha(theme.accent_soft, hotkey_pulse * 0.8))
+                                                .rounded(radius::SM)
+                                        })
+                                        .children(
+                                            hotkey_keys
+                                                .into_iter()
+                                                .map(|k| shortcut_cap(&k, theme)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("quick-overlay-record-btn")
+                                        .role(Role::Button)
+                                        .tab_index(0)
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(radius::MD)
+                                        .border(bw)
+                                        .border_color(if recording {
+                                            theme.accent
+                                        } else {
+                                            hover_mix(
+                                                theme.hairline(),
+                                                theme.border_strong(),
+                                                hp_record,
+                                            )
+                                        })
+                                        .bg(if recording {
+                                            theme.accent_soft
+                                        } else {
+                                            hover_mix(
+                                                theme.control_track_bg(),
+                                                theme.surface_2,
+                                                hp_record,
+                                            )
+                                        })
+                                        .text_size(typography::SM)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if recording {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.fg
+                                        })
+                                        .cursor_pointer()
+                                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                            this.set_hover("gen:hotkey_record", *h, cx);
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.settings_open {
+                                                return;
+                                            }
+                                            cx.stop_propagation();
+                                            this.pending_settings_focus = true;
+                                            let next = !this.settings_ui.recording_quick_hotkey;
+                                            this.settings_ui.recording_quick_hotkey = next;
+                                            this.settings_ui.quick_hotkey_record_hint = None;
+                                            this.sync_quick_overlay_hotkey();
+                                            cx.notify();
+                                        }))
+                                        .child(if recording {
+                                            text.settings_quick_overlay_recording()
+                                        } else {
+                                            text.settings_quick_overlay_record()
+                                        }),
+                                )
+                                .child(open_now),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .children(preset_pills),
+                        )
+                        .when(self.settings.quick_overlay_enabled, |el| {
+                            let status_text = if let Some(hint) = record_hint {
+                                (hint.to_string(), theme.danger)
+                            } else if recording || parsed.is_none() {
+                                (
+                                    text.settings_quick_overlay_need_mod().to_string(),
+                                    theme.muted,
+                                )
+                            } else if status == crate::tray::HotkeyStatus::Registered {
+                                (
+                                    text.settings_quick_overlay_active().to_string(),
+                                    theme.accent_ink,
+                                )
+                            } else if status == crate::tray::HotkeyStatus::Failed {
+                                (
+                                    text.settings_quick_overlay_conflict(&current_hotkey),
+                                    theme.danger,
+                                )
+                            } else {
+                                (
+                                    text.settings_quick_overlay_pending().to_string(),
+                                    theme.muted,
+                                )
+                            };
+                            el.child(
+                                div()
+                                    .text_size(typography::CAPTION)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(status_text.1)
+                                    .child(status_text.0),
+                            )
+                        }),
+                )
+                .into_any_element();
+            if let Some(acc) = accordion_wrap(
+                overlay_expand,
+                &self.settings_ui.quick_overlay_h,
+                112.0,
+                overlay_sub_block,
+            ) {
+                desktop_rows.push(acc);
+            }
+        }
+
         div()
             .flex()
             .flex_col()
@@ -3262,6 +3651,13 @@ impl UtterApp {
             ))
             .child(settings_stagger_el(
                 2,
+                pane_at,
+                pane_dir,
+                motion,
+                settings_section_group(theme, text.settings_group_desktop_tray(), desktop_rows),
+            ))
+            .child(settings_stagger_el(
+                3,
                 pane_at,
                 pane_dir,
                 motion,
@@ -3852,14 +4248,23 @@ impl UtterApp {
             &["Enter"]
         };
 
+        let quick_overlay_owned = self
+            .registered_quick_hotkey()
+            .map(|hk| hk.display_keys())
+            .unwrap_or_else(|| vec![text.shortcut_off().to_string()]);
+        let quick_overlay_refs: Vec<&str> =
+            quick_overlay_owned.iter().map(String::as_str).collect();
+
         let workspace_rows: Vec<AnyElement> = [
             (text.new_chat(), &[mod_key, "K"][..]),
             (text.shortcut_new_tab(), &[mod_key, "T"][..]),
             (text.shortcut_close_tab(), &[mod_key, "W"][..]),
             (text.shortcut_jump_tab(), &[mod_key, "1–9"][..]),
             (text.shortcut_cycle_tabs(), cycle_keys),
+            (text.shortcut_quick_overlay(), quick_overlay_refs.as_slice()),
             (text.shortcut_open_settings(), &[mod_key, ","][..]),
             (text.shortcut_search_settings(), &[mod_key, "F"][..]),
+            (text.shortcut_quit_app(), &[mod_key, "Q"][..]),
         ]
         .into_iter()
         .map(|(label, keys)| shortcut_row_layout(theme, label, keys).into_any_element())

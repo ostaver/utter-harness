@@ -464,6 +464,15 @@ pub struct Settings {
     /// Draws hairline edges, dividers and focus rings around surfaces.
     #[serde(default)]
     pub contrast: bool,
+    /// Closing the main window hides it to the system tray (or Dock/background on macOS).
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    /// Opt-in global shortcut that toggles the always-on-top Quick Composer overlay.
+    #[serde(default)]
+    pub quick_overlay_enabled: bool,
+    /// Canonical chord for the Quick Composer overlay (e.g. `"Ctrl+Space"`).
+    #[serde(default = "default_quick_overlay_hotkey")]
+    pub quick_overlay_hotkey: String,
 
     // Harness (agent tools) configuration
     #[serde(default)]
@@ -498,6 +507,10 @@ fn default_temperature() -> f64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_quick_overlay_hotkey() -> String {
+    crate::tray::DEFAULT_QUICK_OVERLAY_HOTKEY.to_string()
 }
 
 fn default_harness_max_iterations() -> u32 {
@@ -563,6 +576,9 @@ impl std::fmt::Debug for Settings {
             .field("motion", &self.motion)
             .field("language", &self.language)
             .field("contrast", &self.contrast)
+            .field("minimize_to_tray", &self.minimize_to_tray)
+            .field("quick_overlay_enabled", &self.quick_overlay_enabled)
+            .field("quick_overlay_hotkey", &self.quick_overlay_hotkey)
             .field("harness_enabled", &self.harness_enabled)
             .field("harness_auto_approve", &self.harness_auto_approve)
             .field("harness_max_iterations", &self.harness_max_iterations)
@@ -605,6 +621,9 @@ impl Default for Settings {
             motion: MotionMode::Full,
             language: Language::default(),
             contrast: false,
+            minimize_to_tray: true,
+            quick_overlay_enabled: false,
+            quick_overlay_hotkey: default_quick_overlay_hotkey(),
             harness_enabled: false,
             harness_auto_approve: true,
             harness_max_iterations: default_harness_max_iterations(),
@@ -801,6 +820,29 @@ mod motion_settings_tests {
             serde_json::to_value(&settings).unwrap()["motion"],
             serde_json::json!("none")
         );
+    }
+
+    #[test]
+    fn tray_and_quick_overlay_settings_default_and_round_trip() {
+        let legacy: Settings = serde_json::from_str(r#"{"sendOnEnter":false}"#).unwrap();
+        assert!(legacy.minimize_to_tray);
+        assert!(!legacy.quick_overlay_enabled);
+        assert_eq!(
+            legacy.quick_overlay_hotkey,
+            crate::tray::DEFAULT_QUICK_OVERLAY_HOTKEY
+        );
+
+        let custom = Settings {
+            minimize_to_tray: false,
+            quick_overlay_enabled: true,
+            quick_overlay_hotkey: "Ctrl+Alt+U".into(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&custom).unwrap();
+        let back: Settings = serde_json::from_value(json).unwrap();
+        assert!(!back.minimize_to_tray);
+        assert!(back.quick_overlay_enabled);
+        assert_eq!(back.quick_overlay_hotkey, "Ctrl+Alt+U");
     }
 }
 

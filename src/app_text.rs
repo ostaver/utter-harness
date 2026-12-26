@@ -95,6 +95,42 @@ labels! {
     tab_menu_markdown_preview => "tab.menu.markdown_preview", "Open Markdown preview";
     tab_menu_reveal_explorer => "tab.menu.reveal_explorer", "Reveal in file explorer";
     tab_menu_open_terminal => "tab.menu.open_terminal", "Open in terminal";
+    tray_open_app => "tray.open_app", "Open Utter Harness";
+    tray_hide_to_tray => "tray.hide_to_tray", "Hide to tray";
+    tray_quick_composer => "tray.quick_composer", "Quick composer";
+    tray_quit => "tray.quit", "Quit Utter Harness";
+    settings_group_desktop_tray => "settings.group.desktop_tray", "Desktop & Tray";
+    settings_minimize_to_tray => "settings.minimize_to_tray", "Minimize to tray";
+    settings_minimize_to_tray_desc => "settings.minimize_to_tray_desc", "Closing the window keeps Utter running quietly in the tray with animations stopped. Use Ctrl+Q (or Quit in the tray menu) to exit.";
+    settings_minimize_to_tray_desc_macos => "settings.minimize_to_tray_desc_macos", "Closing the window hides Utter in the background with animations stopped. Reopen it from the Dock or press ⌘Q to quit.";
+    settings_minimize_to_tray_unavailable => "settings.minimize_to_tray_unavailable", "System tray integration is not available on this platform yet. Closing the window exits the app.";
+    settings_quick_overlay => "settings.quick_overlay", "Quick composer overlay";
+    settings_quick_overlay_desc => "settings.quick_overlay_desc", "Register a global shortcut to toggle a compact always-on-top composer from anywhere. Disabled by default.";
+    settings_quick_overlay_unavailable => "settings.quick_overlay_unavailable", "Global shortcuts are not available on this platform yet. You can still open the quick composer below.";
+    settings_quick_overlay_hotkey => "settings.quick_overlay_hotkey", "Global shortcut";
+    settings_quick_overlay_hotkey_desc => "settings.quick_overlay_hotkey_desc", "Pick a preset or record your own chord with Ctrl, Alt, or Super/Cmd.";
+    settings_quick_overlay_record => "settings.quick_overlay_record", "Record";
+    settings_quick_overlay_recording => "settings.quick_overlay_recording", "Press keys…";
+    settings_quick_overlay_open_now => "settings.quick_overlay_open_now", "Open now";
+    settings_quick_overlay_active => "settings.quick_overlay_active", "Registered";
+    settings_quick_overlay_pending => "settings.quick_overlay_pending", "Registering…";
+    settings_quick_overlay_need_mod => "settings.quick_overlay_need_mod", "Include Ctrl, Alt, or Super/Cmd with a key (Esc cancels).";
+    shortcut_quit_app => "shortcut.quit_app", "Quit Utter Harness";
+    shortcut_quick_overlay => "shortcut.quick_overlay", "Quick composer overlay";
+    shortcut_off => "shortcut.off", "Off";
+    quick_overlay_title => "quick_overlay.title", "Quick composer";
+    quick_overlay_placeholder => "quick_overlay.placeholder", "Ask Utter anything…";
+    quick_overlay_new_chat => "quick_overlay.new_chat", "New chat";
+    quick_overlay_current_chat => "quick_overlay.current_chat", "Current chat";
+    quick_overlay_open_main => "quick_overlay.open_main", "Open main window";
+    quick_overlay_close => "quick_overlay.close", "Close quick composer";
+    quick_overlay_send => "quick_overlay.send", "Send";
+    quick_overlay_esc_hint => "quick_overlay.esc_hint", "Esc to hide";
+    quick_overlay_open_failed => "quick_overlay.open_failed", "Could not open Quick Composer.";
+    quick_overlay_blocked => "quick_overlay.blocked", "Finish the current action in the main window first.";
+    quick_overlay_busy => "quick_overlay.busy", "Wait for the reply or choose New chat.";
+    quick_overlay_target_changed => "quick_overlay.target_changed", "Chat changed. Choose a destination again.";
+    quick_overlay_draft => "quick_overlay.draft", "Clear the main draft before running a command.";
     close_panel => "panel.close", "Close panel";
     recent => "recent", "Recent";
     no_conversations => "no.conversations", "No conversations yet.";
@@ -828,6 +864,15 @@ impl Language {
         )
     }
 
+    pub fn window_open_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "window.open_failed",
+            "Could not open the main window: {reason}",
+            reason
+        )
+    }
+
     pub fn window_bounds_save_failed(self, reason: &str) -> String {
         phrase!(
             self,
@@ -998,6 +1043,15 @@ impl Language {
         } else {
             "Ctrl+,"
         }
+    }
+
+    pub fn settings_quick_overlay_conflict(self, hotkey: &str) -> String {
+        phrase!(
+            self,
+            "settings.quick_overlay_conflict",
+            "Could not register {hotkey} (already in use or blocked by OS).",
+            hotkey
+        )
     }
 
     pub fn welcome_title(self, name: &str) -> String {

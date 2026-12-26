@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod messages;
 pub mod modals;
 mod predictive_typing_suggestions;
+pub mod quick_overlay;
 pub mod settings;
 pub mod sidebar;
 pub mod syntax;

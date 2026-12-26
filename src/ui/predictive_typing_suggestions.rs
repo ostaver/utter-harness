@@ -231,7 +231,8 @@ impl UtterApp {
         cx: &mut Context<Self>,
     ) {
         self.cancel_prediction();
-        if !self.settings.composer.predictions
+        if self.hidden_to_tray
+            || !self.settings.composer.predictions
             || route.model.trim().is_empty()
             || self.streaming()
             || self.editing_message_id.is_some()

@@ -27,11 +27,6 @@
 - [ ] Clearer context usage indicator. (Model Schema Build, for each provider)
 - [ ] Smoother expansion when writing multiline prompts.
 
-## Minimize to Tray
-
-- [ ] Implement minimize to tray by default.
-- [ ] Ensure it's optimal, animations stopped, efficiency maxed.
-
 ## Localization (l10n)
 - [ ] Set up Crowdin translations for community localization.
 - [ ] Extract `src/app_text.rs` strings into a translatable source format (e.g., Fluent/JSON) and wire up Crowdin sync + language switcher in Settings.

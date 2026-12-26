@@ -1423,6 +1423,11 @@ impl DnaHelixView {
         }
         visual_changed
     }
+
+    pub fn pause(&mut self) {
+        self.decor_live = false;
+        self.pacer.cancel();
+    }
 }
 
 impl Render for DnaHelixView {
