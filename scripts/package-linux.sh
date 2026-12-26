@@ -63,7 +63,7 @@ STAGE_DIR="$WORK_DIR/$BASE_NAME"
 mkdir -p "$STAGE_DIR" "$OUT_DIR"
 
 cp "$BIN_PATH" "$STAGE_DIR/utter-harness"
-cp -R "$REPO_ROOT/suggestions" "$STAGE_DIR/"
+cp "$REPO_ROOT/assets/chat-start-suggestions.json" "$STAGE_DIR/"
 chmod 755 "$STAGE_DIR/utter-harness"
 cp "$REPO_ROOT/assets/apple-touch-icon.png" "$STAGE_DIR/utter-harness.png"
 cp "$REPO_ROOT/LICENSE" "$STAGE_DIR/LICENSE"
@@ -92,7 +92,7 @@ BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 
 install -Dm755 "$DIR/utter-harness" "$BIN_DIR/utter-harness"
-install -Dm644 -t "$DATA_DIR/utter-harness/suggestions" "$DIR"/suggestions/*.json
+install -Dm644 -t "$DATA_DIR/utter-harness" "$DIR/chat-start-suggestions.json"
 install -Dm644 "$DIR/utter-harness.png" "$DATA_DIR/icons/hicolor/256x256/apps/utter-harness.png"
 install -Dm644 "$DIR/utter-harness.desktop" "$DATA_DIR/applications/utter-harness.desktop"
 install -Dm644 "$DIR/LICENSE" "$DATA_DIR/licenses/utter-harness/LICENSE"

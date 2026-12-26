@@ -37,6 +37,7 @@ Matching IDs keep the local conversation when it is newer or equal; conflicts re
 | File | Contents |
 |---|---|
 | `state.json`, `window.json` | Settings, permissions, tabs and window bounds |
+| `chat-start-suggestions.json` | Editable [Chat Starters](FRONTEND.md#lists-search-and-rendering), including approved custom prompts |
 | `conversations/*.json` | Plaintext chats, attachments and tool history |
 | `secrets.json`, `secrets.pending.json` | Saved API keys, origin bindings, and Sign in with ChatGPT OAuth tokens; pending migration data |
 | `mcp.json` | Optional stdio MCP server configuration (`mcpServers`); server `env` values are redacted in `Debug` and excluded from chat exports and session context |

@@ -103,11 +103,8 @@ pub(crate) struct Suggestion {
     pub prompt: String,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Pack {
-    suggestions: Vec<Suggestion>,
-}
+const FILE: &str = "chat-start-suggestions.json";
+type Library = std::collections::BTreeMap<String, Vec<Suggestion>>;
 
 fn valid_key(key: &str) -> bool {
     !key.is_empty()
@@ -117,13 +114,11 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn validate(name: &str, pack: &Pack) -> Result<()> {
-    let rows = &pack.suggestions;
+fn validate(name: &str, rows: &[Suggestion]) -> Result<()> {
     ensure!(
         name != "general" || rows.len() >= 6,
         "Keep at least 6 general suggestions"
     );
-    ensure!(rows.len() <= LIMIT, "Maximum 50 suggestions");
     for (i, row) in rows.iter().enumerate() {
         ensure!(
             valid_key(&row.id) && !rows[..i].iter().any(|r| r.id == row.id),
@@ -154,16 +149,16 @@ fn bundled() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("Missing executable directory")?;
     let assets = if cfg!(target_os = "macos") {
-        dir.join("../Resources/suggestions")
+        dir.join("../Resources").join(FILE)
     } else {
-        dir.join("suggestions")
+        dir.join(FILE)
     };
-    if assets.is_dir() {
+    if assets.is_file() {
         return Ok(assets);
     }
     #[cfg(target_os = "linux")]
-    if let Some(path) = dirs::data_dir().map(|base| base.join("utter-harness/suggestions"))
-        && path.is_dir()
+    if let Some(path) = dirs::data_dir().map(|base| base.join("utter-harness").join(FILE))
+        && path.is_file()
     {
         return Ok(path);
     }
@@ -173,99 +168,111 @@ fn bundled() -> Result<PathBuf> {
         dir.starts_with(source.join("target")) || cfg!(debug_assertions),
         "Missing packaged suggestions"
     );
-    Ok(source.join("suggestions"))
+    Ok(source.join("assets").join(FILE))
 }
 
-fn pack_path(dir: &Path, name: &str) -> Result<PathBuf> {
-    ensure!(PACKS.contains(&name), "Unknown suggestion pack");
-    let path = dir.join(format!("{name}.json"));
-    let meta = fs::symlink_metadata(&path)?;
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let meta = fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_file() && !super::permission::is_reparse_or_symlink_meta(&path, &meta),
+        meta.is_file() && !super::permission::is_reparse_or_symlink_meta(path, &meta),
         "Expected a regular suggestion file"
     );
-    Ok(path)
+    let (text, truncated) = super::executor::read_bounded_strict_utf8(path, MAX_BYTES)?;
+    ensure!(!truncated, "Suggestion file exceeds 256 KiB");
+    Ok(serde_json::from_str(&text)?)
 }
 
-fn read_pack(dir: &Path, name: &str) -> Result<Pack> {
-    let path = pack_path(dir, name)?;
-    let (text, truncated) = super::executor::read_bounded_strict_utf8(&path, MAX_BYTES)?;
-    ensure!(!truncated, "Suggestion pack exceeds 256 KiB");
-    let mut pack: Pack = serde_json::from_str(&text)?;
-    validate(name, &pack)?;
-    let key = PACKS
-        .into_iter()
-        .find(|&key| key == name)
-        .context("Unknown pack")?;
-    for row in &mut pack.suggestions {
-        row.pack = key;
-    }
-    Ok(pack)
-}
-
-fn directory() -> Result<PathBuf> {
-    let profile = data_dir();
-    let dir = profile.join("suggestions");
-    if !dir.try_exists()? {
-        let source = bundled()?;
-        let stage = profile.join(format!(".suggestions-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&stage)?;
-        let result = (|| -> Result<()> {
-            for name in PACKS {
-                let path = pack_path(&source, name)?;
-                ensure!(
-                    path.metadata()?.len() <= MAX_BYTES,
-                    "Oversized suggestion pack"
-                );
-                fs::copy(path, stage.join(format!("{name}.json")))?;
-            }
-            fs::rename(&stage, &dir)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(stage);
-        }
-        result?;
-    }
+fn check_library(library: &Library) -> Result<usize> {
     ensure!(
-        dir.is_dir() && !super::permission::is_reparse_or_symlink(&dir),
-        "Invalid suggestions directory"
+        library.len() == PACKS.len(),
+        "Unexpected suggestion sections"
     );
-    // Older profiles predate the personal pack. Never replace an existing file.
-    let personal = dir.join("personalized.json");
-    if !personal.try_exists()? {
+    let mut total = 0;
+    for name in PACKS {
+        let rows = library
+            .get(name)
+            .with_context(|| format!("Missing {name}"))?;
+        total += rows.len();
+        ensure!(total <= LIMIT, "Maximum 50 suggestions across all sections");
+        validate(name, rows)?;
+    }
+    Ok(total)
+}
+
+fn save(path: &Path, library: &Library) -> Result<usize> {
+    let total = check_library(library)?;
+    let bytes = serde_json::to_vec_pretty(library)?;
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "Oversized suggestion file");
+    atomic_write(path, &bytes)?;
+    Ok(total)
+}
+
+fn load(profile: &Path) -> Result<Library> {
+    let path = profile.join(FILE);
+    if path.try_exists()? || path.is_symlink() {
+        let library = read_json(&path)?;
+        check_library(&library)?;
+        return Ok(library);
+    }
+
+    // Import once. Leave the old files untouched, including on validation failure.
+    let legacy = profile.join("suggestions");
+    let library = if legacy.try_exists()? {
+        ensure!(
+            legacy.is_dir() && !super::permission::is_reparse_or_symlink(&legacy),
+            "Invalid suggestions directory"
+        );
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldPack {
+            suggestions: Vec<Suggestion>,
+        }
+        let mut library = Library::new();
         let mut room = LIMIT;
         for name in PACKS {
-            if name != "personalized" {
-                room = room.saturating_sub(read_pack(&dir, name)?.suggestions.len());
-            }
+            let old = legacy.join(format!("{name}.json"));
+            let rows = if name == "personalized" && !old.try_exists()? && !old.is_symlink() {
+                // Profiles created before personalization may already be full.
+                let mut defaults: Library = read_json(&bundled()?)?;
+                let mut rows = defaults.remove(name).context("Missing personalized")?;
+                rows.truncate(room);
+                rows
+            } else {
+                read_json::<OldPack>(&old)?.suggestions
+            };
+            room = room.saturating_sub(rows.len());
+            library.insert(name.to_owned(), rows);
         }
-        let mut templates = read_pack(&bundled()?, "personalized")?;
-        templates.suggestions.truncate(room);
-        atomic_write(&personal, &serde_json::to_vec_pretty(&templates)?)?;
-    }
-    Ok(dir)
+        library
+    } else {
+        read_json(&bundled()?)?
+    };
+    save(&path, &library)?;
+    Ok(library)
 }
 
-// Rank reusable sentences without modifying the user's library or resurrecting
-// deleted entries. No transcript text reaches the disk worker.
-fn personalized(dir: &Path, topics: &[Topic]) -> Result<Vec<Suggestion>> {
+fn take_rows(library: &mut Library, name: &'static str) -> Vec<Suggestion> {
+    let mut rows = library.remove(name).unwrap_or_default();
+    for row in &mut rows {
+        row.pack = name;
+    }
+    rows
+}
+
+fn personalized(library: &mut Library, topics: &[Topic]) -> Vec<Suggestion> {
     let active = recurring(topics);
     if active.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let mut pack = read_pack(dir, "personalized")?;
-    Ok(active
+    let mut rows = take_rows(library, "personalized");
+    active
         .into_iter()
         .filter_map(|topic| {
             let id = json!(topic);
-            let idx = pack
-                .suggestions
-                .iter()
-                .position(|row| id == row.id.as_str())?;
-            Some(pack.suggestions.swap_remove(idx))
+            let idx = rows.iter().position(|row| id == row.id.as_str())?;
+            Some(rows.swap_remove(idx))
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn select(
@@ -274,30 +281,35 @@ pub(crate) fn select(
     topics: &[Topic],
 ) -> Result<Vec<Suggestion>> {
     let _guard = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = directory()?;
-    let mut custom = read_pack(&dir, "custom")?.suggestions;
-    let mut personal = personalized(&dir, topics)?;
-    personal.append(&mut custom);
+    let mut library = load(&data_dir())?;
+    let mut personal = personalized(&mut library, topics);
+    let mut custom = take_rows(&mut library, "custom");
+    if personal.is_empty() {
+        personal = custom;
+    } else {
+        personal.append(&mut custom);
+    }
     let mut specific = match project {
-        Some(name) if name != "development" => read_pack(&dir, name)?.suggestions,
+        Some(name) if name != "development" => {
+            let key = PACKS
+                .into_iter()
+                .find(|&key| key == name)
+                .context("Unknown project")?;
+            take_rows(&mut library, key)
+        }
         _ => Vec::new(),
     };
-    let mut base = read_pack(
-        &dir,
+    let mut base = take_rows(
+        &mut library,
         if project.is_some() {
             "development"
         } else {
             "general"
         },
-    )?
-    .suggestions;
-    if project.is_some() && base.len() < 6 {
-        base.extend(read_pack(&dir, "general")?.suggestions);
-    }
-    ensure!(
-        personal.len() + specific.len() + base.len() <= LIMIT,
-        "Maximum 50 suggestions"
     );
+    if base.len() < 6 {
+        base.extend(take_rows(&mut library, "general"));
+    }
     let mut rows = Vec::with_capacity(3);
     // A single custom idea should not occupy a slot on every refresh.
     let mut offset = page.wrapping_mul(3);
@@ -359,9 +371,11 @@ impl Tool for SuggestionsTool {
                 ))),
             "Unexpected suggestion arguments"
         );
-        let dir = directory()?;
-        let mut pack = read_pack(&dir, name)?;
-        let rows = &mut pack.suggestions;
+        let profile = data_dir();
+        let mut library = load(&profile)?;
+        let rows = library
+            .get_mut(name)
+            .context("Missing suggestion section")?;
         if args["action"] == "list" {
             let list: Vec<_> = rows
                 .iter()
@@ -402,22 +416,65 @@ impl Tool for SuggestionsTool {
             }
             _ => anyhow::bail!("Unknown suggestion action"),
         }
-        validate(name, &pack)?;
-        let mut total = pack.suggestions.len();
-        for other in PACKS {
-            if other != name {
-                ctx.ensure_active(self.name())?;
-                total += read_pack(&dir, other)?.suggestions.len();
-            }
-        }
-        ensure!(total <= LIMIT, "Maximum 50 suggestions across all packs");
-        let bytes = serde_json::to_vec_pretty(&pack)?;
-        ensure!(bytes.len() as u64 <= MAX_BYTES, "Oversized suggestion pack");
-        let path = pack_path(&dir, name)?;
         ctx.ensure_active(self.name())?;
-        atomic_write(&path, &bytes)?;
+        let total = save(&profile.join(FILE), &library)?;
         Ok(ToolResult::ok(format!(
             "Updated {name}/{id}; {total} suggestions total"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starter_file_migrates_once_and_preserves_other_sections() -> Result<()> {
+        let profile = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let old = profile.join("suggestions");
+        fs::create_dir_all(&old)?;
+        let defaults: Library = read_json(&bundled()?)?;
+        for (name, rows) in &defaults {
+            if name != "personalized" {
+                fs::write(
+                    old.join(format!("{name}.json")),
+                    serde_json::to_vec(&json!({"suggestions":rows}))?,
+                )?;
+            }
+        }
+        let custom = old.join("custom.json");
+        fs::write(&custom, b"invalid")?;
+        assert!(load(&profile).is_err());
+        assert!(!profile.join(FILE).exists());
+        fs::write(&custom, br#"{"suggestions":[{"id":"local","title":"Local","icon":"code","prompt":"Review my changes"}]}"#)?;
+        let mut library = load(&profile)?;
+        assert_eq!(library["custom"][0].prompt, "Review my changes");
+        assert_eq!(
+            library["personalized"].len(),
+            defaults["personalized"].len()
+        );
+        library.get_mut("custom").unwrap()[0].prompt = "Review my tests".into();
+        save(&profile.join(FILE), &library)?;
+        let loaded = load(&profile)?;
+        assert_eq!(loaded["custom"][0].prompt, "Review my tests");
+        assert_eq!(json!(loaded["general"]), json!(defaults["general"]));
+        assert!(fs::read_to_string(custom)?.contains("Review my changes"));
+        fs::remove_dir_all(profile)?;
+        Ok(())
+    }
+
+    #[test]
+    fn starter_file_seeds_without_folder_and_rejects_invalid_changes() -> Result<()> {
+        let profile = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&profile)?;
+        let mut library = load(&profile)?;
+        assert!(!profile.join("suggestions").exists());
+        let file = profile.join(FILE);
+        let original = fs::read(&file)?;
+        library.get_mut("general").unwrap().truncate(5);
+        assert!(save(&file, &library).is_err());
+        assert_eq!(fs::read(&file)?, original);
+        fs::remove_dir_all(profile)?;
+        Ok(())
     }
 }

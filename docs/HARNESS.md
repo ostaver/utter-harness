@@ -34,7 +34,7 @@ When the reviewer finds a fixable gap, Utter gives the worker its feedback and c
 
 ## New chat suggestions
 
-With Agent Harness enabled, ask for changes such as “Add a custom new-chat suggestion for reviewing a release checklist.” `manage_suggestions` can list IDs and titles, get one entry, add or replace an entry by ID, or remove it. Changes apply on **More ideas** or the next new chat. See [suggestion packs](FRONTEND.md#lists-search-and-rendering) for the file format and limits.
+With Agent Harness enabled, ask for changes such as “Add a custom new-chat suggestion for reviewing a release checklist.” `manage_suggestions` can list IDs and titles, get one entry, add or replace an entry by ID, or remove it. Each `pack` selects a section of [chat-start-suggestions.json](FRONTEND.md#lists-search-and-rendering). Changes apply on **More ideas** or the next new chat.
 
 This tool accepts pack names, not filesystem paths. A matching Deny rule blocks access. Otherwise each call requires one-time approval even with YOLO on. Review the proposed text before approving. Tool arguments and returned data become part of the conversation and can be sent to the provider. Don't put secrets in suggestions.
 

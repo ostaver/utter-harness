@@ -218,7 +218,7 @@ labels! {
     settings_reset_cancel => "settings.reset_cancel", "Cancel";
     empty_title => "empty.title", "What should we build today?";
     starter_refresh => "starter.refresh", "Show different suggestions";
-    starter_failed => "starter.failed", "Couldn’t load suggestions. Check the JSON packs and try More ideas.";
+    starter_failed => "starter.failed", "Couldn’t load suggestions. Check chat-start-suggestions.json and try More ideas.";
     starter_more => "starter.more", "More ideas";
     starter_goal => "starter.goal", "Paused goal";
     starter_recent => "starter.recent", "Recent workspaces";
