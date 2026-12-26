@@ -1,7 +1,9 @@
 use crate::assets::FONT_MONO;
 use crate::models::{AgentPhase, MotionMode};
-use crate::theme::radius;
-use crate::theme::{UtterTheme, color_mix, ease_glide, ease_hover, hover_mix, reveal, with_alpha};
+use crate::theme::{
+    UtterTheme, color_mix, ease_glide, ease_hover, hover_mix, radius, reveal, typography,
+    with_alpha,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::cell::Cell;
@@ -706,6 +708,103 @@ impl StarBorderState {
     }
 }
 
+/// Multi-stop 180° vertical linear gradient (`0%`, `25%`, `50%`, `75%`, `100%`)
+/// rendered with four overlapping bands so scaled displays never show hairline seams.
+pub fn render_vertical_gradient(stops: [Rgba; 5], alpha: f32) -> impl IntoElement {
+    let a = alpha.clamp(0.0, 1.0);
+    let stop = |i: usize| with_alpha(stops[i], stops[i].a * a);
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.0))
+                .h(relative(0.26))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(stop(0), 0.0),
+                    linear_color_stop(stop(1), 0.96),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.25))
+                .h(relative(0.26))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(stop(1), 0.0),
+                    linear_color_stop(stop(2), 0.96),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.50))
+                .h(relative(0.26))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(stop(2), 0.0),
+                    linear_color_stop(stop(3), 0.96),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.75))
+                .bottom_0()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(stop(3), 0.0),
+                    linear_color_stop(stop(4), 1.0),
+                )),
+        )
+}
+
+/// Atmospheric stage gradient overlay plus a subtle specular silver top rim for gradient themes.
+pub fn render_stage_gradient(theme: UtterTheme) -> impl IntoElement {
+    let gs = theme.gradient_strength.clamp(0.0, 1.0);
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(render_vertical_gradient(theme.grad_stage, gs))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top_0()
+                .h(px(1.0))
+                .bg(with_alpha(theme.grad_stops[0], 0.24 * gs)),
+        )
+}
+
+/// Quiet vertical gradient backdrop for outer chrome and the expanded sidebar in gradient themes.
+pub fn render_chrome_gradient(theme: UtterTheme) -> impl IntoElement {
+    let gs = theme.gradient_strength.clamp(0.0, 1.0);
+    let top = theme.chrome_top_bg();
+    let bot = theme.chrome_bottom_bg();
+    let stops = [
+        top,
+        hover_mix(top, bot, 0.25),
+        hover_mix(top, bot, 0.50),
+        hover_mix(top, bot, 0.78),
+        bot,
+    ];
+    render_vertical_gradient(stops, gs)
+}
+
 /// Crisp `-9deg` architectural slant lines backdrop (`.slant-backdrop` in `global.css`),
 /// fading smoothly from 85% opacity at top to 42% at 34% height and 0% at 68% height.
 pub fn render_slant_backdrop(theme: UtterTheme) -> impl IntoElement {
@@ -1324,6 +1423,11 @@ impl DnaHelixView {
         }
         visual_changed
     }
+
+    pub fn pause(&mut self) {
+        self.decor_live = false;
+        self.pacer.cancel();
+    }
 }
 
 impl Render for DnaHelixView {
@@ -1667,7 +1771,7 @@ pub fn render_matrix_pill(
     let grid = matrix_grid(theme, phase, phase_elapsed_s, dot, 1.0);
 
     let label_el = div()
-        .text_size(px(12.5))
+        .text_size(typography::MD)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.fg)
         .child(if phase == AgentPhase::Done || !shimmer {
@@ -1686,10 +1790,10 @@ pub fn render_matrix_pill(
         .opacity(opacity.clamp(0.0, 1.0))
         .flex()
         .items_center()
-        .gap(px(10.0))
-        .pl(px(8.0))
-        .pr(px(13.5))
-        .py(px(6.0))
+        .gap_2p5()
+        .pl_2()
+        .pr_3()
+        .py_1p5()
         .rounded(radius::MD)
         .when(theme.contrast, |el| {
             el.border(px(1.5)).border_color(border_color)
@@ -1701,7 +1805,7 @@ pub fn render_matrix_pill(
         .child(
             div()
                 .font_family(FONT_MONO)
-                .text_size(px(11.5))
+                .text_size(typography::SM)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted)
                 .child(format!("{total_elapsed_s:.1}s")),

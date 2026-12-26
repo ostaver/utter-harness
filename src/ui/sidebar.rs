@@ -1,8 +1,9 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::Conversation;
-use crate::theme::radius;
-use crate::theme::{UtterTheme, ease_glide, hover_mix, mix_shadows, with_alpha};
+use crate::theme::{
+    UtterTheme, ease_glide, hover_mix, mix_shadows, radius, spacing, typography, with_alpha,
+};
 use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON, render_ruled_scrollbar};
 use crate::ui::app::UtterApp;
 use crate::ui::icons::Icon;
@@ -60,20 +61,25 @@ impl UtterApp {
         };
 
         div()
+            .relative()
             .w(sidebar_w)
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
             .bg(theme.sidebar)
+            .when(theme.has_gradient(), |el| {
+                el.child(crate::ui::animations::render_chrome_gradient(theme))
+            })
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .w(px(280.0))
                     .ml(slide_ml)
                     .h_full()
                     .when(motion.expressive(), |el| el.opacity(sb_eased))
-                    .bg(theme.sidebar)
+                    .when(!theme.has_gradient(), |el| el.bg(theme.sidebar))
                     // Top bar: Utter logo + Search + Collapse
                     .child(
                         div()
@@ -82,7 +88,7 @@ impl UtterApp {
                             .flex_shrink_0()
                             .items_center()
                             .justify_between()
-                            .px(px(14.0))
+                            .px_3()
                             .child(
                                 div()
                                     .id("brand-logo")
@@ -90,8 +96,8 @@ impl UtterApp {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
-                                    .pl(px(2.0))
+                                    .gap_2p5()
+                                    .pl_0p5()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -122,7 +128,7 @@ impl UtterApp {
                                         div()
                                             .flex()
                                             .items_baseline()
-                                            .text_size(px(15.0))
+                                            .text_size(typography::TITLE)
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme.fg)
                                             .child("Utter")
@@ -257,7 +263,7 @@ impl UtterApp {
                         let has_q = !self.search_query.is_empty();
                         let hp_clear = self.hover_p("sb:search-clear", HOVER_ICON, cx);
                         let search_view = self.search_input.update(cx, |ti, cx| {
-                            ti.render_styled(theme, window, cx, px(28.0), px(12.0), caret)
+                            ti.render_styled(theme, window, cx, px(28.0), typography::SM, caret)
                                 .into_any_element()
                         });
                         el.child(
@@ -346,9 +352,9 @@ impl UtterApp {
                                 .items_center()
                                 .justify_between()
                                 .rounded(radius::MD)
-                                .px(px(14.0))
-                                .py(px(10.0))
-                                .text_size(px(14.0))
+                                .px_4()
+                                .py_2p5()
+                                .text_size(typography::BODY)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.on_accent)
                                 .bg(hover_mix(theme.accent, theme.accent_hover, hp_new_chat))
@@ -390,13 +396,13 @@ impl UtterApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.5))
+                                        .gap_1()
                                         .flex_shrink_0()
                                         .child(kbd_key("Ctrl", theme))
                                         .child(
                                             div()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
+                                                .text_size(typography::MICRO)
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(crate::theme::with_alpha(
                                                     theme.on_accent,
@@ -423,7 +429,7 @@ impl UtterApp {
                                             .px_2p5()
                                             .pb_2()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(10.5))
+                                            .text_size(typography::CAPTION)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.muted)
                                             .child(recent),
@@ -436,8 +442,8 @@ impl UtterApp {
                                         div()
                                             .px_2p5()
                                             .pt_2()
-                                            .text_size(px(12.0))
-                                            .line_height(relative(1.5))
+                                            .text_size(typography::SM)
+                                            .line_height(typography::LEADING_NORMAL)
                                             .text_color(theme.muted)
                                             .child(if has_query {
                                                 text.no_matching_conversations()
@@ -536,11 +542,11 @@ impl UtterApp {
                                         .track_scroll(&self.sidebar_search.scroll)
                                         .with_width_from_item(Some(measure_row))
                                         .flex_1()
-                                        .pl(px(12.0))
+                                        .pl_3()
                                         .pr(if show_chat_scrollbar {
-                                            px(18.0)
+                                            spacing::XXL
                                         } else {
-                                            px(12.0)
+                                            spacing::LG
                                         })
                                         .pb_4(),
                                     )
@@ -614,7 +620,7 @@ impl UtterApp {
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .whitespace_nowrap()
-                                            .text_size(px(11.0))
+                                            .text_size(typography::CAPTION)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.muted)
                                             .child(status_label),
@@ -745,7 +751,7 @@ impl UtterApp {
         let slot = div().flex().flex_col().size_full().pb_1();
         if self.renaming_chat_id.as_deref() == Some(id.as_str()) {
             let rename_view = self.rename_input.update(cx, |ti, cx| {
-                ti.render_styled(theme, window, cx, px(32.0), px(12.5), caret)
+                ti.render_styled(theme, window, cx, px(32.0), typography::MD, caret)
                     .into_any_element()
             });
             return slot
@@ -833,9 +839,9 @@ impl UtterApp {
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(10.0))
-                        .pl(px(11.0))
-                        .py(px(8.0))
+                        .gap_2p5()
+                        .pl_3()
+                        .py_2()
                         .child(Icon::Chat.render(
                             px(16.0),
                             if is_active {
@@ -850,7 +856,7 @@ impl UtterApp {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.0))
+                                .text_size(typography::MD)
                                 .font_weight(if is_active {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -1318,7 +1324,7 @@ fn kbd_key(label: &str, theme: crate::theme::UtterTheme) -> Div {
         .justify_center()
         .min_w(px(20.0))
         .h(px(20.0))
-        .px(px(5.5))
+        .px_1p5()
         .rounded(radius::XS)
         .when(theme.contrast, |el| {
             el.border_1()
@@ -1327,7 +1333,7 @@ fn kbd_key(label: &str, theme: crate::theme::UtterTheme) -> Div {
         .bg(crate::theme::with_alpha(theme.on_accent, 0.14))
         .shadow(theme.shadow_kbd_key())
         .font_family(FONT_MONO)
-        .text_size(px(10.0))
+        .text_size(typography::MICRO)
         .font_weight(FontWeight::BOLD)
         .text_color(theme.on_accent)
         .child(label.to_string())

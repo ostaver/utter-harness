@@ -1,0 +1,267 @@
+{
+  "general": [
+    {
+      "id": "web",
+      "icon": "code",
+      "title": "Build a web app",
+      "prompt": "Help me build a web app. Ask me who it’s for and what it should do, then propose a small first version we can try."
+    },
+    {
+      "id": "feature",
+      "icon": "sparkles",
+      "title": "Turn an idea into a feature plan",
+      "prompt": "Help me turn an idea into a feature plan. Ask about the problem and constraints first, then outline the smallest useful version and how to test it."
+    },
+    {
+      "id": "debug",
+      "icon": "search",
+      "title": "Help me debug an error",
+      "prompt": "Help me debug an error. Ask for the error message, what I expected, and the smallest example that reproduces it. Then walk me through a fix."
+    },
+    {
+      "id": "automate",
+      "icon": "terminal",
+      "title": "Automate a repetitive task",
+      "prompt": "Ask me which steps I repeat and what system I use. Design a small script with a dry run and show me how to check the result."
+    },
+    {
+      "id": "design",
+      "icon": "palette",
+      "title": "Sketch a screen for my app",
+      "prompt": "Ask what the user needs to accomplish, then sketch two layouts in text. Include the empty state and explain the tradeoffs."
+    },
+    {
+      "id": "learn",
+      "icon": "book-open",
+      "title": "Teach me with a tiny example",
+      "prompt": "Ask which concept I want to learn and which language I know. Explain it with a runnable example, then give me one exercise."
+    },
+    {
+      "id": "data",
+      "icon": "database",
+      "title": "Design a data model",
+      "prompt": "Ask what data my app needs to store and how it will be queried. Propose a schema with constraints and example queries."
+    },
+    {
+      "id": "cases",
+      "icon": "shield",
+      "title": "Find edge cases in my code",
+      "prompt": "Ask for a function and its intended behavior. Find the smallest inputs that expose bugs, then turn them into regression tests."
+    },
+    {
+      "id": "choose",
+      "icon": "bulb",
+      "title": "Compare two technical approaches",
+      "prompt": "Ask which approaches I’m considering and what constraints matter. Compare them on a realistic example and recommend one."
+    }
+  ],
+  "development": [
+    {
+      "id": "tour",
+      "icon": "folder",
+      "title": "Walk me through this codebase",
+      "prompt": "Give me a short tour of this project. Trace one feature from its entry point to the code that does the work, with file references. Don’t change any files."
+    },
+    {
+      "id": "review",
+      "icon": "search",
+      "title": "Review my uncommitted changes",
+      "prompt": "Review my staged and unstaged changes for regressions and missing tests. Start with the highest-impact findings and cite files and lines. Don’t edit anything."
+    },
+    {
+      "id": "coverage",
+      "icon": "shield",
+      "title": "Find a missing regression test",
+      "prompt": "Trace one risky behavior through this project and its tests. Show me a missing case, the input, and the expected result. Don’t edit files."
+    },
+    {
+      "id": "setup",
+      "icon": "file-text",
+      "title": "Check the setup instructions",
+      "prompt": "Compare the README setup steps with the actual project configuration. Flag missing prerequisites or outdated commands without running them."
+    },
+    {
+      "id": "performance",
+      "icon": "chart",
+      "title": "Plan a performance investigation",
+      "prompt": "Trace one likely hot path in this project. Separate evidence from guesses and propose a small benchmark before suggesting changes."
+    },
+    {
+      "id": "simplify",
+      "icon": "compact",
+      "title": "Find a small refactor worth doing",
+      "prompt": "Find one place where this project duplicates logic. Show a small behavior-preserving refactor and how to verify it. Don’t edit files."
+    },
+    {
+      "id": "run",
+      "icon": "terminal",
+      "title": "How do I run this project?",
+      "prompt": "Inspect the project’s entry points and configuration. Give me the shortest local run and test instructions without executing commands."
+    },
+    {
+      "id": "flow",
+      "icon": "database",
+      "title": "Trace how data moves",
+      "prompt": "Follow one input through validation, transformation and storage or output. Cite the files and explain what happens on failure."
+    },
+    {
+      "id": "history",
+      "icon": "book-open",
+      "title": "Summarize recent development",
+      "prompt": "Review recent local commit history and summarize the main changes, open questions and areas I should check next. Don’t change anything."
+    }
+  ],
+  "rust": [
+    {
+      "id": "rust",
+      "icon": "code",
+      "title": "Map the Rust crates",
+      "prompt": "Read the Cargo manifests and trace the crate boundaries. Identify the binaries, libraries and the narrowest test command for each."
+    },
+    {
+      "id": "ownership",
+      "icon": "bolt",
+      "title": "Spot unnecessary Rust clones",
+      "prompt": "Inspect a frequently used Rust path for avoidable clones or allocations. Explain ownership constraints and how to measure an improvement."
+    },
+    {
+      "id": "rusterrors",
+      "icon": "book-open",
+      "title": "Trace a Rust error to the user",
+      "prompt": "Follow one fallible operation through Result conversions and error reporting. Show where diagnostic context is preserved or lost."
+    }
+  ],
+  "python": [
+    {
+      "id": "python",
+      "icon": "terminal",
+      "title": "Set up a Python environment",
+      "prompt": "Inspect Python version and dependency files. Suggest isolated setup and test commands using this project’s tooling. Don’t install anything."
+    },
+    {
+      "id": "imports",
+      "icon": "code",
+      "title": "Map Python imports",
+      "prompt": "Trace the main Python package imports and point out import-time side effects or circular dependencies. Don’t edit files."
+    },
+    {
+      "id": "pytests",
+      "icon": "book-open",
+      "title": "Map Python test fixtures",
+      "prompt": "Trace how one Python test sets up data, isolates side effects and cleans up. Flag dependencies on test order or local state."
+    }
+  ],
+  "javascript": [
+    {
+      "id": "js",
+      "icon": "terminal",
+      "title": "Explain the package scripts",
+      "prompt": "Read package.json and the lockfiles. Explain how to start, build and test this project with its package manager. Don’t run scripts."
+    },
+    {
+      "id": "bundle",
+      "icon": "code",
+      "title": "Trace the JavaScript entry point",
+      "prompt": "Trace the application entry module through its imports. Show which dependencies load eagerly and which are deferred."
+    },
+    {
+      "id": "jstests",
+      "icon": "book-open",
+      "title": "Map the JavaScript test setup",
+      "prompt": "Inspect the test runner configuration and show how to run one test. Explain how it handles modules, mocks and the browser environment."
+    }
+  ],
+  "go": [
+    {
+      "id": "go",
+      "icon": "code",
+      "title": "Map the Go packages",
+      "prompt": "Read go.mod and trace one command through the packages it calls. Identify the smallest relevant go test command."
+    },
+    {
+      "id": "goroutines",
+      "icon": "bolt",
+      "title": "Trace goroutine lifetimes",
+      "prompt": "Trace how this Go project starts and stops concurrent work. Look for blocked sends, leaked goroutines or missed cancellation paths."
+    }
+  ],
+  "dotnet": [
+    {
+      "id": "dotnet",
+      "icon": "code",
+      "title": "Explain the .NET solution",
+      "prompt": "Map the .NET projects, target frameworks and project references. Show the build and focused test commands without running them."
+    },
+    {
+      "id": "async",
+      "icon": "bolt",
+      "title": "Trace an async .NET operation",
+      "prompt": "Follow one async operation from its caller to I/O. Check whether cancellation and errors reach the caller, with file references."
+    }
+  ],
+  "jvm": [
+    {
+      "id": "jvm",
+      "icon": "code",
+      "title": "Explain the JVM build",
+      "prompt": "Inspect the build files and explain the modules, JDK requirements and test tasks. Don’t run the build."
+    },
+    {
+      "id": "jvmtests",
+      "icon": "search",
+      "title": "Map the JVM test suites",
+      "prompt": "Explain how unit and integration tests are organized and selected in this build. Show the command for one focused test without running it."
+    }
+  ],
+  "custom": [],
+  "personalized": [
+    {
+      "id": "performance",
+      "icon": "bolt",
+      "title": "Find a performance bottleneck",
+      "prompt": "Help me isolate a slow operation and design a small benchmark to measure the improvement."
+    },
+    {
+      "id": "testing",
+      "icon": "shield",
+      "title": "Turn a bug into a regression test",
+      "prompt": "Help me turn a recently fixed bug into a focused regression test that fails before the fix."
+    },
+    {
+      "id": "review",
+      "icon": "search",
+      "title": "Review a change for regressions",
+      "prompt": "Review a change for behavioral regressions, prioritize concrete risks and suggest the smallest fixes."
+    },
+    {
+      "id": "design",
+      "icon": "palette",
+      "title": "Polish an interface",
+      "prompt": "Help me improve the spacing, visual hierarchy and interaction states of a screen without changing its core workflow."
+    },
+    {
+      "id": "debug",
+      "icon": "terminal",
+      "title": "Isolate the cause of a failure",
+      "prompt": "Help me narrow a failure down to a minimal reproducer and explain the root cause before changing anything."
+    },
+    {
+      "id": "refactor",
+      "icon": "compact",
+      "title": "Simplify a complicated code path",
+      "prompt": "Help me simplify a complicated code path while preserving its public behavior and removing unnecessary duplication."
+    },
+    {
+      "id": "documentation",
+      "icon": "book-open",
+      "title": "Write a practical guide",
+      "prompt": "Help me turn a technical workflow into a short guide with a working example and troubleshooting steps."
+    },
+    {
+      "id": "planning",
+      "icon": "bulb",
+      "title": "Break a feature into small steps",
+      "prompt": "Help me plan a feature in independently verifiable steps, starting with the smallest useful version."
+    }
+  ]
+}

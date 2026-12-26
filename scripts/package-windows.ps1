@@ -37,9 +37,10 @@ try {
     New-Item -ItemType Directory -Path $Out -Force | Out-Null
 
     Copy-Item -LiteralPath $Exe -Destination (Join-Path $StageDir "Utter Harness.exe")
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "assets\chat-start-suggestions.json") -Destination $StageDir
     Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $StageDir "LICENSE")
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "assets\fonts\OFL-Inter.txt") -Destination (Join-Path $StageDir "OFL-Inter.txt")
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "assets\fonts\OFL-JetBrainsMono.txt") -Destination (Join-Path $StageDir "OFL-JetBrainsMono.txt")
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "assets\system\fonts\OFL-Inter.txt") -Destination (Join-Path $StageDir "OFL-Inter.txt")
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "assets\system\fonts\OFL-JetBrainsMono.txt") -Destination (Join-Path $StageDir "OFL-JetBrainsMono.txt")
 
     $readme = @"
 Utter Harness — Windows Portable Package

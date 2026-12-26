@@ -48,13 +48,6 @@ macro_rules! labels {
 }
 
 #[derive(Debug, Clone)]
-pub struct StarterSuggestionCopy {
-    pub icon: &'static str,
-    pub label: &'static str,
-    pub prompt: &'static str,
-}
-
-#[derive(Debug, Clone)]
 pub struct FormattedResponseSuggestion {
     pub title: String,
     pub description: String,
@@ -102,6 +95,42 @@ labels! {
     tab_menu_markdown_preview => "tab.menu.markdown_preview", "Open Markdown preview";
     tab_menu_reveal_explorer => "tab.menu.reveal_explorer", "Reveal in file explorer";
     tab_menu_open_terminal => "tab.menu.open_terminal", "Open in terminal";
+    tray_open_app => "tray.open_app", "Open Utter Harness";
+    tray_hide_to_tray => "tray.hide_to_tray", "Hide to tray";
+    tray_quick_composer => "tray.quick_composer", "Quick composer";
+    tray_quit => "tray.quit", "Quit Utter Harness";
+    settings_group_desktop_tray => "settings.group.desktop_tray", "Desktop & Tray";
+    settings_minimize_to_tray => "settings.minimize_to_tray", "Minimize to tray";
+    settings_minimize_to_tray_desc => "settings.minimize_to_tray_desc", "Closing the window keeps Utter running quietly in the tray with animations stopped. Use Ctrl+Q (or Quit in the tray menu) to exit.";
+    settings_minimize_to_tray_desc_macos => "settings.minimize_to_tray_desc_macos", "Closing the window hides Utter in the background with animations stopped. Reopen it from the Dock or press ⌘Q to quit.";
+    settings_minimize_to_tray_unavailable => "settings.minimize_to_tray_unavailable", "System tray integration is not available on this platform yet. Closing the window exits the app.";
+    settings_quick_overlay => "settings.quick_overlay", "Quick composer overlay";
+    settings_quick_overlay_desc => "settings.quick_overlay_desc", "Register a global shortcut to toggle a compact always-on-top composer from anywhere. Disabled by default.";
+    settings_quick_overlay_unavailable => "settings.quick_overlay_unavailable", "Global shortcuts are not available on this platform yet. You can still open the quick composer below.";
+    settings_quick_overlay_hotkey => "settings.quick_overlay_hotkey", "Global shortcut";
+    settings_quick_overlay_hotkey_desc => "settings.quick_overlay_hotkey_desc", "Pick a preset or record your own chord with Ctrl, Alt, or Super/Cmd.";
+    settings_quick_overlay_record => "settings.quick_overlay_record", "Record";
+    settings_quick_overlay_recording => "settings.quick_overlay_recording", "Press keys…";
+    settings_quick_overlay_open_now => "settings.quick_overlay_open_now", "Open now";
+    settings_quick_overlay_active => "settings.quick_overlay_active", "Registered";
+    settings_quick_overlay_pending => "settings.quick_overlay_pending", "Registering…";
+    settings_quick_overlay_need_mod => "settings.quick_overlay_need_mod", "Include Ctrl, Alt, or Super/Cmd with a key (Esc cancels).";
+    shortcut_quit_app => "shortcut.quit_app", "Quit Utter Harness";
+    shortcut_quick_overlay => "shortcut.quick_overlay", "Quick composer overlay";
+    shortcut_off => "shortcut.off", "Off";
+    quick_overlay_title => "quick_overlay.title", "Quick composer";
+    quick_overlay_placeholder => "quick_overlay.placeholder", "Ask Utter anything…";
+    quick_overlay_new_chat => "quick_overlay.new_chat", "New chat";
+    quick_overlay_current_chat => "quick_overlay.current_chat", "Current chat";
+    quick_overlay_open_main => "quick_overlay.open_main", "Open main window";
+    quick_overlay_close => "quick_overlay.close", "Close quick composer";
+    quick_overlay_send => "quick_overlay.send", "Send";
+    quick_overlay_esc_hint => "quick_overlay.esc_hint", "Esc to hide";
+    quick_overlay_open_failed => "quick_overlay.open_failed", "Could not open Quick Composer.";
+    quick_overlay_blocked => "quick_overlay.blocked", "Finish the current action in the main window first.";
+    quick_overlay_busy => "quick_overlay.busy", "Wait for the reply or choose New chat.";
+    quick_overlay_target_changed => "quick_overlay.target_changed", "Chat changed. Choose a destination again.";
+    quick_overlay_draft => "quick_overlay.draft", "Clear the main draft before running a command.";
     close_panel => "panel.close", "Close panel";
     recent => "recent", "Recent";
     no_conversations => "no.conversations", "No conversations yet.";
@@ -161,17 +190,28 @@ labels! {
     tokens_unit => "tokens.unit", "tokens";
     settings_theme => "settings.theme", "Theme";
     theme_light => "theme.light", "Light";
+    theme_paper => "theme.paper", "Paper";
+    theme_stone => "theme.stone", "Stone";
     theme_dark => "theme.dark", "Dark";
     theme_midnight => "theme.midnight", "Midnight";
     theme_cursor => "theme.cursor", "Cursor";
+    theme_graphite => "theme.graphite", "Graphite";
+    theme_espresso => "theme.espresso", "Espresso";
+    theme_pine => "theme.pine", "Pine";
+    theme_arctic => "theme.arctic", "Arctic";
+    theme_obsidian => "theme.obsidian", "Obsidian";
     theme_auto => "theme.auto", "Auto";
     settings_contrast => "settings.contrast", "Contrast";
     contrast_default => "contrast.default", "Default";
     contrast_strong => "contrast.strong", "Strong";
     settings_send_on_enter => "settings.send_on_enter", "Send message";
     settings_send_on_enter_desc => "settings.send_on_enter.desc", "Choose which key sends a message in the chat composer.";
-    settings_predictions => "settings.predictions", "Predict my next message";
-    settings_predictions_hint => "settings.predictions.hint", "After a reply, Utter sends the conversation to the same model again for a suggestion. Your provider may charge for this extra request.";
+    settings_chat_starters => "settings.chat-start-suggestions", "Chat Starters";
+    settings_chat_starters_desc => "settings.chat-start-suggestions.hint", "Show three editable ideas above the composer in new chats.";
+    settings_personalized_starters => "settings.chat-start-suggestions.personalized", "Personalized starters";
+    settings_personalized_starters_desc => "settings.chat-start-suggestions.personalized.hint", "Favor recurring tasks. The agent can propose new ideas for approval. Turn off to clear local categories.";
+    settings_predictions => "settings.predictive-typing-suggestions", "Predictive Typing";
+    settings_predictions_hint => "settings.predictive-typing-suggestions.hint", "Suggest a follow-up inside the composer. After a reply, the same model receives the conversation again. This extra request may cost money.";
     settings_prediction_alternatives => "settings.predictions.alternatives", "Suggest up to four messages";
     settings_prediction_alternatives_desc => "settings.predictions.alternatives.desc", "Press Tab on an exact match to cycle through alternative follow-up suggestions.";
     settings_prediction_timeout => "settings.predictions.timeout", "Prediction timeout";
@@ -183,7 +223,7 @@ labels! {
     command_switch_desc => "command.switch_desc", "Switch model for this session only: /switch [model|reset]";
     command_effort_desc => "command.effort_desc", "Set reasoning effort: auto, low, medium, high, max";
     command_usage_desc => "command.usage_desc", "Show session, workspace and provider usage";
-    command_theme_desc => "command.theme_desc", "Switch theme: light, dark, midnight, cursor, auto";
+    command_theme_desc => "command.theme_desc", "Switch theme: light, paper, stone, dark, midnight, cursor, graphite, espresso, pine, arctic, obsidian, auto";
     command_rename_desc => "command.rename_desc", "Rename this chat: /rename <title>";
     command_stats_desc => "command.stats_desc", "Show chat and prediction usage";
     command_settings_desc => "command.settings_desc", "Open Settings: /settings [section or search]";
@@ -213,6 +253,13 @@ labels! {
     settings_reset_confirm => "settings.reset_confirm", "Confirm reset";
     settings_reset_cancel => "settings.reset_cancel", "Cancel";
     empty_title => "empty.title", "What should we build today?";
+    starter_refresh => "starter.refresh", "Show different suggestions";
+    starter_failed => "starter.failed", "Couldn’t load suggestions. Check chat-start-suggestions.json and try More ideas.";
+    starter_more => "starter.more", "More ideas";
+    starter_goal => "starter.goal", "Paused goal";
+    starter_recent => "starter.recent", "Recent workspaces";
+    greeting_clock => "greeting.clock", "Time-of-day greeting";
+    greeting_clock_desc => "greeting.clock.description", "Use the local time to choose a greeting in new chats.";
     empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
     message_placeholder => "composer.placeholder", "Message Utter…";
     deep_think => "deep.think", "Deep Think";
@@ -449,9 +496,16 @@ labels! {
     settings_shortcut_label => "settings.shortcut.label", "Open Settings";
     settings_shortcut_desc => "settings.shortcut.desc", "Toggle this Settings dialog from anywhere in Utter.";
     theme_light_desc => "theme.light.desc", "Crisp Cloud surfaces with Navy ink.";
+    theme_paper_desc => "theme.paper.desc", "Warm editorial off-white with muted terracotta accent.";
+    theme_stone_desc => "theme.stone.desc", "Neutral warm-gray daylight with deep sage accent.";
     theme_dark_desc => "theme.dark.desc", "Deep Navy workspace with Blurple focus.";
     theme_midnight_desc => "theme.midnight.desc", "Deeper Navy surfaces for low-light rooms.";
     theme_cursor_desc => "theme.cursor.desc", "Matte obsidian surfaces with white ink and warm peach accent.";
+    theme_graphite_desc => "theme.graphite.desc", "Neutral zinc-charcoal surfaces with calm steel-blue accent.";
+    theme_espresso_desc => "theme.espresso.desc", "Warm dark umber surfaces with muted brass accent.";
+    theme_pine_desc => "theme.pine.desc", "Low-glare deep forest slate with sage-mint accent.";
+    theme_arctic_desc => "theme.arctic.desc", "Cool dusty slate-blue with glacial-blue accent.";
+    theme_obsidian_desc => "theme.obsidian.desc", "Vertical silver-to-gunmetal-to-obsidian gradient.";
     theme_auto_desc => "theme.auto.desc", "Follows your system appearance automatically.";
     settings_theme_desc => "settings.theme.desc", "Choose system, light, or dark appearance.";
     settings_theme_preset => "settings.theme.preset", "Preset";
@@ -810,6 +864,15 @@ impl Language {
         )
     }
 
+    pub fn window_open_failed(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "window.open_failed",
+            "Could not open the main window: {reason}",
+            reason
+        )
+    }
+
     pub fn window_bounds_save_failed(self, reason: &str) -> String {
         phrase!(
             self,
@@ -982,6 +1045,15 @@ impl Language {
         }
     }
 
+    pub fn settings_quick_overlay_conflict(self, hotkey: &str) -> String {
+        phrase!(
+            self,
+            "settings.quick_overlay_conflict",
+            "Could not register {hotkey} (already in use or blocked by OS).",
+            hotkey
+        )
+    }
+
     pub fn welcome_title(self, name: &str) -> String {
         phrase!(
             self,
@@ -991,48 +1063,29 @@ impl Language {
         )
     }
 
-    pub fn starter_suggestions(self, project: bool) -> [StarterSuggestionCopy; 3] {
-        let build = StarterSuggestionCopy {
-            icon: "icons/code.svg",
-            label: term!(self, "starter.web.label", "Build a web app"),
-            prompt: "Help me build a web app. Ask me who it’s for and what it should do, then propose a small first version we can try.",
-        };
-        if project {
-            return [
-                build,
-                StarterSuggestionCopy {
-                    icon: "icons/folder.svg",
-                    label: term!(self, "starter.tour.label", "Walk me through this codebase"),
-                    prompt: "Give me a short tour of this project. Trace one feature from its entry point to the code that does the work, with file references. Don’t change any files.",
-                },
-                StarterSuggestionCopy {
-                    icon: "icons/search.svg",
-                    label: term!(
-                        self,
-                        "starter.review.label",
-                        "Review my uncommitted changes"
-                    ),
-                    prompt: "Review my staged and unstaged changes for regressions and missing tests. Start with the highest-impact findings and cite files and lines. Don’t edit anything.",
-                },
-            ];
-        }
-        [
-            build,
-            StarterSuggestionCopy {
-                icon: "icons/sparkles.svg",
-                label: term!(
+    pub(crate) fn timed_greeting(self, name: &str, hour: u32) -> String {
+        match (hour, name.is_empty()) {
+            (5..=11, true) => term!(self, "empty.morning", "Good morning").into(),
+            (12..=17, true) => term!(self, "empty.afternoon", "Good afternoon").into(),
+            (_, true) => term!(self, "empty.evening", "Good evening").into(),
+            (5..=11, false) => phrase!(self, "empty.morning.named", "Good morning, {name}", name),
+            (12..=17, false) => {
+                phrase!(
                     self,
-                    "starter.feature.label",
-                    "Turn an idea into a feature plan"
-                ),
-                prompt: "Help me turn an idea into a feature plan. Ask about the problem and constraints first, then outline the smallest useful version and how to test it.",
-            },
-            StarterSuggestionCopy {
-                icon: "icons/search.svg",
-                label: term!(self, "starter.debug.label", "Help me debug an error"),
-                prompt: "Help me debug an error. Ask for the error message, what I expected, and the smallest example that reproduces it. Then walk me through a fix.",
-            },
-        ]
+                    "empty.afternoon.named",
+                    "Good afternoon, {name}",
+                    name
+                )
+            }
+            (_, false) => phrase!(self, "empty.evening.named", "Good evening, {name}", name),
+        }
+    }
+
+    pub(crate) fn starter_label(self, pack: &str, id: &str, title: String) -> String {
+        match self {
+            Self::English => title,
+            Self::DevTerms => format!("⟦starter.{pack}.{id}.label⟧"),
+        }
     }
 
     pub fn phase(self, phase: AgentPhase) -> &'static str {
@@ -1784,15 +1837,8 @@ mod tests {
     }
 
     #[test]
-    fn starter_rows_localize_labels_but_keep_drafts_in_english() {
-        for project in [false, true] {
-            let english = Language::English.starter_suggestions(project);
-            let dev = Language::DevTerms.starter_suggestions(project);
-            for (row, translated) in english.iter().zip(dev) {
-                assert!(translated.label.starts_with("⟦starter."));
-                assert_eq!(row.prompt, translated.prompt);
-                assert!(!row.prompt.contains('⟦'));
-            }
-        }
+    fn custom_starter_keys_distinguish_packs() {
+        let label = |pack| Language::DevTerms.starter_label(pack, "review", "Review".into());
+        assert_ne!(label("custom"), label("development"));
     }
 }

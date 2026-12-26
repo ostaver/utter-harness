@@ -225,7 +225,7 @@ namespace UtterMeasure
             for (int i = 0; i < tabs.Length; i++) { if (i > 0) tabJson.Append(','); tabJson.Append(Json.Esc(tabs[i])); }
             File.WriteAllText(Path.Combine(stateDir, "state.json"),
                 "{\"conversations\":[],\"activeId\":" + Json.Esc(active) +
-                ",\"settings\":{\"model\":\"measure-model\"},\"theme\":\"light\",\"locale\":\"en\"," +
+                ",\"settings\":{\"model\":\"measure-model\",\"minimizeToTray\":false},\"theme\":\"light\",\"locale\":\"en\"," +
                 "\"sidebarCollapsed\":false,\"introSeen\":true,\"openTabs\":[" + tabJson + "]}", Utf8);
             File.WriteAllText(Path.Combine(stateDir, "window.json"),
                 "{\"x\":20.0,\"y\":20.0,\"width\":1100.0,\"height\":760.0,\"maximized\":false}", Utf8);

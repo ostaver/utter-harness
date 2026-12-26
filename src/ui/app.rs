@@ -25,7 +25,7 @@ use crate::theme::{
 use crate::title::title_from;
 use crate::ui::animations::{
     BALANCED_DECOR_INTERVAL, DecorClock, DecorPacer, DnaHelixView, HoverSet, MotionCue,
-    StarBorderState, render_slant_backdrop,
+    StarBorderState, render_chrome_gradient, render_slant_backdrop, render_stage_gradient,
 };
 use crate::ui::intro::IntroState;
 use crate::ui::settings::{
@@ -574,7 +574,7 @@ pub struct UtterApp {
     pub(super) book_search_focus_anim: f32,
     pub(super) composer_motion: super::composer::ComposerMotion,
     pub(super) slash_palette: super::composer::SlashPalette,
-    pub(super) predictions: super::predictions::Controller,
+    pub(super) predictive_typing_suggestions: super::predictive_typing_suggestions::Controller,
     pub(super) prediction_ui: super::composer::PredictionUi,
     pub(super) chrome_selection: super::tabs::ChromeSelection,
     pub(super) tab_motion: super::tabs::TabMotion,
@@ -586,6 +586,7 @@ pub struct UtterApp {
     pill_phase: Option<(Instant, f32)>,
     pub empty_opened_at: Instant,
     pub(super) starter_flight: Option<(usize, Instant)>,
+    pub(super) chat_start_suggestions: super::chat_start_suggestions::Starters,
     pub popover_opened_at: Instant,
     header_popover_opened_at: Instant,
     /// `(which, started_at)` while a header popover is animating closed.
@@ -729,6 +730,15 @@ pub struct UtterApp {
     pub pending_settings_search_focus: bool,
     pub root_focus: FocusHandle,
 
+    // Native tray / background hiding & Quick Composer overlay shortcut
+    pub(super) tray: crate::tray::TrayHandle,
+    pub(super) tray_events_tx: flume::Sender<crate::tray::TrayEvent>,
+    // Occlusion/minimization pauses painting, but only an explicit hide
+    // requires recovery if the system tray goes away.
+    window_hidden: bool,
+    pub(super) hidden_to_tray: bool,
+    housekeeping_wake: flume::Sender<()>,
+
     // First-launch intro overlay (`None` once dismissed)
     pub intro: Option<IntroState>,
 }
@@ -823,6 +833,8 @@ impl UtterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         shutdown_reporter: crate::shutdown::ShutdownReporter,
+        tray: crate::tray::TrayHandle,
+        tray_events_tx: flume::Sender<crate::tray::TrayEvent>,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(tokio_worker_threads())
@@ -1267,28 +1279,58 @@ impl UtterApp {
         .detach();
 
         // Housekeeping and real deadlines are independent of animation frames.
+        // Wakes immediately on restore/persist while sleeping deeply when hidden in the tray.
+        let (housekeeping_wake, wake_rx) = flume::bounded::<()>(1);
         cx.spawn(async move |this, cx| {
             const INTERVAL: Duration = Duration::from_millis(250);
+            const HIDDEN_IDLE_INTERVAL: Duration = Duration::from_secs(60);
             let mut wait = INTERVAL;
             let mut last_caret = false;
             let mut last_status_second = None;
             let mut last_approval_second = None;
             loop {
-                smol::Timer::after(wait).await;
+                smol::future::race(
+                    async {
+                        smol::Timer::after(wait).await;
+                    },
+                    async {
+                        let _ = wake_rx.recv_async().await;
+                    },
+                )
+                .await;
                 let Ok(next_wait) = this.update(cx, |this, cx| {
                     let now = Instant::now();
-                    let mut next_wait = INTERVAL;
                     this.enforce_goal_deadlines(cx);
-                    if crate::storage::take_save_failure() {
-                        this.show_toast(this.settings.language.save_failed().to_owned(), None, cx);
-                    }
-                    if let Some(dirty_at) = this.persist_dirty_at
-                        && now.saturating_duration_since(dirty_at) >= Duration::from_millis(300)
-                    {
-                        this.persist();
+                    if let Some(dirty_at) = this.persist_dirty_at {
+                        let elapsed = now.saturating_duration_since(dirty_at);
+                        if elapsed >= Duration::from_millis(300) {
+                            this.persist();
+                        }
                     }
                     if this.persist_dirty_at.is_none() {
                         this.unload_inactive_chats();
+                    }
+
+                    if this.window_hidden {
+                        let has_active_goal = this
+                            .chats
+                            .iter()
+                            .any(|c| c.goal.as_ref().is_some_and(crate::goal::Goal::active));
+                        let next_wait = if let Some(dirty_at) = this.persist_dirty_at {
+                            Duration::from_millis(300)
+                                .saturating_sub(now.saturating_duration_since(dirty_at))
+                                .max(Duration::from_millis(25))
+                        } else if !this.generations.is_empty() || has_active_goal {
+                            Duration::from_secs(1)
+                        } else {
+                            HIDDEN_IDLE_INTERVAL
+                        };
+                        return next_wait;
+                    }
+
+                    let mut next_wait = INTERVAL;
+                    if crate::storage::take_save_failure() {
+                        this.show_toast(this.settings.language.save_failed().to_owned(), None, cx);
                     }
 
                     let mode = this.settings.motion;
@@ -1427,7 +1469,7 @@ impl UtterApp {
             composer_focus_anim: 0.0,
             composer_motion: Default::default(),
             slash_palette: Default::default(),
-            predictions: Default::default(),
+            predictive_typing_suggestions: Default::default(),
             prediction_ui: Default::default(),
             chrome_selection: Default::default(),
             tab_motion,
@@ -1438,6 +1480,7 @@ impl UtterApp {
             pill_phase: None,
             empty_opened_at: now,
             starter_flight: None,
+            chat_start_suggestions: Default::default(),
             popover_opened_at: now,
             header_popover_opened_at: now,
             popover_exit: None,
@@ -1561,6 +1604,11 @@ impl UtterApp {
             pending_settings_focus: false,
             pending_settings_search_focus: false,
             root_focus: cx.focus_handle(),
+            tray,
+            tray_events_tx,
+            window_hidden: false,
+            hidden_to_tray: false,
+            housekeeping_wake,
             intro: (!persisted.intro_seen).then(|| IntroState::new(now, motion)),
         };
 
@@ -1577,6 +1625,7 @@ impl UtterApp {
             app.messages_scroll.set_follow_mode(FollowMode::Tail);
         }
         app.restore_prediction();
+        app.sync_quick_overlay_hotkey();
         app.refresh_models(cx);
         if app.settings.harness_enabled {
             app.reload_mcp_servers(cx);
@@ -1877,7 +1926,8 @@ impl UtterApp {
         let empty_animating = self
             .active_chat()
             .is_none_or(|chat| chat.messages.is_empty())
-            && self.motion_age(self.empty_opened_at) < empty_span;
+            && self.motion_age(self.chat_start_suggestions.row_start(self.empty_opened_at))
+                < empty_span;
         let toast_animating = self
             .toast
             .as_ref()
@@ -1941,7 +1991,7 @@ impl UtterApp {
 
     /// Focus changes affect frame pacing, not the animation timeline.
     fn sync_decor(&mut self, window: &Window, now: Instant) -> bool {
-        let live = self.settings.motion.animated() && window.is_visible();
+        let live = self.settings.motion.animated() && !self.hidden_to_tray && window.is_visible();
         if live && !self.decor_live {
             self.last_tick_at = now;
             self.frame_was_animating = false;
@@ -1958,8 +2008,14 @@ impl UtterApp {
     fn observe_decor_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on_change = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             let was_live = this.decor_live;
+            let was_hidden = this.window_hidden;
             let now = Instant::now();
-            let inactive_or_hidden = !window.is_window_active() || !window.is_visible();
+            let now_hidden = this.hidden_to_tray || !window.is_visible();
+            this.window_hidden = now_hidden;
+            let inactive_or_hidden = !window.is_window_active() || now_hidden;
+            if inactive_or_hidden {
+                this.cancel_hotkey_recording();
+            }
             let resumed_toast = inactive_or_hidden
                 && this
                     .toast
@@ -1969,10 +2025,20 @@ impl UtterApp {
                 && (this.timeline_hovered.take().is_some()
                     || this.timeline_pressed.take().is_some());
             let cleared_tab_menu = inactive_or_hidden && this.tab_context_menu.take().is_some();
-            if this.sync_decor(window, now) != was_live
-                || resumed_toast
-                || cleared_timeline
-                || cleared_tab_menu
+            let live = this.sync_decor(window, now);
+            if !live {
+                this.dna_helix.update(cx, |helix, _| helix.pause());
+            }
+            if was_hidden != now_hidden {
+                let _ = this.housekeeping_wake.try_send(());
+                this.sync_tray_menu();
+            }
+            if !now_hidden
+                && (was_hidden
+                    || live != was_live
+                    || resumed_toast
+                    || cleared_timeline
+                    || cleared_tab_menu)
             {
                 cx.notify();
             }
@@ -1980,9 +2046,192 @@ impl UtterApp {
         self.decor_observers = vec![
             cx.observe_window_activation(window, on_change),
             cx.observe_window_visibility(window, move |this, _, window, cx| {
+                if window.is_visible() {
+                    this.hidden_to_tray = false;
+                }
                 on_change(this, window, cx)
             }),
         ];
+    }
+
+    pub fn should_minimize_to_tray(&self) -> bool {
+        self.settings.minimize_to_tray && self.tray.can_hide_to_tray()
+    }
+
+    pub(super) fn registered_quick_hotkey(&self) -> Option<crate::tray::GlobalHotkey> {
+        if self.settings.quick_overlay_enabled
+            && !self.settings_ui.recording_quick_hotkey
+            && self.tray.hotkey_status() == crate::tray::HotkeyStatus::Registered
+        {
+            crate::tray::GlobalHotkey::parse(&self.settings.quick_overlay_hotkey)
+        } else {
+            None
+        }
+    }
+
+    fn sync_tray_menu(&self) {
+        self.tray.update_menu(crate::tray::TrayMenuLabels::new(
+            self.settings.language,
+            !self.window_hidden,
+            self.registered_quick_hotkey(),
+        ));
+    }
+
+    pub(super) fn sync_quick_overlay_hotkey(&self) {
+        let hotkey =
+            if self.settings.quick_overlay_enabled && !self.settings_ui.recording_quick_hotkey {
+                crate::tray::GlobalHotkey::parse(&self.settings.quick_overlay_hotkey)
+            } else {
+                None
+            };
+        self.tray.sync_hotkey(hotkey);
+        self.sync_tray_menu();
+    }
+
+    fn cancel_hotkey_recording(&mut self) {
+        if self.settings_ui.recording_quick_hotkey {
+            self.settings_ui.recording_quick_hotkey = false;
+            self.settings_ui.quick_hotkey_record_hint = None;
+            self.sync_quick_overlay_hotkey();
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn on_tray_state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hidden_to_tray && !self.tray.can_hide_to_tray() {
+            self.on_restored_from_tray(window, cx);
+        } else {
+            self.sync_tray_menu();
+            if self.settings_open && !self.window_hidden {
+                cx.notify();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn hide_from_tray_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tray.can_hide_to_tray() && crate::tray::hide_window_to_tray(window, cx) {
+            self.on_hidden_to_tray(cx);
+        }
+    }
+
+    pub fn on_hidden_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.hidden_to_tray = true;
+        self.window_hidden = true;
+        self.cancel_hotkey_recording();
+        let _ = self.housekeeping_wake.try_send(());
+        if self.persist_dirty_at.is_some() {
+            self.persist();
+        }
+        let now = Instant::now();
+        self.decor_clock.set_running(false, now);
+        self.decor_pacer.cancel();
+        self.decor_live = false;
+        self.frame_was_animating = false;
+        self.dna_helix.update(cx, |helix, _| helix.pause());
+        self.hovers.update(cx, |h, _| *h = HoverSet::default());
+        self.hovered_pill = None;
+        self.last_hovered_pill = None;
+        self.timeline_hovered = None;
+        self.timeline_pressed = None;
+        self.tab_context_menu = None;
+        self.tail_glide = None;
+        self.prompt_glide = None;
+        self.starter_flight = None;
+        self.copied_feedback = None;
+        self.done_pill_state = None;
+        self.usage_activity_cache = None;
+        self.cancel_prediction();
+        self.chat_start_suggestions.release();
+        self.unload_inactive_chats();
+        // Release settled Markdown block caches while keeping active streams warm.
+        let streaming_ids = self
+            .chats
+            .iter()
+            .filter(|chat| self.generations.contains_key(&chat.id))
+            .flat_map(|chat| chat.messages.iter().map(|m| m.id.as_str()))
+            .collect();
+        super::markdown::retain_markdown_messages(&streaming_ids);
+        self.sync_tray_menu();
+        if self.generations.is_empty() {
+            crate::tray::trim_working_set();
+        }
+    }
+
+    pub fn on_restored_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::tray::show_window_from_tray(window, cx);
+        self.hidden_to_tray = false;
+        self.window_hidden = false;
+        let _ = self.housekeeping_wake.try_send(());
+        self.sync_tray_menu();
+        self.sync_decor(window, Instant::now());
+        if !self.has_blocking_modal() && !self.any_text_input_focused(window, cx) {
+            let fh = self.composer_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    // The overlay has its own draft. Never edit a past message, attach staged
+    // files to a slash command, or redirect a prompt after switching tabs.
+    pub(super) fn quick_overlay_blocker(
+        &self,
+        target: Option<&str>,
+        prompt: &str,
+        cx: &App,
+    ) -> Option<&'static str> {
+        let text = self.settings.language;
+        if self.has_blocking_modal_except_settings()
+            || self.editing_message_id.is_some()
+            || self.composer_session.batch.is_some()
+        {
+            return Some(text.quick_overlay_blocked());
+        }
+        if let Some(id) = target {
+            if self.active_id.as_deref() != Some(id) {
+                return Some(text.quick_overlay_target_changed());
+            }
+            if self.streaming() {
+                return Some(text.quick_overlay_busy());
+            }
+        }
+        if prompt.starts_with('/')
+            && (!self.pending_attachments.is_empty()
+                || !self.composer_input.read(cx).value.is_empty())
+            && parse_slash_command(prompt).is_some()
+        {
+            return Some(text.quick_overlay_draft());
+        }
+        None
+    }
+
+    pub(super) fn submit_from_quick_overlay(
+        &mut self,
+        prompt: String,
+        target: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if prompt.is_empty() || self.quick_overlay_blocker(target, &prompt, cx).is_some() {
+            return false;
+        }
+        if target.is_none() && self.active_id.is_some() {
+            self.new_chat(cx);
+        } else if self.settings_open {
+            self.close_settings_silent(cx);
+        }
+        self.details_open = false;
+        self.tab_context_menu = None;
+        if let Some(parsed) = parse_slash_command(&prompt) {
+            self.submit_slash_command(parsed.id, &parsed.args, cx);
+        } else {
+            if self.settings.chat_start_suggestions && self.settings.personalized_starters {
+                crate::harness::suggestions::observe(&mut self.settings.starter_topics, &prompt);
+            }
+            self.append_prompt(prompt, Vec::new(), CompletionOverrides::default(), cx);
+            self.messages_scroll.set_follow_mode(FollowMode::Tail);
+        }
+        cx.notify();
+        true
     }
 
     /// A steady streaming caret in Balanced and None; Full blinks while visible.
@@ -2543,6 +2792,9 @@ impl UtterApp {
     /// Marks state dirty for debounced background save (used during continuous typing).
     pub fn schedule_persist(&mut self) {
         self.persist_dirty_at = Some(Instant::now());
+        if self.window_hidden {
+            let _ = self.housekeeping_wake.try_send(());
+        }
     }
 
     /// Spawns a thread-safe serialized disk write off the UI thread.
@@ -3315,6 +3567,7 @@ impl UtterApp {
         self.settings.language = language;
         self.settings_ui.invalidate_layout_caches();
         self.update_language_placeholders(cx);
+        self.sync_tray_menu();
         self.persist();
         cx.notify();
     }
@@ -3385,6 +3638,9 @@ impl UtterApp {
             ti.set_submit_on_enter(self.settings.send_on_enter)
         });
         self.sync_predictions();
+        self.settings_ui.recording_quick_hotkey = false;
+        self.settings_ui.quick_hotkey_record_hint = None;
+        self.sync_quick_overlay_hotkey();
         let now = Instant::now();
         let prev_motion = self.settings.motion;
         self.apply_motion(MotionMode::default(), cx);
@@ -4066,19 +4322,33 @@ impl UtterApp {
                 let arg = args.trim().to_ascii_lowercase();
                 let next = match arg.as_str() {
                     "" => {
-                        // No argument: cycle through the five modes.
+                        // No argument: cycle through all theme modes.
                         match self.theme_mode {
-                            ThemeMode::Light => ThemeMode::Dark,
+                            ThemeMode::Light => ThemeMode::Paper,
+                            ThemeMode::Paper => ThemeMode::Stone,
+                            ThemeMode::Stone => ThemeMode::Dark,
                             ThemeMode::Dark => ThemeMode::Midnight,
                             ThemeMode::Midnight => ThemeMode::Cursor,
-                            ThemeMode::Cursor => ThemeMode::Auto,
+                            ThemeMode::Cursor => ThemeMode::Graphite,
+                            ThemeMode::Graphite => ThemeMode::Espresso,
+                            ThemeMode::Espresso => ThemeMode::Pine,
+                            ThemeMode::Pine => ThemeMode::Arctic,
+                            ThemeMode::Arctic => ThemeMode::Obsidian,
+                            ThemeMode::Obsidian => ThemeMode::Auto,
                             ThemeMode::Auto => ThemeMode::Light,
                         }
                     }
                     "light" => ThemeMode::Light,
+                    "paper" => ThemeMode::Paper,
+                    "stone" => ThemeMode::Stone,
                     "dark" => ThemeMode::Dark,
                     "midnight" => ThemeMode::Midnight,
                     "cursor" => ThemeMode::Cursor,
+                    "graphite" => ThemeMode::Graphite,
+                    "espresso" => ThemeMode::Espresso,
+                    "pine" => ThemeMode::Pine,
+                    "arctic" => ThemeMode::Arctic,
+                    "obsidian" => ThemeMode::Obsidian,
                     "auto" => ThemeMode::Auto,
                     _ => {
                         let msg = self.settings.language.command_theme_desc().to_string();
@@ -4089,9 +4359,16 @@ impl UtterApp {
                 let lang = self.settings.language;
                 let label = match next {
                     ThemeMode::Light => lang.theme_light(),
+                    ThemeMode::Paper => lang.theme_paper(),
+                    ThemeMode::Stone => lang.theme_stone(),
                     ThemeMode::Dark => lang.theme_dark(),
                     ThemeMode::Midnight => lang.theme_midnight(),
                     ThemeMode::Cursor => lang.theme_cursor(),
+                    ThemeMode::Graphite => lang.theme_graphite(),
+                    ThemeMode::Espresso => lang.theme_espresso(),
+                    ThemeMode::Pine => lang.theme_pine(),
+                    ThemeMode::Arctic => lang.theme_arctic(),
+                    ThemeMode::Obsidian => lang.theme_obsidian(),
                     ThemeMode::Auto => lang.theme_auto(),
                 };
                 self.set_theme_mode(next, cx);
@@ -4467,6 +4744,9 @@ impl UtterApp {
             let msg = self.settings.language.attachment_image_limit();
             self.show_toast(msg, None, cx);
         }
+        if self.settings.chat_start_suggestions && self.settings.personalized_starters {
+            crate::harness::suggestions::observe(&mut self.settings.starter_topics, &prompt);
+        }
         self.append_prompt(prompt, attachments, overrides, cx);
         true
     }
@@ -4699,6 +4979,7 @@ impl UtterApp {
         self.theme_dropdown_open = false;
         self.pending_settings_search_focus = false;
         self.pending_settings_focus = true;
+        self.cancel_hotkey_recording();
         if tab == SettingsTab::Usage && self.usage_checked_instant.is_none() && !self.usage_checking
         {
             self.refresh_usage_quota(cx);
@@ -4744,6 +5025,7 @@ impl UtterApp {
 
     /// Closes the Settings modal with its exit animation and resets transient UI state.
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hotkey_recording();
         let was_open = self.settings_open;
         self.settings_open = false;
         self.model_dropdown_open = false;
@@ -4776,6 +5058,7 @@ impl UtterApp {
             self.settings_search_query.clear();
             self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
         }
+        self.cancel_hotkey_recording();
         self.settings_ui.on_close();
     }
 
@@ -5083,13 +5366,16 @@ impl UtterApp {
     }
 
     pub(super) fn has_blocking_modal(&self) -> bool {
+        self.settings_open || self.has_blocking_modal_except_settings()
+    }
+
+    fn has_blocking_modal_except_settings(&self) -> bool {
         self.pending_restore.is_some()
             || self.pending_approval.is_some()
             || self.pending_import.is_some()
             || self.suggestion_modal.is_some()
             || self.usage_open
             || self.book_index_open
-            || self.settings_open
             || self.intro.is_some()
     }
 
@@ -5106,6 +5392,42 @@ impl UtterApp {
             return;
         }
         let ks = &event.keystroke;
+        if self.settings_open && self.settings_ui.recording_quick_hotkey {
+            if crate::tray::is_modifier_key_name(ks.key.as_str()) {
+                return;
+            }
+            let bare_esc = ks.key.as_str() == "escape"
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+                && !ks.modifiers.platform;
+            if bare_esc {
+                self.cancel_hotkey_recording();
+                cx.notify();
+                return;
+            }
+            match crate::tray::GlobalHotkey::from_gpui_keystroke(ks) {
+                Some(hk) => {
+                    self.settings.quick_overlay_hotkey = hk.canonical();
+                    self.settings_ui.recording_quick_hotkey = false;
+                    self.settings_ui.quick_hotkey_record_hint = None;
+                    self.sync_quick_overlay_hotkey();
+                    self.settings_ui.trigger_value_pulse(
+                        "gen:quick_hotkey",
+                        Instant::now(),
+                        self.settings.motion,
+                    );
+                    self.persist();
+                    cx.notify();
+                }
+                None => {
+                    self.settings_ui.quick_hotkey_record_hint =
+                        Some(self.settings.language.settings_quick_overlay_need_mod());
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if self.handle_intro_key(ks.key.as_str(), cx) {
             return;
         }
@@ -5284,6 +5606,16 @@ impl Render for UtterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::frame(cx);
         self.sync_predictions();
+        if self.chat_start_suggestions.in_use()
+            && self.starter_flight.is_none()
+            && (!self.composer_input.read(cx).value.is_empty()
+                || !self.pending_attachments.is_empty()
+                || self
+                    .active_chat()
+                    .is_some_and(|chat| !chat.messages.is_empty() || chat.goal.is_some()))
+        {
+            self.chat_start_suggestions.release();
+        }
         if self.decor_observers.is_empty() {
             self.observe_decor_pause(window, cx);
         }
@@ -5346,6 +5678,9 @@ impl Render for UtterApp {
             .bg(theme.sidebar)
             .text_color(theme.fg)
             .overflow_hidden()
+            .when(theme.has_gradient(), |el| {
+                el.child(render_chrome_gradient(theme))
+            })
             // Skip building & painting the entire hidden app while the opaque intro covers it
             .when(!intro_opaque, |el| {
                 el.child(
@@ -5370,8 +5705,8 @@ impl Render for UtterApp {
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
-                                .pb(px(10.0))
-                                .pr(px(10.0))
+                                .pb_2p5()
+                                .pr_2p5()
                                 .pl(stage_ml)
                                 .child(
                                     div()
@@ -5389,6 +5724,9 @@ impl Render for UtterApp {
                                         .bg(theme.bg)
                                         .shadow(theme.shadow_md())
                                         .overflow_hidden()
+                                        .when(theme.has_gradient(), |el| {
+                                            el.child(render_stage_gradient(theme))
+                                        })
                                         .when(
                                             self.active_chat()
                                                 .is_some_and(|chat| !chat.messages.is_empty()),

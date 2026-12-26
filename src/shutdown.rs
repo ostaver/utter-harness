@@ -18,6 +18,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum ErrorKind {
     State,
     WindowBounds,
+    WindowOpen,
     Fonts,
 }
 
@@ -56,6 +57,13 @@ impl ShutdownReporter {
         });
     }
 
+    pub fn report_window_open(&self, reason: String) {
+        lock(&self.state).errors.push(Report {
+            kind: ErrorKind::WindowOpen,
+            reason,
+        });
+    }
+
     pub fn report_fonts(&self, reason: impl Into<String>) {
         lock(&self.state).errors.push(Report {
             kind: ErrorKind::Fonts,
@@ -72,6 +80,7 @@ impl ShutdownReporter {
             .map(|error| match error.kind {
                 ErrorKind::State => language.shutdown_state_save_failed(&error.reason),
                 ErrorKind::WindowBounds => language.window_bounds_save_failed(&error.reason),
+                ErrorKind::WindowOpen => language.window_open_failed(&error.reason),
                 ErrorKind::Fonts => language.font_registration_failed(&error.reason),
             })
             .collect()
@@ -264,11 +273,13 @@ mod tests {
         let reporter = ShutdownReporter::default();
         reporter.report_state("disk full");
         reporter.report_window_bounds("access denied");
+        reporter.report_window_open("display unavailable".into());
         assert_eq!(
             reporter.take_messages(),
             [
                 "Could not save changes during shutdown: disk full",
                 "Could not save the window position: access denied",
+                "Could not open the main window: display unavailable",
             ]
         );
         assert!(reporter.take_messages().is_empty());

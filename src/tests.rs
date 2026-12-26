@@ -2317,14 +2317,33 @@ fn test_theme_modes_and_new_settings() {
     assert_eq!(ThemeMode::Auto.resolve(false), ThemeLook::Light);
     assert_eq!(ThemeMode::Midnight.resolve(false), ThemeLook::Midnight);
     assert_eq!(ThemeMode::Cursor.resolve(false), ThemeLook::Cursor);
+    assert_eq!(ThemeMode::Paper.resolve(true), ThemeLook::Paper);
+    assert_eq!(ThemeMode::Stone.resolve(true), ThemeLook::Stone);
+    assert_eq!(ThemeMode::Graphite.resolve(false), ThemeLook::Graphite);
+    assert_eq!(ThemeMode::Espresso.resolve(false), ThemeLook::Espresso);
+    assert_eq!(ThemeMode::Pine.resolve(false), ThemeLook::Pine);
+    assert_eq!(ThemeMode::Arctic.resolve(false), ThemeLook::Arctic);
+    assert_eq!(ThemeMode::Obsidian.resolve(false), ThemeLook::Obsidian);
     assert_eq!(ThemeMode::Light.resolve(true), ThemeLook::Light);
 
     // Quick toggle always lands on an explicit mode.
+    assert_eq!(ThemeMode::Paper.quick_toggle(true), ThemeMode::Dark);
+    assert_eq!(ThemeMode::Stone.quick_toggle(true), ThemeMode::Dark);
     assert_eq!(ThemeMode::Dark.quick_toggle(false), ThemeMode::Light);
     assert_eq!(ThemeMode::Midnight.quick_toggle(false), ThemeMode::Light);
     assert_eq!(ThemeMode::Cursor.quick_toggle(false), ThemeMode::Light);
+    assert_eq!(ThemeMode::Graphite.quick_toggle(false), ThemeMode::Light);
+    assert_eq!(ThemeMode::Espresso.quick_toggle(false), ThemeMode::Light);
+    assert_eq!(ThemeMode::Pine.quick_toggle(false), ThemeMode::Light);
+    assert_eq!(ThemeMode::Arctic.quick_toggle(false), ThemeMode::Light);
+    assert_eq!(ThemeMode::Obsidian.quick_toggle(false), ThemeMode::Light);
     assert_eq!(ThemeMode::Auto.quick_toggle(true), ThemeMode::Light);
     assert_eq!(ThemeMode::Auto.quick_toggle(false), ThemeMode::Dark);
+
+    assert!(ThemeMode::Paper.is_light_preset());
+    assert!(ThemeMode::Stone.is_light_preset());
+    assert!(ThemeMode::Obsidian.is_dark_preset());
+    assert!(!ThemeMode::Obsidian.is_light_preset());
 
     // Midnight is a distinct dark palette in the same family; Cursor is neutral obsidian + warm peach.
     let mid = UtterTheme::midnight();
@@ -2355,6 +2374,14 @@ fn test_theme_modes_and_new_settings() {
     assert_eq!(
         serde_json::from_str::<ThemeMode>("\"cursor\"").unwrap(),
         ThemeMode::Cursor
+    );
+    assert_eq!(
+        serde_json::to_string(&ThemeMode::Obsidian).unwrap(),
+        "\"obsidian\""
+    );
+    assert_eq!(
+        serde_json::from_str::<ThemeMode>("\"obsidian\"").unwrap(),
+        ThemeMode::Obsidian
     );
     // Legacy persisted values still deserialize.
     assert_eq!(

@@ -36,9 +36,11 @@ Fresh installs default to **Sign in with ChatGPT** (OAuth 2.0 + PKCE dynamic cli
 
 ## Next-message predictions
 
-With **Predict my next message** enabled (default), a successful final answer in the selected chat with an empty draft can trigger one extra, billable request. It reuses the resolved route, successful request prefix, tools and reasoning settings, then adds the answer and a prediction instruction. A shared prompt cache key and distinct side session ID allow reuse where supported; a cache hit isn't guaranteed. No tools run, and neither prediction instruction nor reply enters chat history.
+With **Predictive Typing** enabled (default), a successful final answer in the selected chat with an empty draft can trigger one extra, billable request. It reuses the resolved route, successful request prefix, tools and reasoning settings, then adds the answer and a prediction instruction. A shared prompt cache key and distinct side session ID allow reuse where supported; a cache hit isn't guaranteed. No tools run, and neither prediction instruction nor reply enters chat history.
 
-Settings → General controls predictions, alternatives (off by default) and the deadline (15,000 ms by default, minimum 1,000). Disabling predictions, changing chats, starting another turn or compacting cancels the request. The conversation file records attempts, reported usage, offered replies and insertion ranks. Reopening a chat can restore its latest eligible offer without a new generation. `/stats` shows reported totals, not an estimate of provider charges.
+Settings → General controls predictions, alternatives (off by default) and the deadline (15,000 ms by default, minimum 1,000). Disabling predictions, changing chats, starting another turn, compacting or [hiding to the tray](FRONTEND.md#window-platform-and-assets) cancels the request. Replies finished while hidden do not trigger predictions. The conversation file records attempts, reported usage, offered replies and insertion ranks. Reopening a chat can restore its latest eligible offer without a new generation. `/stats` shows reported totals, not an estimate of provider charges.
+
+Predictions stay in the originating conversation. [Chat Starters](FRONTEND.md#lists-search-and-rendering) use a separate local library and do not consume prediction results or require provider access.
 
 ## What enters the prompt?
 

@@ -1,6 +1,6 @@
+use crate::assets::FONT_MONO;
 use crate::models::{Conversation, MotionMode};
-use crate::theme::radius;
-use crate::theme::{UtterTheme, hover_mix, scale_shadows, with_alpha};
+use crate::theme::{UtterTheme, hover_mix, radius, scale_shadows, spacing, typography, with_alpha};
 use crate::ui::animations::{HOVER_CONTROL, MotionCue, MotionTrack};
 use crate::ui::app::UtterApp;
 use crate::ui::tooltip::ControlHint;
@@ -1064,10 +1064,10 @@ impl UtterApp {
             .id(id)
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap_2()
             .w_full()
             .h(px(30.0))
-            .px(px(8.0))
+            .px_2()
             .rounded(radius::SM)
             .bg(row_bg)
             .when(cf > 0.01 && enabled && hp > 0.01, |el| {
@@ -1101,7 +1101,7 @@ impl UtterApp {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_size(px(12.0))
+                    .text_size(typography::SM)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(text_color)
                     .child(label),
@@ -1110,7 +1110,8 @@ impl UtterApp {
                 el.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.5))
+                        .font_family(FONT_MONO)
+                        .text_size(typography::CAPTION)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(with_alpha(theme.muted, if enabled { 0.9 } else { 0.4 }))
                         .child(sc),
@@ -1201,7 +1202,7 @@ impl UtterApp {
         };
         let can_close_all = !self.open_tabs.is_empty() || self.new_tab_pending;
 
-        let divider = || div().w_full().h(px(1.0)).my(px(3.0)).bg(theme.hairline());
+        let divider = || div().w_full().h(px(1.0)).my_1().bg(theme.hairline());
 
         let t_pin = target.clone();
         let t_close = target.clone();
@@ -1241,7 +1242,7 @@ impl UtterApp {
                     .top(px(top - rise * travel))
                     .opacity(p)
                     .w(px(MENU_W))
-                    .p(px(5.0))
+                    .p_1p5()
                     .rounded(radius::MD)
                     .border(px(theme.border_width()))
                     .border_color(theme.border_strong())
@@ -1249,7 +1250,7 @@ impl UtterApp {
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
                     .flex_col()
-                    .gap(px(1.0))
+                    .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(self.tab_menu_row(
@@ -1511,7 +1512,7 @@ impl UtterApp {
                     .flex_shrink_0()
                     .when(active_p > 0.01, |el| {
                         el.child(render_folder_tab_silhouette(
-                            with_alpha(theme.bg, active_p),
+                            with_alpha(theme.stage_top_bg(), active_p),
                             with_alpha(stroke, active_p),
                             border,
                             active_p,
@@ -1523,7 +1524,7 @@ impl UtterApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap_1p5()
                             .w_full()
                             .h(px(TAB_INACTIVE_HEIGHT))
                             .mb(px(tab_mb))
@@ -1539,7 +1540,7 @@ impl UtterApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.5))
+                                    .text_size(typography::SM)
                                     .font_weight(if active_p > 0.5 {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -1727,7 +1728,7 @@ impl UtterApp {
                 .cursor_pointer()
                 .when(active_p > 0.01, |el| {
                     el.child(render_folder_tab_silhouette(
-                        with_alpha(theme.bg, active_p),
+                        with_alpha(theme.stage_top_bg(), active_p),
                         with_alpha(stroke, active_p),
                         border,
                         active_p,
@@ -1795,7 +1796,11 @@ impl UtterApp {
                         .flex()
                         .items_center()
                         .when(icon_only_pinned, |el| el.justify_center())
-                        .gap(px(if icon_only_pinned { 4.0 } else { 6.0 }))
+                        .gap(if icon_only_pinned {
+                            spacing::XS
+                        } else {
+                            spacing::SM
+                        })
                         .w_full()
                         .h(px(TAB_INACTIVE_HEIGHT))
                         .mb(px(tab_mb))
@@ -1825,7 +1830,7 @@ impl UtterApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.5))
+                                    .text_size(typography::SM)
                                     .font_weight(if is_active {
                                         FontWeight::SEMIBOLD
                                     } else {

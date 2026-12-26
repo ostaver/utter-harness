@@ -4,8 +4,7 @@
 //! Middle: folder tabs sitting directly above the main stage, followed by remaining drag space.
 //! Right: bold window glyphs (minimize / maximize-restore / close) on Windows/Linux.
 
-use crate::theme::hover_mix;
-use crate::theme::radius;
+use crate::theme::{hover_mix, radius, typography};
 #[cfg(not(target_os = "macos"))]
 use crate::ui::animations::HOVER_ICON;
 use crate::ui::app::UtterApp;
@@ -69,7 +68,7 @@ impl UtterApp {
                 .flex_none()
                 .items_center()
                 .h(px(TITLEBAR_HEIGHT))
-                .pr(px(4.0))
+                .pr_1()
                 .child(
                     window_control_button(
                         "win-min-btn",
@@ -131,7 +130,7 @@ impl UtterApp {
                     .left_0()
                     .right_0()
                     .h(px(TITLEBAR_HEIGHT))
-                    .bg(theme.sidebar),
+                    .bg(theme.chrome_top_bg()),
             )
             .child(
                 div()
@@ -170,10 +169,9 @@ impl UtterApp {
                                     .flex()
                                     .flex_none()
                                     .items_center()
-                                    .gap(px(7.0))
+                                    .gap_1p5()
                                     .h(px(26.0))
-                                    .pl(px(9.0))
-                                    .pr(px(11.0))
+                                    .px_2p5()
                                     .rounded(radius::MD)
                                     .bg(hover_mix(theme.surface_2, theme.line, 0.25))
                                     .child(
@@ -184,7 +182,7 @@ impl UtterApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(typography::MD)
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme.fg)
                                             .whitespace_nowrap()

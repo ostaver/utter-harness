@@ -24,6 +24,7 @@ mod storage;
 mod suggestions;
 mod theme;
 mod title;
+mod tray;
 mod ui;
 mod usage;
 
@@ -33,8 +34,12 @@ mod tests;
 use crate::assets::{UtterAssets, register_bundled_fonts};
 use crate::shutdown::{BOUNDS_DEBOUNCE, ShutdownReporter, WindowBoundsWriter};
 use crate::storage::{WindowBoundsState, load_window_bounds};
+use crate::tray::{TrayEvent, TrayHandle};
 use crate::ui::app::UtterApp;
+use crate::ui::quick_overlay::{QuickOverlayView, quick_overlay_bounds};
 use gpui::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 actions!(
     utter,
@@ -60,10 +65,110 @@ fn macos_key_bindings() -> [KeyBinding; 5] {
     ]
 }
 
+#[derive(Default)]
+struct WindowShell {
+    main: Option<WindowHandle<UtterApp>>,
+    overlay: Option<WindowHandle<QuickOverlayView>>,
+    // A second toggle changes the desired result, never starts another open.
+    opening: Option<bool>,
+    quitting: bool,
+}
+
+fn close_quick_overlay_window(shell: &RefCell<WindowShell>, cx: &mut App) {
+    let overlay = {
+        let mut shell = shell.borrow_mut();
+        if let Some(wanted) = &mut shell.opening {
+            *wanted = false;
+        }
+        shell.overlay.take()
+    };
+    if let Some(handle) = overlay {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+fn show_main_window(shell: &RefCell<WindowShell>, cx: &mut App) {
+    let main = shell.borrow().main;
+    if let Some(main) = main {
+        let _ = main.update(cx, UtterApp::on_restored_from_tray);
+    }
+}
+
+fn toggle_quick_overlay_window(shell: &Rc<RefCell<WindowShell>>, cx: &mut App) {
+    let (main, overlay) = {
+        let mut shell = shell.borrow_mut();
+        if let Some(wanted) = &mut shell.opening {
+            *wanted = !*wanted;
+            return;
+        }
+        (shell.main, shell.overlay.take())
+    };
+    if let Some(overlay) = overlay
+        && overlay
+            .update(cx, |_, window, _| window.remove_window())
+            .is_ok()
+    {
+        return;
+    }
+    let Some(main) = main else { return };
+    shell.borrow_mut().opening = Some(true);
+    let (display_id, bounds) = quick_overlay_bounds(cx);
+    let open_task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            kind: WindowKind::PopUp,
+            window_background: if cfg!(target_os = "windows") {
+                WindowBackgroundAppearance::Opaque
+            } else {
+                WindowBackgroundAppearance::Transparent
+            },
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: None,
+            focus: true,
+            show: true,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| QuickOverlayView::new(main, window, cx)),
+    );
+    let shell = shell.clone();
+    cx.spawn(async move |cx| {
+        let result = open_task.await;
+        cx.update(move |cx| {
+            let wanted = shell.borrow_mut().opening.take() == Some(true);
+            match result {
+                Ok(handle) if wanted => {
+                    shell.borrow_mut().overlay = Some(handle);
+                    #[cfg(target_os = "macos")]
+                    cx.activate(true);
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
+                Ok(handle) => {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                Err(_) if wanted => {
+                    let _ = main.update(cx, |app, window, cx| {
+                        app.on_restored_from_tray(window, cx);
+                        app.show_toast(app.settings.language.quick_overlay_open_failed(), None, cx);
+                    });
+                }
+                Err(_) => {}
+            }
+        });
+    })
+    .detach();
+}
+
 fn open_main_window(
+    shell: &Rc<RefCell<WindowShell>>,
     cx: &mut App,
     bounds_writer: WindowBoundsWriter,
     shutdown_reporter: ShutdownReporter,
+    tray: TrayHandle,
+    tray_events_tx: flume::Sender<TrayEvent>,
 ) {
     let window_bounds = if let Some(saved) = load_window_bounds() {
         let bounds = Bounds::new(
@@ -103,7 +208,9 @@ fn open_main_window(
         WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(820.0)), cx))
     };
 
-    cx.open_window(
+    let close_shell = shell.clone();
+    let reporter = shutdown_reporter.clone();
+    let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(window_bounds),
             // Frameless: the native caption is hidden and `ui/titlebar.rs` draws
@@ -118,18 +225,10 @@ fn open_main_window(
             ..Default::default()
         },
         move |window, cx| {
-            let bounds_writer = bounds_writer.clone();
-            let shutdown_reporter = shutdown_reporter.clone();
-            let last_windowed = std::rc::Rc::new(std::cell::RefCell::new(
-                load_window_bounds().filter(|b| !b.maximized),
-            ));
-            cx.new(move |cx| {
-                let last_windowed = last_windowed.clone();
+            let mut last_windowed = load_window_bounds().filter(|b| !b.maximized);
+            let entity = cx.new(|cx| {
                 cx.observe_window_bounds(window, move |_, window, cx| {
-                    let state = window_bounds_to_state(
-                        window.window_bounds(),
-                        &mut last_windowed.borrow_mut(),
-                    );
+                    let state = window_bounds_to_state(window.window_bounds(), &mut last_windowed);
                     if state.width < 640.0 || state.height < 420.0 {
                         return;
                     }
@@ -143,10 +242,38 @@ fn open_main_window(
                     }
                 })
                 .detach();
-                UtterApp::new(window, cx, shutdown_reporter)
-            })
+                UtterApp::new(window, cx, shutdown_reporter, tray, tray_events_tx)
+            });
+
+            let app_for_close = entity.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                if !close_shell.borrow().quitting
+                    && let Some(app) = app_for_close.upgrade()
+                    && app.read(cx).should_minimize_to_tray()
+                    && tray::hide_window_to_tray(window, cx)
+                {
+                    app.update(cx, |app, cx| app.on_hidden_to_tray(cx));
+                    return false;
+                }
+                close_shell.borrow_mut().quitting = true;
+                close_quick_overlay_window(&close_shell, cx);
+                true
+            });
+
+            entity
         },
-    )
+    );
+    let store_shell = shell.clone();
+    cx.spawn(async move |cx| {
+        let result = open_task.await;
+        cx.update(move |cx| match result {
+            Ok(handle) => store_shell.borrow_mut().main = Some(handle),
+            Err(error) => {
+                reporter.report_window_open(format!("{error:#}"));
+                cx.quit();
+            }
+        });
+    })
     .detach();
 }
 
@@ -228,26 +355,37 @@ fn main() {
     };
     let shutdown_reporter = ShutdownReporter::default();
     let bounds_writer = WindowBoundsWriter::new(shutdown_reporter.clone());
+    let tray_for_shutdown: Rc<RefCell<Option<TrayHandle>>> = Rc::new(RefCell::new(None));
+    let tray_store = tray_for_shutdown.clone();
+    let shell = Rc::new(RefCell::new(WindowShell::default()));
+    let reopen_shell = shell.clone();
     let app_reporter = shutdown_reporter.clone();
     let app_bounds_writer = bounds_writer.clone();
-    let app = gpui_platform::application().with_assets(UtterAssets);
-    let reopen_bounds_writer = app_bounds_writer.clone();
-    let reopen_reporter = app_reporter.clone();
-    app.on_reopen(move |cx| {
-        if cx.windows().is_empty() {
-            open_main_window(cx, reopen_bounds_writer.clone(), reopen_reporter.clone());
-        }
-        cx.activate(true);
-    });
+    let app = gpui_platform::application()
+        .with_assets(UtterAssets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    app.on_reopen(move |cx| show_main_window(&reopen_shell, cx));
     app.run(move |cx: &mut App| {
         if let Err(error) = register_bundled_fonts(cx) {
             app_reporter.report_fonts(format!("{error:#}"));
+            cx.quit();
             return;
         }
 
+        // Start tray / global-hotkey after platform init (required on macOS for Carbon).
+        let (tray_events_tx, events) = flume::unbounded();
+        let tray = tray::start_tray(tray_events_tx.clone());
+        *tray_store.borrow_mut() = Some(tray.clone());
+
         #[cfg(target_os = "macos")]
         cx.bind_keys(macos_key_bindings());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+
+        let quit_tx = tray_events_tx.clone();
+        cx.on_action(move |_: &Quit, _| {
+            let _ = quit_tx.send(TrayEvent::QuitApp);
+        });
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -284,10 +422,57 @@ fn main() {
             ]),
         ]);
 
-        open_main_window(cx, app_bounds_writer.clone(), app_reporter.clone());
+        // One queue: UI commands remain usable even without a native tray producer.
+        let dispatch_shell = shell.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = events.recv_async().await {
+                let shell = &dispatch_shell;
+                if shell.borrow().quitting {
+                    break;
+                }
+                cx.update(|cx| match event {
+                    #[cfg(windows)]
+                    TrayEvent::ShowMainWindow => show_main_window(shell, cx),
+                    #[cfg(windows)]
+                    TrayEvent::HideMainWindow => {
+                        let main = shell.borrow().main;
+                        if let Some(main) = main {
+                            let _ = main.update(cx, UtterApp::hide_from_tray_menu);
+                        }
+                    }
+                    #[cfg(windows)]
+                    TrayEvent::NativeStateChanged => {
+                        let main = shell.borrow().main;
+                        if let Some(main) = main {
+                            let _ = main.update(cx, UtterApp::on_tray_state_changed);
+                        }
+                    }
+                    TrayEvent::ToggleQuickOverlay => toggle_quick_overlay_window(shell, cx),
+                    TrayEvent::QuitApp => {
+                        shell.borrow_mut().quitting = true;
+                        close_quick_overlay_window(shell, cx);
+                        cx.quit();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        open_main_window(
+            &shell,
+            cx,
+            app_bounds_writer,
+            app_reporter,
+            tray,
+            tray_events_tx,
+        );
         cx.activate(true);
     });
-    // The profile lock remains held until both final persistence paths finish.
+    // The profile lock remains held until tray and both final persistence paths finish.
+    let tray_to_stop = tray_for_shutdown.borrow_mut().take();
+    if let Some(tray) = tray_to_stop {
+        tray.shutdown();
+    }
     storage::shutdown_writer();
     bounds_writer.shutdown();
     shutdown_reporter.show_and_clear();

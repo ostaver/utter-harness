@@ -4,20 +4,20 @@ use std::borrow::Cow;
 pub const FONT_SANS: &str = "Inter";
 pub const FONT_MONO: &str = "JetBrains Mono";
 
-const UTTER_SWIRL_SVG: &[u8] = include_bytes!("../assets/utter-swirl.svg");
+const UTTER_SWIRL_SVG: &[u8] = include_bytes!("../assets/system/utter-swirl.svg");
 /// OSTAVER black-hole mark (single monochrome path, tinted via `text_color`).
-const OSTAVER_BLACK_HOLE_SVG: &[u8] = include_bytes!("../assets/ostaver-black-hole.svg");
+const OSTAVER_BLACK_HOLE_SVG: &[u8] = include_bytes!("../assets/system/ostaver-black-hole.svg");
 
-const FONT_INTER_400: &[u8] = include_bytes!("../assets/fonts/Inter-400.ttf");
-const FONT_INTER_500: &[u8] = include_bytes!("../assets/fonts/Inter-500.ttf");
-const FONT_INTER_600: &[u8] = include_bytes!("../assets/fonts/Inter-600.ttf");
-const FONT_INTER_700: &[u8] = include_bytes!("../assets/fonts/Inter-700.ttf");
-const FONT_INTER_800: &[u8] = include_bytes!("../assets/fonts/Inter-800.ttf");
+const FONT_INTER_400: &[u8] = include_bytes!("../assets/system/fonts/Inter-400.ttf");
+const FONT_INTER_500: &[u8] = include_bytes!("../assets/system/fonts/Inter-500.ttf");
+const FONT_INTER_600: &[u8] = include_bytes!("../assets/system/fonts/Inter-600.ttf");
+const FONT_INTER_700: &[u8] = include_bytes!("../assets/system/fonts/Inter-700.ttf");
+const FONT_INTER_800: &[u8] = include_bytes!("../assets/system/fonts/Inter-800.ttf");
 
-const FONT_MONO_400: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-400.ttf");
-const FONT_MONO_500: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-500.ttf");
-const FONT_MONO_600: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-600.ttf");
-const FONT_MONO_700: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-700.ttf");
+const FONT_MONO_400: &[u8] = include_bytes!("../assets/system/fonts/JetBrainsMono-400.ttf");
+const FONT_MONO_500: &[u8] = include_bytes!("../assets/system/fonts/JetBrainsMono-500.ttf");
+const FONT_MONO_600: &[u8] = include_bytes!("../assets/system/fonts/JetBrainsMono-600.ttf");
+const FONT_MONO_700: &[u8] = include_bytes!("../assets/system/fonts/JetBrainsMono-700.ttf");
 
 pub fn register_bundled_fonts(cx: &mut App) -> anyhow::Result<()> {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
@@ -69,8 +69,17 @@ fn ostaver_letter_svg(index: usize, compact: bool) -> Option<String> {
     ))
 }
 
+pub(crate) fn has_icon(name: &str) -> bool {
+    icon_parts(name).is_some()
+}
+
 fn icon_svg(name: &str) -> Option<String> {
-    let (body, sw) = match name {
+    let (body, sw) = icon_parts(name)?;
+    Some(wrap_icon(body, sw))
+}
+
+fn icon_parts(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
         "menu" => (r#"<path d="M4 6h16M4 12h16M4 18h16"/>"#, "2.5"),
         "close" => (r#"<path d="M6 6 18 18M18 6 6 18"/>"#, "2.6"),
         "sidebar-open" => (
@@ -250,8 +259,7 @@ fn icon_svg(name: &str) -> Option<String> {
         ),
         "win-close" => (r#"<path d="M5 5 19 19M19 5 5 19"/>"#, "2.8"),
         _ => return None,
-    };
-    Some(wrap_icon(body, sw))
+    })
 }
 
 pub struct UtterAssets;

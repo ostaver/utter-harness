@@ -139,7 +139,7 @@ impl UtterApp {
     }
 
     pub(super) fn prediction_choices(&self) -> &[String] {
-        match &self.predictions.0 {
+        match &self.predictive_typing_suggestions.0 {
             Some((source, State::Offered(offer))) if self.prediction_current(source) => {
                 &offer.choices
             }
@@ -148,14 +148,15 @@ impl UtterApp {
     }
 
     pub(super) fn prediction_paint_marker(&self) -> PaintMarker {
-        let Some((_, State::Offered(offer))) = &self.predictions.0 else {
+        let Some((_, State::Offered(offer))) = &self.predictive_typing_suggestions.0 else {
             unreachable!("only offered choices can paint")
         };
         offer.paint.clone()
     }
 
     pub(super) fn prediction_accepted(&mut self, rank: usize) {
-        let Some((source, State::Offered(offer))) = &mut self.predictions.0 else {
+        let Some((source, State::Offered(offer))) = &mut self.predictive_typing_suggestions.0
+        else {
             return;
         };
         offer.accept(rank);
@@ -172,7 +173,7 @@ impl UtterApp {
 
     pub(super) fn sync_predictions(&mut self) {
         if self
-            .predictions
+            .predictive_typing_suggestions
             .0
             .as_ref()
             .is_some_and(|(source, _)| !self.prediction_current(source))
@@ -182,13 +183,16 @@ impl UtterApp {
     }
 
     pub(super) fn cancel_pending_prediction(&mut self) {
-        if matches!(self.predictions.0, Some((_, State::Pending(_)))) {
+        if matches!(
+            self.predictive_typing_suggestions.0,
+            Some((_, State::Pending(_)))
+        ) {
             self.cancel_prediction();
         }
     }
 
     pub(super) fn cancel_prediction(&mut self) {
-        if let Some((_, State::Pending(cancel))) = self.predictions.0.take() {
+        if let Some((_, State::Pending(cancel))) = self.predictive_typing_suggestions.0.take() {
             let _ = cancel.send(());
         }
         self.prediction_ui = Default::default();
@@ -215,7 +219,7 @@ impl UtterApp {
         if !choices.is_empty() {
             let source = Source::new(chat, entry, &self.settings, choices.len() > 1);
             let offer = Offer::new(choices, source.model.clone());
-            self.predictions.0 = Some((source, State::Offered(offer)));
+            self.predictive_typing_suggestions.0 = Some((source, State::Offered(offer)));
         }
     }
 
@@ -227,7 +231,8 @@ impl UtterApp {
         cx: &mut Context<Self>,
     ) {
         self.cancel_prediction();
-        if !self.settings.composer.predictions
+        if self.hidden_to_tray
+            || !self.settings.composer.predictions
             || route.model.trim().is_empty()
             || self.streaming()
             || self.editing_message_id.is_some()
@@ -276,7 +281,7 @@ impl UtterApp {
         let model = source.model.clone();
         self.active_chat_mut().unwrap().prediction_usage.push(entry);
         let (cancel, signal) = oneshot::channel();
-        self.predictions.0 = Some((source, State::Pending(cancel)));
+        self.predictive_typing_suggestions.0 = Some((source, State::Pending(cancel)));
         let client = self.http.clone();
         let task = self.rt.spawn(async move {
             let result = run_ephemeral_turn(
@@ -301,7 +306,7 @@ impl UtterApp {
             };
             let _ = this.update(cx, |this, cx| {
                 let current = this
-                    .predictions
+                    .predictive_typing_suggestions
                     .0
                     .as_ref()
                     .is_some_and(|(s, _)| s.id == id && this.prediction_current(s));
@@ -331,7 +336,7 @@ impl UtterApp {
                     this.persist();
                 }
                 if offered {
-                    let (source, state) = this.predictions.0.as_mut().unwrap();
+                    let (source, state) = this.predictive_typing_suggestions.0.as_mut().unwrap();
                     source.alternatives = choices.len() > 1;
                     *state = State::Offered(Offer::new(choices, model));
                     cx.notify();
@@ -355,10 +360,7 @@ fn settle(entry: &mut PredictionUsage, result: PredictionResult, offered: bool) 
         if offered {
             PredictionCompletion::offered(result.reply)
         } else {
-            PredictionCompletion {
-                offered: false,
-                reply: None,
-            }
+            PredictionCompletion::default()
         }
     });
 }

@@ -68,7 +68,7 @@ pub enum PathResolution {
     Invalid,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PermissionEngine {
     /// Canonicalized trusted folders.
     roots: Vec<PathBuf>,
@@ -978,6 +978,9 @@ impl PermissionEngine {
         if crate::harness::mcp::is_mcp_tool(tool) {
             return Some(tool.to_string());
         }
+        if tool == "manage_suggestions" {
+            return args.get("pack")?.as_str().map(str::to_owned);
+        }
         if tool == "read_skill" {
             let name = match args.get("name") {
                 None | Some(serde_json::Value::Null) => "*".to_string(),
@@ -1187,6 +1190,11 @@ impl PermissionEngine {
             }
         }
 
+        // Profile content is outside the workspace. Never inherit workspace auto-approval.
+        if tool == "manage_suggestions" {
+            return Decision::Ask;
+        }
+
         // Guarded shell syntax and destructive commands force one-time approval
         // when YOLO is off, even over Allow rules. YOLO skips this guard, while
         // explicit Ask/Deny rules, trust boundaries and restore consent still win.
@@ -1235,7 +1243,7 @@ impl PermissionEngine {
 
     /// True when `grant(tool, args, scope)` can actually mint a rule.
     pub fn can_grant(&self, tool: &str, args: &serde_json::Value, scope: Scope) -> bool {
-        if tool == "bash" && scope == Scope::Always {
+        if tool == "manage_suggestions" || (tool == "bash" && scope == Scope::Always) {
             return false;
         }
         let canonical = match self.resolve_tool_path(tool, args) {
@@ -1259,7 +1267,7 @@ impl PermissionEngine {
     /// `Always` rules are also written into the persistent set (caller persists).
     pub fn grant(&mut self, tool: &str, args: &serde_json::Value, scope: Scope) -> Option<Rule> {
         // Never persist a blanket `Always` allow rule for shell execution.
-        if tool == "bash" && scope == Scope::Always {
+        if tool == "manage_suggestions" || (tool == "bash" && scope == Scope::Always) {
             return None;
         }
         let canonical = match self.resolve_tool_path(tool, args) {

@@ -4,10 +4,9 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::{MIN_PREDICTION_TIMEOUT_MS, MotionMode, ProviderMode};
-use crate::theme::radius;
 use crate::theme::{
     ThemeLook, ThemeMode, UtterTheme, color_mix, ease_glide, ease_reveal, ease_spring, hover_mix,
-    mix_shadows, reveal, scale_shadows, with_alpha,
+    mix_shadows, radius, reveal, scale_shadows, spacing, typography, with_alpha,
 };
 use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack};
 use crate::ui::app::UtterApp;
@@ -62,9 +61,8 @@ impl SettingsTab {
     /// Parses a `/settings <section>` argument into a tab.
     pub fn from_arg(arg: &str) -> Option<Self> {
         match arg.trim().to_ascii_lowercase().as_str() {
-            "general" | "gen" | "input" | "language" | "composer" | "predictions" => {
-                Some(Self::General)
-            }
+            "general" | "gen" | "input" | "language" | "composer" | "predictions" | "tray"
+            | "overlay" | "hotkey" => Some(Self::General),
             "appearance" | "theme" | "motion" | "contrast" | "look" => Some(Self::Appearance),
             "shortcuts" | "shortcut" | "keys" | "keybindings" | "keyboard" => Some(Self::Shortcuts),
             "model" | "models" | "prompt" | "reasoning" | "temperature" => Some(Self::Model),
@@ -164,6 +162,10 @@ pub struct SettingsUiState {
     value_pulses: HashMap<&'static str, Instant>,
     predictions_expand: f32,
     predictions_h: Rc<Cell<f32>>,
+    quick_overlay_expand: f32,
+    quick_overlay_h: Rc<Cell<f32>>,
+    pub(super) recording_quick_hotkey: bool,
+    pub(super) quick_hotkey_record_hint: Option<&'static str>,
     model_menu_p: f32,
     theme_menu_p: f32,
     override_banner_p: f32,
@@ -215,6 +217,10 @@ impl Default for SettingsUiState {
             value_pulses: HashMap::new(),
             predictions_expand: 0.0,
             predictions_h: Rc::new(Cell::new(0.0)),
+            quick_overlay_expand: 0.0,
+            quick_overlay_h: Rc::new(Cell::new(0.0)),
+            recording_quick_hotkey: false,
+            quick_hotkey_record_hint: None,
             model_menu_p: 0.0,
             theme_menu_p: 0.0,
             override_banner_p: 0.0,
@@ -597,6 +603,8 @@ impl SettingsUiState {
     /// Resets transient confirmation and animation state when Settings closes while preserving `active_tab`.
     pub fn on_close(&mut self) {
         self.confirm_reset = false;
+        self.recording_quick_hotkey = false;
+        self.quick_hotkey_record_hint = None;
         self.modal_anim = None;
         self.pane_opened_at = None;
         self.search_results_opened_at = None;
@@ -716,6 +724,24 @@ pub struct SettingsSearchEntry {
     pub keywords: &'static str,
 }
 
+fn tray_description(text: Language, available: bool) -> &'static str {
+    if !available {
+        text.settings_minimize_to_tray_unavailable()
+    } else if cfg!(target_os = "macos") {
+        text.settings_minimize_to_tray_desc_macos()
+    } else {
+        text.settings_minimize_to_tray_desc()
+    }
+}
+
+fn overlay_description(text: Language) -> &'static str {
+    if crate::tray::GLOBAL_HOTKEY_SUPPORTED {
+        text.settings_quick_overlay_desc()
+    } else {
+        text.settings_quick_overlay_unavailable()
+    }
+}
+
 /// Returns all searchable settings entries in display order.
 pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
     vec![
@@ -734,6 +760,13 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             keywords: "welcome personal name greeting new chat",
         },
         SettingsSearchEntry {
+            id: "greeting-clock",
+            tab: SettingsTab::General,
+            title: text.greeting_clock(),
+            description: text.greeting_clock_desc(),
+            keywords: "welcome greeting morning afternoon evening local time new chat",
+        },
+        SettingsSearchEntry {
             id: "send-message",
             tab: SettingsTab::General,
             title: text.settings_send_on_enter(),
@@ -741,7 +774,21 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             keywords: "enter ctrl+enter cmd+enter send key composer input box newline",
         },
         SettingsSearchEntry {
-            id: "predictions",
+            id: "chat-start-suggestions",
+            tab: SettingsTab::General,
+            title: text.settings_chat_starters(),
+            description: text.settings_chat_starters_desc(),
+            keywords: "welcome new chat starters suggestions ideas",
+        },
+        SettingsSearchEntry {
+            id: "personalized-starters",
+            tab: SettingsTab::General,
+            title: text.settings_personalized_starters(),
+            description: text.settings_personalized_starters_desc(),
+            keywords: "welcome new chat starters suggestions personalization history",
+        },
+        SettingsSearchEntry {
+            id: "predictive-typing-suggestions",
             tab: SettingsTab::General,
             title: text.settings_predictions(),
             description: text.settings_predictions_hint(),
@@ -760,6 +807,20 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             title: text.settings_prediction_timeout(),
             description: text.settings_prediction_timeout_desc(),
             keywords: "predict timeout ms milliseconds latency",
+        },
+        SettingsSearchEntry {
+            id: "minimize-to-tray",
+            tab: SettingsTab::General,
+            title: text.settings_minimize_to_tray(),
+            description: tray_description(text, cfg!(any(windows, target_os = "macos"))),
+            keywords: "tray minimize close background hide dock taskbar efficiency",
+        },
+        SettingsSearchEntry {
+            id: "quick-overlay",
+            tab: SettingsTab::General,
+            title: text.settings_quick_overlay(),
+            description: overlay_description(text),
+            keywords: "quick composer overlay global hotkey shortcut always on top alt+space option+space ctrl+space",
         },
         SettingsSearchEntry {
             id: "version",
@@ -1265,6 +1326,11 @@ impl UtterApp {
             } else {
                 0.0
             };
+            self.settings_ui.quick_overlay_expand = if self.settings.quick_overlay_enabled {
+                1.0
+            } else {
+                0.0
+            };
             self.settings_ui.model_menu_p = if self.model_dropdown_open { 1.0 } else { 0.0 };
             self.settings_ui.theme_menu_p = if self.theme_dropdown_open { 1.0 } else { 0.0 };
             self.settings_ui.override_banner_p = if self.session_model_override.is_some() {
@@ -1332,6 +1398,11 @@ impl UtterApp {
         if !self.settings_ui.initialized_live {
             self.settings_ui.initialized_live = true;
             self.settings_ui.predictions_expand = if self.settings.composer.predictions {
+                1.0
+            } else {
+                0.0
+            };
+            self.settings_ui.quick_overlay_expand = if self.settings.quick_overlay_enabled {
                 1.0
             } else {
                 0.0
@@ -1422,6 +1493,12 @@ impl UtterApp {
             dt,
         );
         running |= mode.approach(
+            MotionCue::SettingsAccordion,
+            &mut ui.quick_overlay_expand,
+            self.settings.quick_overlay_enabled,
+            dt,
+        );
+        running |= mode.approach(
             MotionCue::SettingsDropdown,
             &mut ui.model_menu_p,
             self.model_dropdown_open,
@@ -1461,9 +1538,16 @@ impl UtterApp {
         // Selection cards (Theme, Motion, Provider)
         for (key, target) in [
             ("theme:light", self.theme_mode == ThemeMode::Light),
+            ("theme:paper", self.theme_mode == ThemeMode::Paper),
+            ("theme:stone", self.theme_mode == ThemeMode::Stone),
             ("theme:dark", self.theme_mode == ThemeMode::Dark),
             ("theme:midnight", self.theme_mode == ThemeMode::Midnight),
             ("theme:cursor", self.theme_mode == ThemeMode::Cursor),
+            ("theme:graphite", self.theme_mode == ThemeMode::Graphite),
+            ("theme:espresso", self.theme_mode == ThemeMode::Espresso),
+            ("theme:pine", self.theme_mode == ThemeMode::Pine),
+            ("theme:arctic", self.theme_mode == ThemeMode::Arctic),
+            ("theme:obsidian", self.theme_mode == ThemeMode::Obsidian),
             ("theme:auto", self.theme_mode == ThemeMode::Auto),
             ("motion:full", self.settings.motion == MotionMode::Full),
             (
@@ -1651,17 +1735,21 @@ impl UtterApp {
                     .items_center()
                     .justify_center()
                     .mx(px(1.0))
-                    .py(px(5.0))
-                    .px(px(if compact_reasoning {
-                        4.0
+                    .py_1p5()
+                    .px(if compact_reasoning {
+                        spacing::XS
                     } else if N >= 3 {
-                        8.0
+                        spacing::MD
                     } else {
-                        11.0
-                    }))
+                        spacing::LG
+                    })
                     .rounded(radius::SM)
                     .bg(with_alpha(theme.surface_2, hp * 0.65 * (1.0 - coverage)))
-                    .text_size(px(if compact_reasoning { 10.0 } else { 11.5 }))
+                    .text_size(if compact_reasoning {
+                        typography::MICRO
+                    } else {
+                        typography::SM
+                    })
                     .font_weight(FontWeight::SEMIBOLD)
                     .whitespace_nowrap()
                     .text_color(hover_mix(
@@ -1702,7 +1790,7 @@ impl UtterApp {
             );
         }
         div()
-            .p(px(2.5))
+            .p_0p5()
             .rounded(radius::MD)
             .border(px(theme.border_width()))
             .border_color(theme.hairline())
@@ -1816,7 +1904,7 @@ impl UtterApp {
             );
         }
         div()
-            .p(px(2.5))
+            .p_0p5()
             .rounded(radius::MD)
             .border(px(theme.border_width()))
             .border_color(theme.hairline())
@@ -2075,6 +2163,7 @@ impl UtterApp {
                     // Right header + scrollable content pane
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -2083,6 +2172,17 @@ impl UtterApp {
                             .flex()
                             .flex_col()
                             .bg(theme.bg)
+                            .when(theme.has_gradient(), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded_tr(modal_inner_r)
+                                        .rounded_br(modal_inner_r)
+                                        .overflow_hidden()
+                                        .child(crate::ui::animations::render_stage_gradient(theme)),
+                                )
+                            })
                             // Pinned section title + subtitle + close button
                             .child(
                                 div()
@@ -2105,15 +2205,15 @@ impl UtterApp {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(19.0))
+                                                    .text_size(typography::HEADING)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme.fg)
                                                     .child(header_title),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
-                                                    .line_height(relative(1.4))
+                                                    .text_size(typography::MD)
+                                                    .line_height(typography::LEADING_SNUG)
                                                     .text_color(theme.muted)
                                                     .child(header_subtitle),
                                             ),
@@ -2225,11 +2325,17 @@ impl UtterApp {
         let search_clear_p = self.settings_ui.search_clear_p;
         let search_view = if interactive {
             self.settings_search_input.update(cx, |ti, cx| {
-                ti.render_styled(theme, window, cx, px(28.0), px(12.0), caret)
+                ti.render_styled(theme, window, cx, px(28.0), typography::SM, caret)
                     .into_any_element()
             })
         } else {
-            static_input_preview(&self.settings_search_input, px(28.0), px(12.0), theme, cx)
+            static_input_preview(
+                &self.settings_search_input,
+                px(28.0),
+                typography::SM,
+                theme,
+                cx,
+            )
         };
         let hp_search_clear = self.hover_p("set:search-clear", HOVER_ICON, cx);
 
@@ -2306,7 +2412,7 @@ impl UtterApp {
                     .px_2p5()
                     .pb_0p5()
                     .font_family(FONT_MONO)
-                    .text_size(px(10.0))
+                    .text_size(typography::MICRO)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.muted)
                     .child(category_label(cat_title)),
@@ -2370,7 +2476,7 @@ impl UtterApp {
                         .justify_between()
                         .gap_2()
                         .px_2p5()
-                        .py(px(5.5))
+                        .py_1p5()
                         .rounded(radius::SM)
                         .when(fallback_active, |el| {
                             el.border(px(theme.border_width()))
@@ -2436,7 +2542,7 @@ impl UtterApp {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.5))
+                                        .text_size(typography::MD)
                                         .font_weight(if active_p > 0.45 {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -2456,11 +2562,11 @@ impl UtterApp {
                                     .flex_shrink_0()
                                     .opacity(search_mode_p.max(if searching { 0.01 } else { 0.0 }))
                                     .px_1p5()
-                                    .py(px(1.0))
+                                    .py_0p5()
                                     .rounded(radius::XS)
                                     .bg(theme.accent_soft)
                                     .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
+                                    .text_size(typography::MICRO)
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.accent_ink)
                                     .child(count.to_string()),
@@ -2514,7 +2620,7 @@ impl UtterApp {
                     .px_2p5()
                     .pb_0p5()
                     .font_family(FONT_MONO)
-                    .text_size(px(10.0))
+                    .text_size(typography::MICRO)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.muted)
                     .child(category_label(text.settings_cat_folders())),
@@ -2538,7 +2644,7 @@ impl UtterApp {
                         .justify_between()
                         .gap_1p5()
                         .px_2p5()
-                        .py(px(5.0))
+                        .py_1p5()
                         .rounded(radius::SM)
                         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface, hp * 0.72))
                         .opacity(row_op)
@@ -2574,7 +2680,7 @@ impl UtterApp {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.0))
+                                        .text_size(typography::SM)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(hover_mix(theme.muted, theme.fg, hp))
                                         .child(name),
@@ -2585,11 +2691,11 @@ impl UtterApp {
                                 div()
                                     .flex_shrink_0()
                                     .px_1p5()
-                                    .py(px(1.0))
+                                    .py_0p5()
                                     .rounded(radius::XS)
                                     .bg(with_alpha(theme.danger, 0.14))
                                     .font_family(FONT_MONO)
-                                    .text_size(px(9.0))
+                                    .text_size(typography::MICRO)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.danger)
                                     .child(text.settings_folder_offline()),
@@ -2633,12 +2739,24 @@ impl UtterApp {
 
         let modal_inner_r = (radius::XL - px(theme.border_width())).max(px(0.0));
         div()
+            .relative()
             .w(sidebar_w)
             .flex_shrink_0()
             .h_full()
             .rounded_tl(modal_inner_r)
             .rounded_bl(modal_inner_r)
             .bg(theme.sidebar)
+            .when(theme.has_gradient(), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_tl(modal_inner_r)
+                        .rounded_bl(modal_inner_r)
+                        .overflow_hidden()
+                        .child(crate::ui::animations::render_chrome_gradient(theme)),
+                )
+            })
             .border_r(px(theme.border_width()))
             .border_color(theme.hairline())
             .flex()
@@ -2777,7 +2895,7 @@ impl UtterApp {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(1.0))
+                                    .gap_0p5()
                                     .child(
                                         div()
                                             .flex()
@@ -2786,7 +2904,7 @@ impl UtterApp {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(12.0))
+                                                    .text_size(typography::SM)
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.fg)
                                                     .child("Utter Harness"),
@@ -2795,7 +2913,7 @@ impl UtterApp {
                                                 div()
                                                     .flex_none()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(typography::MICRO)
                                                     .text_color(theme.muted)
                                                     .child(format!("v{APP_VERSION}")),
                                             ),
@@ -2803,7 +2921,7 @@ impl UtterApp {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(10.5))
+                                            .text_size(typography::CAPTION)
                                             .text_color(theme.muted)
                                             .child(provider_subtitle),
                                     ),
@@ -2842,7 +2960,7 @@ impl UtterApp {
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(typography::MD)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted)
                         .child(text.settings_search_empty(query)),
@@ -2944,10 +3062,10 @@ impl UtterApp {
                             .child(
                                 div()
                                     .px_2()
-                                    .py(px(2.5))
+                                    .py_0p5()
                                     .rounded(radius::XS)
                                     .bg(theme.accent_soft)
-                                    .text_size(px(10.5))
+                                    .text_size(typography::CAPTION)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.accent_ink)
                                     .child(target_tab.label(text)),
@@ -3061,7 +3179,7 @@ impl UtterApp {
         let mut input_rows: Vec<AnyElement> = vec![
             send_key_row,
             self.settings_toggle_row(
-                "predictions-toggle",
+                "predictive-typing-suggestions",
                 text.settings_predictions(),
                 Some(text.settings_predictions_hint().into()),
                 composer.predictions,
@@ -3110,6 +3228,338 @@ impl UtterApp {
             input_rows.push(acc);
         }
 
+        let can_hide = self.tray.can_hide_to_tray();
+        let tray_desc = tray_description(text, can_hide);
+        let overlay_desc = overlay_description(text);
+        let overlay_expand = self.settings_ui.quick_overlay_expand;
+        let bw = px(theme.border_width());
+        let hp_open = self.hover_p("gen:overlay_open", HOVER_CONTROL, cx);
+        let open_now = div()
+            .id("quick-overlay-open-now-btn")
+            .role(Role::Button)
+            .tab_index(0)
+            .px_2p5()
+            .py_1()
+            .rounded(radius::MD)
+            .border(bw)
+            .border_color(hover_mix(theme.hairline(), theme.border_strong(), hp_open))
+            .bg(hover_mix(
+                theme.control_track_bg(),
+                theme.surface_2,
+                hp_open,
+            ))
+            .text_size(typography::SM)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg)
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                this.set_hover("gen:overlay_open", *h, cx);
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.settings_open {
+                    cx.stop_propagation();
+                    let _ = this
+                        .tray_events_tx
+                        .send(crate::tray::TrayEvent::ToggleQuickOverlay);
+                }
+            }))
+            .child(text.settings_quick_overlay_open_now());
+
+        let mut desktop_rows = vec![if can_hide {
+            self.settings_toggle_row(
+                "minimize-to-tray",
+                text.settings_minimize_to_tray(),
+                Some(tray_desc.into()),
+                self.settings.minimize_to_tray,
+                theme,
+                cx,
+                |this, on, cx| {
+                    this.settings.minimize_to_tray = on;
+                    this.persist();
+                    cx.notify();
+                },
+            )
+            .into_any_element()
+        } else {
+            settings_row_layout(
+                theme,
+                text.settings_minimize_to_tray(),
+                Some(tray_desc.into()),
+                div().into_any_element(),
+            )
+            .into_any_element()
+        }];
+        if crate::tray::GLOBAL_HOTKEY_SUPPORTED {
+            desktop_rows.push(
+                self.settings_toggle_row(
+                    "quick-overlay-toggle",
+                    text.settings_quick_overlay(),
+                    Some(overlay_desc.into()),
+                    self.settings.quick_overlay_enabled,
+                    theme,
+                    cx,
+                    |this, on, cx| {
+                        this.settings.quick_overlay_enabled = on;
+                        if !on {
+                            this.settings_ui.recording_quick_hotkey = false;
+                            this.settings_ui.quick_hotkey_record_hint = None;
+                        }
+                        this.sync_quick_overlay_hotkey();
+                        this.persist();
+                        cx.notify();
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+        if !crate::tray::GLOBAL_HOTKEY_SUPPORTED {
+            desktop_rows.push(
+                settings_row_layout(
+                    theme,
+                    text.settings_quick_overlay(),
+                    Some(overlay_desc.into()),
+                    open_now.into_any_element(),
+                )
+                .into_any_element(),
+            );
+        } else if overlay_expand > 0.001 {
+            let hotkey_pulse =
+                self.settings_ui
+                    .value_pulse_amount("gen:quick_hotkey", Instant::now(), motion);
+            let recording = self.settings_ui.recording_quick_hotkey;
+            let record_hint = self.settings_ui.quick_hotkey_record_hint;
+            let current_hotkey = self.settings.quick_overlay_hotkey.clone();
+            let parsed = crate::tray::GlobalHotkey::parse(&current_hotkey);
+            let hotkey_keys = parsed.map(|hk| hk.display_keys()).unwrap_or_default();
+            let status = self.tray.hotkey_status();
+            let hp_record = self.hover_p("gen:hotkey_record", HOVER_CONTROL, cx);
+            let preset_pills = crate::tray::PRESET_QUICK_OVERLAY_HOTKEYS
+                .into_iter()
+                .enumerate()
+                .map(|(idx, preset)| {
+                    let is_active = current_hotkey.eq_ignore_ascii_case(preset);
+                    let label = crate::tray::GlobalHotkey::parse(preset)
+                        .map(|hk| hk.display_keys().join("+"))
+                        .unwrap_or_else(|| preset.to_string());
+                    let key_id: &'static str = match idx {
+                        0 => "gen:hk_preset_0",
+                        1 => "gen:hk_preset_1",
+                        2 => "gen:hk_preset_2",
+                        _ => "gen:hk_preset_3",
+                    };
+                    let hp = self.hover_p(key_id, HOVER_CONTROL, cx);
+                    div()
+                        .id(key_id)
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .px_2p5()
+                        .py_1()
+                        .rounded(radius::MD)
+                        .border(bw)
+                        .border_color(if is_active {
+                            theme.accent
+                        } else {
+                            hover_mix(theme.hairline(), theme.border_strong(), hp)
+                        })
+                        .bg(if is_active {
+                            theme.accent_soft
+                        } else {
+                            hover_mix(theme.control_track_bg(), theme.surface_2, hp)
+                        })
+                        .text_size(typography::CAPTION)
+                        .font_family(FONT_MONO)
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            theme.accent_ink
+                        } else {
+                            hover_mix(theme.muted, theme.fg, hp)
+                        })
+                        .cursor_pointer()
+                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                            this.set_hover(key_id, *h, cx);
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.settings_open {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            this.pending_settings_focus = true;
+                            this.settings_ui.recording_quick_hotkey = false;
+                            this.settings_ui.quick_hotkey_record_hint = None;
+                            this.settings.quick_overlay_hotkey = preset.to_string();
+                            this.sync_quick_overlay_hotkey();
+                            this.settings_ui.trigger_value_pulse(
+                                "gen:quick_hotkey",
+                                Instant::now(),
+                                this.settings.motion,
+                            );
+                            this.persist();
+                            cx.notify();
+                        }))
+                        .child(label)
+                })
+                .collect::<Vec<_>>();
+
+            let overlay_sub_block = div()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(setting_row_copy(
+                            theme,
+                            text.settings_quick_overlay_hotkey(),
+                            Some(text.settings_quick_overlay_hotkey_desc().into()),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(hotkey_pulse > 0.01, |el| {
+                                            el.bg(with_alpha(theme.accent_soft, hotkey_pulse * 0.8))
+                                                .rounded(radius::SM)
+                                        })
+                                        .children(
+                                            hotkey_keys
+                                                .into_iter()
+                                                .map(|k| shortcut_cap(&k, theme)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("quick-overlay-record-btn")
+                                        .role(Role::Button)
+                                        .tab_index(0)
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(radius::MD)
+                                        .border(bw)
+                                        .border_color(if recording {
+                                            theme.accent
+                                        } else {
+                                            hover_mix(
+                                                theme.hairline(),
+                                                theme.border_strong(),
+                                                hp_record,
+                                            )
+                                        })
+                                        .bg(if recording {
+                                            theme.accent_soft
+                                        } else {
+                                            hover_mix(
+                                                theme.control_track_bg(),
+                                                theme.surface_2,
+                                                hp_record,
+                                            )
+                                        })
+                                        .text_size(typography::SM)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if recording {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.fg
+                                        })
+                                        .cursor_pointer()
+                                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                            this.set_hover("gen:hotkey_record", *h, cx);
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.settings_open {
+                                                return;
+                                            }
+                                            cx.stop_propagation();
+                                            this.pending_settings_focus = true;
+                                            let next = !this.settings_ui.recording_quick_hotkey;
+                                            this.settings_ui.recording_quick_hotkey = next;
+                                            this.settings_ui.quick_hotkey_record_hint = None;
+                                            this.sync_quick_overlay_hotkey();
+                                            cx.notify();
+                                        }))
+                                        .child(if recording {
+                                            text.settings_quick_overlay_recording()
+                                        } else {
+                                            text.settings_quick_overlay_record()
+                                        }),
+                                )
+                                .child(open_now),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .children(preset_pills),
+                        )
+                        .when(self.settings.quick_overlay_enabled, |el| {
+                            let status_text = if let Some(hint) = record_hint {
+                                (hint.to_string(), theme.danger)
+                            } else if recording || parsed.is_none() {
+                                (
+                                    text.settings_quick_overlay_need_mod().to_string(),
+                                    theme.muted,
+                                )
+                            } else if status == crate::tray::HotkeyStatus::Registered {
+                                (
+                                    text.settings_quick_overlay_active().to_string(),
+                                    theme.accent_ink,
+                                )
+                            } else if status == crate::tray::HotkeyStatus::Failed {
+                                (
+                                    text.settings_quick_overlay_conflict(&current_hotkey),
+                                    theme.danger,
+                                )
+                            } else {
+                                (
+                                    text.settings_quick_overlay_pending().to_string(),
+                                    theme.muted,
+                                )
+                            };
+                            el.child(
+                                div()
+                                    .text_size(typography::CAPTION)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(status_text.1)
+                                    .child(status_text.0),
+                            )
+                        }),
+                )
+                .into_any_element();
+            if let Some(acc) = accordion_wrap(
+                overlay_expand,
+                &self.settings_ui.quick_overlay_h,
+                112.0,
+                overlay_sub_block,
+            ) {
+                desktop_rows.push(acc);
+            }
+        }
+
         div()
             .flex()
             .flex_col()
@@ -3136,11 +3586,59 @@ impl UtterApp {
                             .child(
                                 div()
                                     .mt_1()
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .text_color(theme.muted)
                                     .child(text.greeting_description()),
                             )
                             .into_any_element(),
+                        self.settings_toggle_row(
+                            "greeting-clock",
+                            text.greeting_clock(),
+                            Some(text.greeting_clock_desc().into()),
+                            self.settings.time_of_day_greeting,
+                            theme,
+                            cx,
+                            |this, on, cx| {
+                                this.settings.time_of_day_greeting = on;
+                                this.persist();
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element(),
+                        self.settings_toggle_row(
+                            "chat-start-suggestions",
+                            text.settings_chat_starters(),
+                            Some(text.settings_chat_starters_desc().into()),
+                            self.settings.chat_start_suggestions,
+                            theme,
+                            cx,
+                            |this, on, cx| {
+                                this.settings.chat_start_suggestions = on;
+                                this.chat_start_suggestions.release();
+                                this.starter_flight = None;
+                                this.persist();
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element(),
+                        self.settings_toggle_row(
+                            "personalized-starters",
+                            text.settings_personalized_starters(),
+                            Some(text.settings_personalized_starters_desc().into()),
+                            self.settings.personalized_starters,
+                            theme,
+                            cx,
+                            |this, on, cx| {
+                                this.settings.personalized_starters = on;
+                                if !on {
+                                    this.settings.starter_topics.clear();
+                                }
+                                this.chat_start_suggestions.release();
+                                this.persist();
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element(),
                     ],
                 ),
             ))
@@ -3153,6 +3651,13 @@ impl UtterApp {
             ))
             .child(settings_stagger_el(
                 2,
+                pane_at,
+                pane_dir,
+                motion,
+                settings_section_group(theme, text.settings_group_desktop_tray(), desktop_rows),
+            ))
+            .child(settings_stagger_el(
+                3,
                 pane_at,
                 pane_dir,
                 motion,
@@ -3173,7 +3678,7 @@ impl UtterApp {
                             None,
                             div()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.5))
+                                .text_size(typography::MD)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted)
                                 .child(APP_VERSION)
@@ -3206,8 +3711,15 @@ impl UtterApp {
 
         let active_group = match self.theme_mode {
             ThemeMode::Auto => ThemeGroupChoice::Auto,
-            ThemeMode::Light => ThemeGroupChoice::Light,
-            ThemeMode::Dark | ThemeMode::Midnight | ThemeMode::Cursor => ThemeGroupChoice::Dark,
+            ThemeMode::Light | ThemeMode::Paper | ThemeMode::Stone => ThemeGroupChoice::Light,
+            ThemeMode::Dark
+            | ThemeMode::Midnight
+            | ThemeMode::Cursor
+            | ThemeMode::Graphite
+            | ThemeMode::Espresso
+            | ThemeMode::Pine
+            | ThemeMode::Arctic
+            | ThemeMode::Obsidian => ThemeGroupChoice::Dark,
         };
 
         let theme_group_control = self.inline_icon_selector(
@@ -3236,7 +3748,13 @@ impl UtterApp {
             |this, group, cx| {
                 let target = match group {
                     ThemeGroupChoice::Auto => ThemeMode::Auto,
-                    ThemeGroupChoice::Light => ThemeMode::Light,
+                    ThemeGroupChoice::Light => {
+                        if this.theme_mode.is_light_preset() {
+                            this.theme_mode
+                        } else {
+                            ThemeMode::Light
+                        }
+                    }
                     ThemeGroupChoice::Dark => {
                         if this.theme_mode.is_dark_preset() {
                             this.theme_mode
@@ -3281,10 +3799,17 @@ impl UtterApp {
         );
 
         let active_preset_label = match self.theme_mode {
+            ThemeMode::Obsidian => text.theme_obsidian(),
             ThemeMode::Cursor => text.theme_cursor(),
             ThemeMode::Dark => text.theme_dark(),
             ThemeMode::Midnight => text.theme_midnight(),
+            ThemeMode::Graphite => text.theme_graphite(),
+            ThemeMode::Espresso => text.theme_espresso(),
+            ThemeMode::Pine => text.theme_pine(),
+            ThemeMode::Arctic => text.theme_arctic(),
             ThemeMode::Light => text.theme_light(),
+            ThemeMode::Paper => text.theme_paper(),
+            ThemeMode::Stone => text.theme_stone(),
             ThemeMode::Auto => text.theme_auto(),
         };
         let dropdown_open = self.theme_dropdown_open;
@@ -3293,6 +3818,14 @@ impl UtterApp {
         let hp_preset = self.hover_p("set:theme-preset", HOVER_CONTROL, cx);
 
         let preset_choices = [
+            (
+                ThemeMode::Obsidian,
+                "theme-obsidian",
+                "set:theme:obsidian",
+                "theme:obsidian",
+                text.theme_obsidian(),
+                text.theme_obsidian_desc(),
+            ),
             (
                 ThemeMode::Cursor,
                 "theme-cursor",
@@ -3318,12 +3851,60 @@ impl UtterApp {
                 text.theme_midnight_desc(),
             ),
             (
+                ThemeMode::Graphite,
+                "theme-graphite",
+                "set:theme:graphite",
+                "theme:graphite",
+                text.theme_graphite(),
+                text.theme_graphite_desc(),
+            ),
+            (
+                ThemeMode::Espresso,
+                "theme-espresso",
+                "set:theme:espresso",
+                "theme:espresso",
+                text.theme_espresso(),
+                text.theme_espresso_desc(),
+            ),
+            (
+                ThemeMode::Pine,
+                "theme-pine",
+                "set:theme:pine",
+                "theme:pine",
+                text.theme_pine(),
+                text.theme_pine_desc(),
+            ),
+            (
+                ThemeMode::Arctic,
+                "theme-arctic",
+                "set:theme:arctic",
+                "theme:arctic",
+                text.theme_arctic(),
+                text.theme_arctic_desc(),
+            ),
+            (
                 ThemeMode::Light,
                 "theme-light",
                 "set:theme:light",
                 "theme:light",
                 text.theme_light(),
                 text.theme_light_desc(),
+            ),
+            (
+                ThemeMode::Paper,
+                "theme-paper",
+                "set:theme:paper",
+                "theme:paper",
+                text.theme_paper(),
+                text.theme_paper_desc(),
+            ),
+            (
+                ThemeMode::Stone,
+                "theme-stone",
+                "set:theme:stone",
+                "theme:stone",
+                text.theme_stone(),
+                text.theme_stone_desc(),
             ),
             (
                 ThemeMode::Auto,
@@ -3343,8 +3924,8 @@ impl UtterApp {
             .items_center()
             .justify_between()
             .gap_2p5()
-            .px_3p5()
-            .py(px(5.5))
+            .px_4()
+            .py_1p5()
             .rounded(radius::MD)
             .border(px(theme.border_width()))
             .border_color(hover_mix(
@@ -3377,7 +3958,7 @@ impl UtterApp {
             )
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(typography::MD)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg)
                     .child(active_preset_label),
@@ -3524,10 +4105,10 @@ impl UtterApp {
                                                         .min_w_0()
                                                         .flex()
                                                         .flex_col()
-                                                        .gap(px(1.0))
+                                                        .gap_0p5()
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.5))
+                                                                .text_size(typography::MD)
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(theme.fg)
                                                                 .child(title),
@@ -3535,7 +4116,7 @@ impl UtterApp {
                                                         .child(
                                                             div()
                                                                 .truncate()
-                                                                .text_size(px(11.0))
+                                                                .text_size(typography::CAPTION)
                                                                 .text_color(theme.muted)
                                                                 .child(desc),
                                                         ),
@@ -3667,14 +4248,23 @@ impl UtterApp {
             &["Enter"]
         };
 
+        let quick_overlay_owned = self
+            .registered_quick_hotkey()
+            .map(|hk| hk.display_keys())
+            .unwrap_or_else(|| vec![text.shortcut_off().to_string()]);
+        let quick_overlay_refs: Vec<&str> =
+            quick_overlay_owned.iter().map(String::as_str).collect();
+
         let workspace_rows: Vec<AnyElement> = [
             (text.new_chat(), &[mod_key, "K"][..]),
             (text.shortcut_new_tab(), &[mod_key, "T"][..]),
             (text.shortcut_close_tab(), &[mod_key, "W"][..]),
             (text.shortcut_jump_tab(), &[mod_key, "1–9"][..]),
             (text.shortcut_cycle_tabs(), cycle_keys),
+            (text.shortcut_quick_overlay(), quick_overlay_refs.as_slice()),
             (text.shortcut_open_settings(), &[mod_key, ","][..]),
             (text.shortcut_search_settings(), &[mod_key, "F"][..]),
+            (text.shortcut_quit_app(), &[mod_key, "Q"][..]),
         ]
         .into_iter()
         .map(|(label, keys)| shortcut_row_layout(theme, label, keys).into_any_element())
@@ -3783,7 +4373,7 @@ impl UtterApp {
                 .child(
                     div()
                         .font_family(FONT_MONO)
-                        .text_size(px(11.5))
+                        .text_size(typography::SM)
                         .font_weight(if pulse > 0.1 {
                             FontWeight::SEMIBOLD
                         } else {
@@ -3818,11 +4408,17 @@ impl UtterApp {
                 .is_focused(window);
         let sys_view = if interactive {
             self.system_prompt_input.update(cx, |ti, cx| {
-                ti.render_styled(theme, window, cx, px(112.0), px(12.5), caret)
+                ti.render_styled(theme, window, cx, px(112.0), typography::MD, caret)
                     .into_any_element()
             })
         } else {
-            static_input_preview(&self.system_prompt_input, px(112.0), px(12.5), theme, cx)
+            static_input_preview(
+                &self.system_prompt_input,
+                px(112.0),
+                typography::MD,
+                theme,
+                cx,
+            )
         };
 
         let default_model = self.effective_default_model().to_string();
@@ -3905,7 +4501,7 @@ impl UtterApp {
 
         let model_picker_block = div()
             .px_4()
-            .py_3p5()
+            .py_3()
             .flex()
             .flex_col()
             .gap_2p5()
@@ -3959,7 +4555,7 @@ impl UtterApp {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.fg)
                                     .child(selected_label),
@@ -4013,7 +4609,7 @@ impl UtterApp {
                                 .min_w_0()
                                 .truncate()
                                 .font_family(FONT_MONO)
-                                .text_size(px(11.0))
+                                .text_size(typography::CAPTION)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.accent_ink)
                                 .child(text.settings_session_override_note(&ov)),
@@ -4024,10 +4620,10 @@ impl UtterApp {
                                 .flex_none()
                                 .when(ov_live, |el| el.cursor_pointer())
                                 .px_2()
-                                .py(px(2.5))
+                                .py_0p5()
                                 .rounded(radius::SM)
                                 .bg(hover_mix(theme.surface, theme.surface_2, hp_clear_override))
-                                .text_size(px(11.0))
+                                .text_size(typography::CAPTION)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.accent_ink)
                                 .on_hover(cx.listener(|this, h: &bool, _, cx| {
@@ -4100,7 +4696,7 @@ impl UtterApp {
                                         this.set_hover(&key, *hovered, cx);
                                     }))
                                     .font_family(FONT_MONO)
-                                    .text_size(px(11.5))
+                                    .text_size(typography::SM)
                                     .font_weight(if selected {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -4132,7 +4728,7 @@ impl UtterApp {
 
         let temp_row = div()
             .px_4()
-            .py_3p5()
+            .py_3()
             .flex()
             .flex_col()
             .gap_2p5()
@@ -4151,7 +4747,7 @@ impl UtterApp {
                         div()
                             .flex_none()
                             .px_2()
-                            .py(px(3.0))
+                            .py_0p5()
                             .rounded(radius::XS)
                             .border(px(theme.border_width()))
                             .border_color(hover_mix(theme.hairline(), theme.accent, temp_pulse))
@@ -4161,7 +4757,7 @@ impl UtterApp {
                                 temp_pulse * 0.45,
                             ))
                             .font_family(FONT_MONO)
-                            .text_size(px(11.5))
+                            .text_size(typography::SM)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hover_mix(theme.fg, theme.accent_ink, temp_pulse))
                             .child(format!("{display_temp:.1}")),
@@ -4176,7 +4772,7 @@ impl UtterApp {
                     .items_center()
                     .h(px(22.0))
                     .w_full()
-                    .px(px(8.0))
+                    .px_2()
                     .on_hover(cx.listener(|this, h: &bool, _, cx| {
                         this.set_hover("set:temp-knob", *h, cx);
                     }))
@@ -4316,7 +4912,7 @@ impl UtterApp {
 
         let sys_prompt_card = div()
             .px_4()
-            .py_3p5()
+            .py_3()
             .flex()
             .flex_col()
             .gap_2()
@@ -4330,7 +4926,7 @@ impl UtterApp {
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(typography::CAPTION)
                     .text_color(theme.muted)
                     .child(text.changes_next_message()),
             );
@@ -4361,7 +4957,7 @@ impl UtterApp {
                     vec![
                         div()
                             .px_4()
-                            .py_3p5()
+                            .py_3()
                             .flex()
                             .flex_col()
                             .gap_2p5()
@@ -4442,7 +5038,7 @@ impl UtterApp {
                         .flex_1()
                         .min_w_0()
                         .rounded(radius::MD)
-                        .p_3p5()
+                        .p_4()
                         .border(px(theme.border_width()))
                         .border_color(hover_mix(
                             hover_mix(theme.hairline(), theme.border_strong(), hp),
@@ -4504,15 +5100,15 @@ impl UtterApp {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(13.5))
+                                        .text_size(typography::MD)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(hover_mix(theme.fg, theme.accent_ink, sel))
                                         .child(title),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .line_height(relative(1.4))
+                                        .text_size(typography::SM)
+                                        .line_height(typography::LEADING_SNUG)
                                         .text_color(theme.muted)
                                         .child(desc),
                                 ),
@@ -4556,7 +5152,7 @@ impl UtterApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(13.0))
+                                    .text_size(typography::MD)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .child(connected_label),
@@ -4621,7 +5217,7 @@ impl UtterApp {
                             .child(div().size(px(8.0)).rounded_full().bg(theme.accent))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(typography::MD)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.fg)
                                     .child(text.chatgpt_signing_in()),
@@ -4685,7 +5281,7 @@ impl UtterApp {
                             .gap_3()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(typography::MD)
                                     .text_color(theme.muted)
                                     .child(text.chatgpt_not_signed_in()),
                             )
@@ -4694,7 +5290,7 @@ impl UtterApp {
                                     .id("set-chatgpt-signin")
                                     .flex_none()
                                     .cursor_pointer()
-                                    .px_3p5()
+                                    .px_4()
                                     .py_1p5()
                                     .rounded(radius::MD)
                                     .when(theme.contrast, |el| {
@@ -4702,7 +5298,7 @@ impl UtterApp {
                                     })
                                     .bg(hover_mix(theme.accent, theme.accent_hover, hp_cta))
                                     .shadow(theme.shadow_cta())
-                                    .text_size(px(12.0))
+                                    .text_size(typography::SM)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.on_accent)
                                     .on_hover(cx.listener(|this, h: &bool, _, cx| {
@@ -4725,7 +5321,7 @@ impl UtterApp {
                     .when_some(self.chatgpt_sign_in_error.as_ref(), |el, err| {
                         el.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(typography::SM)
                                 .text_color(theme.danger)
                                 .child(err.clone()),
                         )
@@ -4735,15 +5331,15 @@ impl UtterApp {
 
             div()
                 .px_4()
-                .py_3p5()
+                .py_3()
                 .flex()
                 .flex_col()
                 .gap_2p5()
                 .child(status_row)
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .line_height(relative(1.45))
+                        .text_size(typography::SM)
+                        .line_height(typography::LEADING_SNUG)
                         .text_color(theme.muted)
                         .child(text.chatgpt_plan_hint()),
                 )
@@ -4804,7 +5400,7 @@ impl UtterApp {
                             theme.accent_soft,
                             ap,
                         ))
-                        .text_size(px(11.5))
+                        .text_size(typography::SM)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hover_mix(
                             hover_mix(theme.muted, theme.fg, hp),
@@ -4852,7 +5448,7 @@ impl UtterApp {
             );
             div()
                 .px_4()
-                .py_3p5()
+                .py_3()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -4897,7 +5493,7 @@ impl UtterApp {
                     el.child(
                         div()
                             .text_color(theme.danger)
-                            .text_size(px(11.5))
+                            .text_size(typography::SM)
                             .child(text.reenter_key()),
                     )
                 })
@@ -5012,7 +5608,7 @@ impl UtterApp {
                         theme.accent_soft,
                         ap,
                     ))
-                    .text_size(px(11.0))
+                    .text_size(typography::CAPTION)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hover_mix(
                         hover_mix(theme.muted, theme.fg, hp),
@@ -5057,9 +5653,9 @@ impl UtterApp {
                     div()
                         .rounded(radius::MD)
                         .bg(with_alpha(theme.danger, 0.12))
-                        .px_3p5()
+                        .px_4()
                         .py_2p5()
-                        .text_size(px(12.0))
+                        .text_size(typography::SM)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.danger)
                         .child(text.credentials_unavailable()),
@@ -5095,7 +5691,7 @@ impl UtterApp {
                     vec![
                         div()
                             .px_4()
-                            .py_3p5()
+                            .py_3()
                             .flex()
                             .flex_col()
                             .gap_2p5()
@@ -5105,7 +5701,7 @@ impl UtterApp {
                                 el.child(
                                     div()
                                         .text_color(theme.danger)
-                                        .text_size(px(11.5))
+                                        .text_size(typography::SM)
                                         .child(text.reenter_key()),
                                 )
                             })
@@ -5125,7 +5721,7 @@ impl UtterApp {
                     vec![
                         div()
                             .px_4()
-                            .py_3p5()
+                            .py_3()
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -5138,8 +5734,8 @@ impl UtterApp {
                                     .child(web_backend_row)
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .line_height(relative(1.42))
+                                            .text_size(typography::CAPTION)
+                                            .line_height(typography::LEADING_SNUG)
                                             .text_color(theme.muted)
                                             .child(web_hint),
                                     ),
@@ -5241,7 +5837,7 @@ impl UtterApp {
                                 .items_center()
                                 .justify_between()
                                 .font_family(FONT_MONO)
-                                .text_size(px(11.5))
+                                .text_size(typography::SM)
                                 .child(div().text_color(theme.fg).child(w.label))
                                 .child(
                                     div()
@@ -5315,7 +5911,7 @@ impl UtterApp {
                                 .items_center()
                                 .justify_between()
                                 .font_family(FONT_MONO)
-                                .text_size(px(11.5))
+                                .text_size(typography::SM)
                                 .child(div().text_color(theme.fg).child(label))
                                 .child(
                                     div()
@@ -5346,7 +5942,7 @@ impl UtterApp {
 
         let quota_card = div()
             .px_4()
-            .py_3p5()
+            .py_3()
             .flex()
             .flex_col()
             .gap_3()
@@ -5372,7 +5968,7 @@ impl UtterApp {
                                         div()
                                             .truncate()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(12.5))
+                                            .text_size(typography::MD)
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme.fg)
                                             .child(provider_label),
@@ -5381,11 +5977,11 @@ impl UtterApp {
                                         div()
                                             .flex_none()
                                             .px_1p5()
-                                            .py(px(1.5))
+                                            .py_0p5()
                                             .rounded(radius::XS)
                                             .bg(theme.accent_soft)
                                             .font_family(FONT_MONO)
-                                            .text_size(px(9.5))
+                                            .text_size(typography::MICRO)
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme.accent_ink)
                                             .child(plan_badge),
@@ -5407,7 +6003,7 @@ impl UtterApp {
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
+                                            .text_size(typography::CAPTION)
                                             .text_color(theme.muted)
                                             .child(checked_line),
                                     ),
@@ -5467,8 +6063,8 @@ impl UtterApp {
             .when(!has_windows, |el| {
                 el.child(
                     div()
-                        .text_size(px(11.0))
-                        .line_height(relative(1.4))
+                        .text_size(typography::CAPTION)
+                        .line_height(typography::LEADING_SNUG)
                         .text_color(theme.muted)
                         .child(
                             usage_error
@@ -5494,11 +6090,11 @@ impl UtterApp {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(if text == Language::DevTerms {
-                            9.5
+                        .text_size(if text == Language::DevTerms {
+                            typography::MICRO
                         } else {
-                            11.0
-                        }))
+                            typography::CAPTION
+                        })
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted)
                         .child(label),
@@ -5507,7 +6103,7 @@ impl UtterApp {
                     div()
                         .truncate()
                         .font_family(FONT_MONO)
-                        .text_size(px(16.0))
+                        .text_size(typography::TITLE)
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.fg)
                         .child(value),
@@ -5634,7 +6230,7 @@ impl UtterApp {
                         &theme.shadow_md(),
                         hp_reset_confirm * 0.45,
                     ))
-                    .text_size(px(11.5))
+                    .text_size(typography::SM)
                     .font_weight(FontWeight::SEMIBOLD)
                     .whitespace_nowrap()
                     .text_color(theme.danger)
@@ -5806,7 +6402,7 @@ fn render_color_token(color: Rgba, theme: UtterTheme) -> Div {
     div()
         .min_w(px(124.0))
         .px_3()
-        .py(px(5.0))
+        .py_1p5()
         .rounded(radius::MD)
         .border(px(theme.border_width()))
         .border_color(theme.hairline())
@@ -5826,7 +6422,7 @@ fn render_color_token(color: Rgba, theme: UtterTheme) -> Div {
         .child(
             div()
                 .font_family(FONT_MONO)
-                .text_size(px(12.0))
+                .text_size(typography::SM)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg)
                 .child(UtterTheme::hex_rgb(color)),
@@ -5861,7 +6457,7 @@ fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
                     .h_full()
                     .rounded_tr(inner_r)
                     .rounded_br(inner_r)
-                    .p(px(3.5))
+                    .p_1()
                     .flex()
                     .flex_col()
                     .justify_between()
@@ -5884,9 +6480,60 @@ fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
 
     match mode {
         ThemeMode::Light => swatch(UtterTheme::for_mode(ThemeLook::Light)),
+        ThemeMode::Paper => swatch(UtterTheme::for_mode(ThemeLook::Paper)),
+        ThemeMode::Stone => swatch(UtterTheme::for_mode(ThemeLook::Stone)),
         ThemeMode::Dark => swatch(UtterTheme::for_mode(ThemeLook::Dark)),
         ThemeMode::Midnight => swatch(UtterTheme::for_mode(ThemeLook::Midnight)),
         ThemeMode::Cursor => swatch(UtterTheme::for_mode(ThemeLook::Cursor)),
+        ThemeMode::Graphite => swatch(UtterTheme::for_mode(ThemeLook::Graphite)),
+        ThemeMode::Espresso => swatch(UtterTheme::for_mode(ThemeLook::Espresso)),
+        ThemeMode::Pine => swatch(UtterTheme::for_mode(ThemeLook::Pine)),
+        ThemeMode::Arctic => swatch(UtterTheme::for_mode(ThemeLook::Arctic)),
+        ThemeMode::Obsidian => {
+            let preview = UtterTheme::for_mode(ThemeLook::Obsidian);
+            div()
+                .relative()
+                .w(px(32.0))
+                .h(px(22.0))
+                .flex_shrink_0()
+                .rounded(radius::SM)
+                .overflow_hidden()
+                .border_1()
+                .border_color(host_theme.border_strong())
+                .bg(preview.grad_stops[4])
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(inner_r)
+                        .overflow_hidden()
+                        .child(crate::ui::animations::render_vertical_gradient(
+                            preview.grad_stops,
+                            1.0,
+                        )),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(2.5))
+                                .rounded(px(1.5))
+                                .bg(preview.grad_stops[4]),
+                        )
+                        .child(
+                            div().flex().items_center().justify_end().child(
+                                div().size(px(5.5)).rounded_full().bg(preview.grad_stops[0]),
+                            ),
+                        ),
+                )
+        }
         ThemeMode::Auto => div()
             .w(px(32.0))
             .h(px(22.0))
@@ -5935,7 +6582,7 @@ fn render_theme_preset_dots(mode: ThemeMode, host_theme: UtterTheme) -> Div {
 
 pub(super) fn group_heading(theme: UtterTheme, text: &str) -> Div {
     div()
-        .text_size(px(12.5))
+        .text_size(typography::MD)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.fg)
         .child(text.to_string())
@@ -5993,7 +6640,7 @@ pub(super) fn setting_row_copy(
         .gap_0p5()
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(typography::MD)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
                 .child(title.into()),
@@ -6001,8 +6648,8 @@ pub(super) fn setting_row_copy(
         .when_some(description, |el, desc| {
             el.child(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(relative(1.42))
+                    .text_size(typography::SM)
+                    .line_height(typography::LEADING_SNUG)
                     .text_color(theme.muted)
                     .child(desc),
             )
@@ -6052,7 +6699,7 @@ pub(super) fn settings_surface_btn(
             hp * 0.4,
         ))
         .active(|s| s.shadow(theme.shadow_cta_active()))
-        .text_size(px(11.5))
+        .text_size(typography::SM)
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .text_color(theme.fg)
@@ -6091,7 +6738,7 @@ pub(super) fn settings_action_btn(
         })
         .shadow(scale_shadows(&theme.shadow_sm(), hp * 0.65))
         .active(|s| s.shadow(theme.shadow_cta_active()))
-        .text_size(px(11.5))
+        .text_size(typography::SM)
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .text_color(if accent {
@@ -6107,7 +6754,7 @@ pub(super) fn settings_action_btn(
 fn shortcut_row_layout(theme: UtterTheme, label: &str, keys: &[&str]) -> Div {
     div()
         .px_4()
-        .py(px(7.5))
+        .py_2()
         .flex()
         .items_center()
         .justify_between()
@@ -6116,7 +6763,7 @@ fn shortcut_row_layout(theme: UtterTheme, label: &str, keys: &[&str]) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13.0))
+                .text_size(typography::MD)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
                 .child(label.to_string()),
@@ -6127,14 +6774,14 @@ fn shortcut_row_layout(theme: UtterTheme, label: &str, keys: &[&str]) -> Div {
 fn shortcut_cap(label: &str, theme: UtterTheme) -> Div {
     div()
         .px_2()
-        .py(px(2.5))
+        .py_0p5()
         .rounded(radius::XS)
         .border_1()
         .border_color(theme.hairline())
         .bg(theme.control_track_bg())
         .shadow(scale_shadows(&theme.shadow_sm(), 0.5))
         .font_family(FONT_MONO)
-        .text_size(px(11.0))
+        .text_size(typography::CAPTION)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.fg)
         .child(label.to_string())
@@ -6147,7 +6794,7 @@ fn shortcut_chord(keys: &[&str], theme: UtterTheme) -> Div {
             row = row.child(
                 div()
                     .font_family(FONT_MONO)
-                    .text_size(px(10.0))
+                    .text_size(typography::MICRO)
                     .text_color(theme.muted)
                     .child("+"),
             );
@@ -6164,7 +6811,7 @@ fn adjusted_prediction_timeout(ms: u64, delta: i64) -> u64 {
 
 fn field_label(theme: UtterTheme, text: &str) -> Div {
     div()
-        .text_size(px(11.0))
+        .text_size(typography::CAPTION)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.muted)
         .child(text.to_string())
@@ -6186,11 +6833,11 @@ fn settings_text_field(
     let fp = settings_ui.input_focus_p(focus_key, focused);
     let view = if interactive {
         input.update(cx, |ti, cx| {
-            ti.render_styled(theme, window, cx, px(30.0), px(12.0), caret)
+            ti.render_styled(theme, window, cx, px(30.0), typography::SM, caret)
                 .into_any_element()
         })
     } else {
-        static_input_preview(input, px(30.0), px(12.0), theme, cx)
+        static_input_preview(input, px(30.0), typography::SM, theme, cx)
     };
     div()
         .flex()
