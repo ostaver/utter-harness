@@ -101,6 +101,7 @@ done
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 
 mkdir -p "$RESOURCES_DIR/licenses"
+cp -R "$REPO_ROOT/suggestions" "$RESOURCES_DIR/"
 cp "$REPO_ROOT/LICENSE" "$RESOURCES_DIR/licenses/LICENSE"
 cp "$REPO_ROOT/assets/fonts/OFL-Inter.txt" "$RESOURCES_DIR/licenses/OFL-Inter.txt"
 cp "$REPO_ROOT/assets/fonts/OFL-JetBrainsMono.txt" "$RESOURCES_DIR/licenses/OFL-JetBrainsMono.txt"

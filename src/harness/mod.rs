@@ -10,6 +10,7 @@ pub mod registry;
 pub mod runtime_context;
 pub mod shell;
 pub mod skills_discovery;
+pub(crate) mod suggestions;
 pub mod web;
 
 #[allow(unused_imports)]

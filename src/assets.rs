@@ -69,8 +69,17 @@ fn ostaver_letter_svg(index: usize, compact: bool) -> Option<String> {
     ))
 }
 
+pub(crate) fn has_icon(name: &str) -> bool {
+    icon_parts(name).is_some()
+}
+
 fn icon_svg(name: &str) -> Option<String> {
-    let (body, sw) = match name {
+    let (body, sw) = icon_parts(name)?;
+    Some(wrap_icon(body, sw))
+}
+
+fn icon_parts(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
         "menu" => (r#"<path d="M4 6h16M4 12h16M4 18h16"/>"#, "2.5"),
         "close" => (r#"<path d="M6 6 18 18M18 6 6 18"/>"#, "2.6"),
         "sidebar-open" => (
@@ -250,8 +259,7 @@ fn icon_svg(name: &str) -> Option<String> {
         ),
         "win-close" => (r#"<path d="M5 5 19 19M19 5 5 19"/>"#, "2.8"),
         _ => return None,
-    };
-    Some(wrap_icon(body, sw))
+    })
 }
 
 pub struct UtterAssets;

@@ -527,6 +527,16 @@ impl UtterApp {
             }
         });
         if local {
+            // Stable across turns for provider caching. Never send local topic history.
+            if self.settings.chat_start_suggestions
+                && self.settings.personalized_starters
+                && let Some(tool) = schemas
+                    .iter_mut()
+                    .find(|s| s["function"]["name"] == "manage_suggestions")
+                && let Value::String(description) = &mut tool["function"]["description"]
+            {
+                description.push_str(" Personalized starters are enabled. If the user has independently requested the same kind of work at least three times in this conversation, you may occasionally propose one reusable custom starter via upsert for approval. Only after the task is done, never more than once per conversation, never retry a refusal, and never copy names, paths, code or conversation details.");
+            }
             schemas.extend(self.mcp_manager.verified_tool_schemas());
         }
         if native_search {
@@ -3066,7 +3076,7 @@ fn format_approval_preview(
             }
             out
         }
-        other if crate::harness::is_mcp_tool(other) => {
+        other if other == "manage_suggestions" || crate::harness::is_mcp_tool(other) => {
             let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
             crate::harness::executor::truncate_output(&pretty, 8_000)
         }
@@ -3081,6 +3091,12 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
     match tool {
         "read_file" => get("path").unwrap_or_default(),
         "read_skill" => get("name").unwrap_or_else(|| "list".to_string()),
+        "manage_suggestions" => format!(
+            "{} · {} {}",
+            get("action").unwrap_or_default(),
+            get("pack").unwrap_or_default(),
+            get("id").unwrap_or_default()
+        ),
         "list_dir" => get("path").unwrap_or_else(root),
         "glob" => format!(
             "{} in {}",

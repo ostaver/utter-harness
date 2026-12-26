@@ -1,0 +1,22 @@
+{
+  "suggestions": [
+    {
+      "id": "rust",
+      "icon": "code",
+      "title": "Map the Rust crates",
+      "prompt": "Read the Cargo manifests and trace the crate boundaries. Identify the binaries, libraries and the narrowest test command for each."
+    },
+    {
+      "id": "ownership",
+      "icon": "bolt",
+      "title": "Spot unnecessary Rust clones",
+      "prompt": "Inspect a frequently used Rust path for avoidable clones or allocations. Explain ownership constraints and how to measure an improvement."
+    },
+    {
+      "id": "rusterrors",
+      "icon": "book-open",
+      "title": "Trace a Rust error to the user",
+      "prompt": "Follow one fallible operation through Result conversions and error reporting. Show where diagnostic context is preserved or lost."
+    }
+  ]
+}

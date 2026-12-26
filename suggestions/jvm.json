@@ -1,0 +1,16 @@
+{
+  "suggestions": [
+    {
+      "id": "jvm",
+      "icon": "code",
+      "title": "Explain the JVM build",
+      "prompt": "Inspect the build files and explain the modules, JDK requirements and test tasks. Don’t run the build."
+    },
+    {
+      "id": "jvmtests",
+      "icon": "search",
+      "title": "Map the JVM test suites",
+      "prompt": "Explain how unit and integration tests are organized and selected in this build. Show the command for one focused test without running it."
+    }
+  ]
+}

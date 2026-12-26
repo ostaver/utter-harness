@@ -1,0 +1,52 @@
+{
+  "suggestions": [
+    {
+      "id": "performance",
+      "icon": "bolt",
+      "title": "Find a performance bottleneck",
+      "prompt": "Help me isolate a slow operation and design a small benchmark to measure the improvement."
+    },
+    {
+      "id": "testing",
+      "icon": "shield",
+      "title": "Turn a bug into a regression test",
+      "prompt": "Help me turn a recently fixed bug into a focused regression test that fails before the fix."
+    },
+    {
+      "id": "review",
+      "icon": "search",
+      "title": "Review a change for regressions",
+      "prompt": "Review a change for behavioral regressions, prioritize concrete risks and suggest the smallest fixes."
+    },
+    {
+      "id": "design",
+      "icon": "palette",
+      "title": "Polish an interface",
+      "prompt": "Help me improve the spacing, visual hierarchy and interaction states of a screen without changing its core workflow."
+    },
+    {
+      "id": "debug",
+      "icon": "terminal",
+      "title": "Isolate the cause of a failure",
+      "prompt": "Help me narrow a failure down to a minimal reproducer and explain the root cause before changing anything."
+    },
+    {
+      "id": "refactor",
+      "icon": "compact",
+      "title": "Simplify a complicated code path",
+      "prompt": "Help me simplify a complicated code path while preserving its public behavior and removing unnecessary duplication."
+    },
+    {
+      "id": "documentation",
+      "icon": "book-open",
+      "title": "Write a practical guide",
+      "prompt": "Help me turn a technical workflow into a short guide with a working example and troubleshooting steps."
+    },
+    {
+      "id": "planning",
+      "icon": "bulb",
+      "title": "Break a feature into small steps",
+      "prompt": "Help me plan a feature in independently verifiable steps, starting with the smallest useful version."
+    }
+  ]
+}

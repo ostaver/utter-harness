@@ -747,7 +747,21 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             keywords: "enter ctrl+enter cmd+enter send key composer input box newline",
         },
         SettingsSearchEntry {
-            id: "predictions",
+            id: "chat-start-suggestions",
+            tab: SettingsTab::General,
+            title: text.settings_chat_starters(),
+            description: text.settings_chat_starters_desc(),
+            keywords: "welcome new chat starters suggestions ideas",
+        },
+        SettingsSearchEntry {
+            id: "personalized-starters",
+            tab: SettingsTab::General,
+            title: text.settings_personalized_starters(),
+            description: text.settings_personalized_starters_desc(),
+            keywords: "welcome new chat starters suggestions personalization history",
+        },
+        SettingsSearchEntry {
+            id: "predictive-typing-suggestions",
             tab: SettingsTab::General,
             title: text.settings_predictions(),
             description: text.settings_predictions_hint(),
@@ -3108,7 +3122,7 @@ impl UtterApp {
         let mut input_rows: Vec<AnyElement> = vec![
             send_key_row,
             self.settings_toggle_row(
-                "predictions-toggle",
+                "predictive-typing-suggestions",
                 text.settings_predictions(),
                 Some(text.settings_predictions_hint().into()),
                 composer.predictions,
@@ -3197,6 +3211,40 @@ impl UtterApp {
                             cx,
                             |this, on, cx| {
                                 this.settings.time_of_day_greeting = on;
+                                this.persist();
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element(),
+                        self.settings_toggle_row(
+                            "chat-start-suggestions",
+                            text.settings_chat_starters(),
+                            Some(text.settings_chat_starters_desc().into()),
+                            self.settings.chat_start_suggestions,
+                            theme,
+                            cx,
+                            |this, on, cx| {
+                                this.settings.chat_start_suggestions = on;
+                                this.chat_start_suggestions.release();
+                                this.starter_flight = None;
+                                this.persist();
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element(),
+                        self.settings_toggle_row(
+                            "personalized-starters",
+                            text.settings_personalized_starters(),
+                            Some(text.settings_personalized_starters_desc().into()),
+                            self.settings.personalized_starters,
+                            theme,
+                            cx,
+                            |this, on, cx| {
+                                this.settings.personalized_starters = on;
+                                if !on {
+                                    this.settings.starter_topics.clear();
+                                }
+                                this.chat_start_suggestions.release();
                                 this.persist();
                                 cx.notify();
                             },

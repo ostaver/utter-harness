@@ -1,0 +1,22 @@
+{
+  "suggestions": [
+    {
+      "id": "js",
+      "icon": "terminal",
+      "title": "Explain the package scripts",
+      "prompt": "Read package.json and the lockfiles. Explain how to start, build and test this project with its package manager. Don’t run scripts."
+    },
+    {
+      "id": "bundle",
+      "icon": "code",
+      "title": "Trace the JavaScript entry point",
+      "prompt": "Trace the application entry module through its imports. Show which dependencies load eagerly and which are deferred."
+    },
+    {
+      "id": "jstests",
+      "icon": "book-open",
+      "title": "Map the JavaScript test setup",
+      "prompt": "Inspect the test runner configuration and show how to run one test. Explain how it handles modules, mocks and the browser environment."
+    }
+  ]
+}

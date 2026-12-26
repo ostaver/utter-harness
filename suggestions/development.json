@@ -1,0 +1,58 @@
+{
+  "suggestions": [
+    {
+      "id": "tour",
+      "icon": "folder",
+      "title": "Walk me through this codebase",
+      "prompt": "Give me a short tour of this project. Trace one feature from its entry point to the code that does the work, with file references. Don’t change any files."
+    },
+    {
+      "id": "review",
+      "icon": "search",
+      "title": "Review my uncommitted changes",
+      "prompt": "Review my staged and unstaged changes for regressions and missing tests. Start with the highest-impact findings and cite files and lines. Don’t edit anything."
+    },
+    {
+      "id": "coverage",
+      "icon": "shield",
+      "title": "Find a missing regression test",
+      "prompt": "Trace one risky behavior through this project and its tests. Show me a missing case, the input, and the expected result. Don’t edit files."
+    },
+    {
+      "id": "setup",
+      "icon": "file-text",
+      "title": "Check the setup instructions",
+      "prompt": "Compare the README setup steps with the actual project configuration. Flag missing prerequisites or outdated commands without running them."
+    },
+    {
+      "id": "performance",
+      "icon": "chart",
+      "title": "Plan a performance investigation",
+      "prompt": "Trace one likely hot path in this project. Separate evidence from guesses and propose a small benchmark before suggesting changes."
+    },
+    {
+      "id": "simplify",
+      "icon": "compact",
+      "title": "Find a small refactor worth doing",
+      "prompt": "Find one place where this project duplicates logic. Show a small behavior-preserving refactor and how to verify it. Don’t edit files."
+    },
+    {
+      "id": "run",
+      "icon": "terminal",
+      "title": "How do I run this project?",
+      "prompt": "Inspect the project’s entry points and configuration. Give me the shortest local run and test instructions without executing commands."
+    },
+    {
+      "id": "flow",
+      "icon": "database",
+      "title": "Trace how data moves",
+      "prompt": "Follow one input through validation, transformation and storage or output. Cite the files and explain what happens on failure."
+    },
+    {
+      "id": "history",
+      "icon": "book-open",
+      "title": "Summarize recent development",
+      "prompt": "Review recent local commit history and summarize the main changes, open questions and areas I should check next. Don’t change anything."
+    }
+  ]
+}

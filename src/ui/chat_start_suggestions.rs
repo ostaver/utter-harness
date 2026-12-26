@@ -1,7 +1,7 @@
 use super::animations::HOVER_CONTROL;
 use super::app::UtterApp;
 use super::tooltip::ControlHint;
-use crate::app_text::StarterProject;
+use crate::app_text::Language;
 use crate::harness::{Decision, PathResolution, PermissionEngine};
 use crate::theme::{hover_mix, radius, typography};
 use gpui::prelude::FluentBuilder;
@@ -16,10 +16,22 @@ const RECENT_LIMIT: usize = 8;
 pub(super) struct Starters {
     opened: Option<Instant>,
     refreshed: Option<Instant>,
-    pub(super) page: usize,
-    pub(super) project: StarterProject,
-    probe: Option<Arc<PermissionEngine>>,
+    page: usize,
+    request: Option<Arc<Request>>,
+    pub(super) rows: Vec<VisibleStarter>,
     shortcuts: Option<Shortcuts>,
+}
+
+struct Request {
+    engine: Option<PermissionEngine>,
+    language: Language,
+    personalized: bool,
+}
+
+pub(super) struct VisibleStarter {
+    pub icon: SharedString,
+    pub label: SharedString,
+    pub prompt: SharedString,
 }
 
 // Keep list scans off animation frames. Indices are valid only for this chat revision.
@@ -30,6 +42,22 @@ struct Shortcuts {
 }
 
 impl Starters {
+    pub(super) fn in_use(&self) -> bool {
+        self.request.is_some() || !self.rows.is_empty()
+    }
+
+    pub(super) fn begin_flight(&mut self) {
+        self.request = None;
+        for row in &mut self.rows {
+            row.prompt = SharedString::default();
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        self.request = None;
+        self.rows = Vec::new();
+    }
+
     pub(super) fn row_start(&self, opened: Instant) -> Instant {
         self.refreshed.map_or(opened, |at| at.max(opened))
     }
@@ -37,23 +65,20 @@ impl Starters {
 
 // Probe only known manifest names in the default workspace. Never read file contents,
 // follow a marker to another folder, or ask for extra access to personalize the UI.
-fn detect_project(engine: &PermissionEngine) -> StarterProject {
-    use StarterProject::*;
-    let Some(root) = engine.roots().first() else {
-        return General;
-    };
+fn detect_project(engine: &PermissionEngine) -> &'static str {
+    let root = &engine.roots()[0];
     for (name, project) in [
-        ("Cargo.toml", Rust),
-        ("pyproject.toml", Python),
-        ("go.mod", Go),
-        ("package.json", JavaScript),
-        ("requirements.txt", Python),
-        ("setup.py", Python),
-        ("pom.xml", Jvm),
-        ("build.gradle", Jvm),
-        ("build.gradle.kts", Jvm),
-        ("global.json", DotNet),
-        ("Directory.Build.props", DotNet),
+        ("Cargo.toml", "rust"),
+        ("pyproject.toml", "python"),
+        ("go.mod", "go"),
+        ("package.json", "javascript"),
+        ("requirements.txt", "python"),
+        ("setup.py", "python"),
+        ("pom.xml", "jvm"),
+        ("build.gradle", "jvm"),
+        ("build.gradle.kts", "jvm"),
+        ("global.json", "dotnet"),
+        ("Directory.Build.props", "dotnet"),
     ] {
         if engine.decide("read_file", &serde_json::json!({"path": name})) == Decision::Allow
             && let PathResolution::Inside(path) = engine.resolve_path(name)
@@ -63,53 +88,82 @@ fn detect_project(engine: &PermissionEngine) -> StarterProject {
             return project;
         }
     }
-    Repository
+    "development"
 }
 
 impl UtterApp {
     pub(super) fn prepare_starters(&mut self, cx: &mut Context<Self>) {
-        let fresh = self.starters.opened != Some(self.empty_opened_at);
-        if fresh && self.starters.opened.is_some() {
-            self.starters.page = (self.starters.page + 1) % 3;
-        }
-        self.starters.opened = Some(self.empty_opened_at);
-        if !self.settings.harness_enabled || self.permission_engine.roots().is_empty() {
-            self.starters.probe = None;
-            self.starters.project = StarterProject::General;
+        if !self.settings.chat_start_suggestions {
+            self.chat_start_suggestions.release();
             return;
         }
-        if self.starters.probe.as_deref() != Some(&self.permission_engine) {
-            self.starters.project = StarterProject::Repository;
-        } else if !fresh {
+        let engine = (self.settings.harness_enabled && !self.permission_engine.roots().is_empty())
+            .then_some(&self.permission_engine);
+        let language = self.settings.language;
+        let fresh = self.chat_start_suggestions.opened != Some(self.empty_opened_at);
+        let personalized = self.settings.personalized_starters;
+        if !fresh
+            && self
+                .chat_start_suggestions
+                .request
+                .as_ref()
+                .is_some_and(|req| {
+                    req.engine.as_ref() == engine
+                        && req.language == language
+                        && req.personalized == personalized
+                })
+        {
             return;
         }
-        let probe = Arc::new(self.permission_engine.clone());
-        self.starters.probe = Some(probe.clone());
-        let job = self
-            .rt
-            .spawn_blocking(move || (detect_project(&probe), probe));
+        if fresh && self.chat_start_suggestions.opened.is_some() {
+            self.chat_start_suggestions.page = self.chat_start_suggestions.page.wrapping_add(1);
+        }
+        self.chat_start_suggestions.opened = Some(self.empty_opened_at);
+        self.chat_start_suggestions.release();
+        let key = Arc::new(Request {
+            engine: engine.cloned(),
+            language,
+            personalized,
+        });
+        self.chat_start_suggestions.request = Some(key.clone());
+        let page = self.chat_start_suggestions.page;
+        let opened = self.empty_opened_at;
+        let topics = if personalized {
+            self.settings.starter_topics.clone()
+        } else {
+            Vec::new()
+        };
+        let job = self.rt.spawn_blocking(move || {
+            let project = key.engine.as_ref().map(detect_project);
+            (
+                key,
+                crate::harness::suggestions::select(project, page, &topics),
+            )
+        });
         cx.spawn(async move |this, cx| {
-            let Ok((project, key)) = job.await else {
-                return;
-            };
+            let Ok((key, result)) = job.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .starters
-                    .probe
-                    .as_ref()
-                    .is_some_and(|p| Arc::ptr_eq(p, &key))
-                    && this.settings.harness_enabled
-                    && this.permission_engine == *key
-                    && this.starters.project != project
+                if this.empty_opened_at != opened
+                    || !this
+                        .chat_start_suggestions
+                        .request
+                        .as_ref()
+                        .is_some_and(|req| Arc::ptr_eq(req, &key))
                 {
-                    // A flying row must retain the label of the draft just inserted.
-                    if this.starter_flight.is_some() {
-                        this.starters.probe = None;
-                    } else {
-                        this.starters.project = project;
-                        cx.notify();
-                    }
+                    return;
                 }
+                let rows = result.unwrap_or_else(|_| {
+                    this.show_toast(language.starter_failed(), None, cx);
+                    Vec::new()
+                });
+                let library = rows.into_iter().map(|row| VisibleStarter {
+                    icon: format!("icons/{}.svg", row.icon).into(),
+                    label: language.starter_label(row.pack, &row.id, row.title).into(),
+                    prompt: row.prompt.into(),
+                });
+                this.chat_start_suggestions.rows = library.collect();
+                this.chat_start_suggestions.refreshed = Some(Instant::now());
+                cx.notify();
             });
         })
         .detach();
@@ -135,14 +189,14 @@ impl UtterApp {
         recent.retain(|(dir, _)| dir != root);
         recent.insert(0, (root.clone(), id.to_owned()));
         recent.truncate(RECENT_LIMIT);
-        self.starters.shortcuts = None;
+        self.chat_start_suggestions.shortcuts = None;
     }
 
     pub(super) fn prune_workspace_shortcuts(&mut self) {
         self.settings
             .recent_workspace_chats
             .retain(|(root, _)| self.permission_engine.roots().contains(root));
-        self.starters.shortcuts = None;
+        self.chat_start_suggestions.shortcuts = None;
     }
 
     fn starter_button(
@@ -217,8 +271,9 @@ impl UtterApp {
             .child(text.starter_more())
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.has_blocking_modal() {
-                    this.starters.page = (this.starters.page + 1) % 3;
-                    this.starters.refreshed = Some(Instant::now());
+                    this.chat_start_suggestions.page =
+                        this.chat_start_suggestions.page.wrapping_add(1);
+                    this.chat_start_suggestions.release();
                     cx.notify();
                 }
             }));
@@ -228,12 +283,12 @@ impl UtterApp {
             .items_center()
             .gap_1()
             .px_1()
-            .child(more)
+            .when(self.settings.chat_start_suggestions, |bar| bar.child(more))
             .child(div().flex_1());
         let recent = &self.settings.recent_workspace_chats;
         let chats = &self.chats;
         let revision = self.chats_rev;
-        let cache = &mut self.starters.shortcuts;
+        let cache = &mut self.chat_start_suggestions.shortcuts;
         if cache.as_ref().is_some_and(|s| s.revision != revision) {
             *cache = None;
         }

@@ -1,0 +1,16 @@
+{
+  "suggestions": [
+    {
+      "id": "dotnet",
+      "icon": "code",
+      "title": "Explain the .NET solution",
+      "prompt": "Map the .NET projects, target frameworks and project references. Show the build and focused test commands without running them."
+    },
+    {
+      "id": "async",
+      "icon": "bolt",
+      "title": "Trace an async .NET operation",
+      "prompt": "Follow one async operation from its caller to I/O. Check whether cancellation and errors reach the caller, with file references."
+    }
+  ]
+}

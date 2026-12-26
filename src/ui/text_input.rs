@@ -1,4 +1,4 @@
-use super::predictions::PaintMarker;
+use super::predictive_typing_suggestions::PaintMarker;
 use crate::assets::FONT_SANS;
 use crate::theme::{UtterTheme, radius, typography};
 use gpui::prelude::FluentBuilder;

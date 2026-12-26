@@ -404,6 +404,12 @@ pub struct Settings {
     pub greeting_name: String,
     #[serde(default)]
     pub time_of_day_greeting: bool,
+    #[serde(default = "default_true")]
+    pub chat_start_suggestions: bool,
+    #[serde(default = "default_true")]
+    pub personalized_starters: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub starter_topics: Vec<crate::harness::suggestions::Topic>,
     /// Local shortcuts, most recently used workspace first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_workspace_chats: Vec<(std::path::PathBuf, String)>,
@@ -578,6 +584,9 @@ impl Default for Settings {
             system_prompt: String::new(),
             greeting_name: String::new(),
             time_of_day_greeting: false,
+            chat_start_suggestions: true,
+            personalized_starters: true,
+            starter_topics: Vec::new(),
             recent_workspace_chats: Vec::new(),
             abliterated: false,
             provider_mode: None,

@@ -574,7 +574,7 @@ pub struct UtterApp {
     pub(super) book_search_focus_anim: f32,
     pub(super) composer_motion: super::composer::ComposerMotion,
     pub(super) slash_palette: super::composer::SlashPalette,
-    pub(super) predictions: super::predictions::Controller,
+    pub(super) predictive_typing_suggestions: super::predictive_typing_suggestions::Controller,
     pub(super) prediction_ui: super::composer::PredictionUi,
     pub(super) chrome_selection: super::tabs::ChromeSelection,
     pub(super) tab_motion: super::tabs::TabMotion,
@@ -586,7 +586,7 @@ pub struct UtterApp {
     pill_phase: Option<(Instant, f32)>,
     pub empty_opened_at: Instant,
     pub(super) starter_flight: Option<(usize, Instant)>,
-    pub(super) starters: super::starters::Starters,
+    pub(super) chat_start_suggestions: super::chat_start_suggestions::Starters,
     pub popover_opened_at: Instant,
     header_popover_opened_at: Instant,
     /// `(which, started_at)` while a header popover is animating closed.
@@ -1428,7 +1428,7 @@ impl UtterApp {
             composer_focus_anim: 0.0,
             composer_motion: Default::default(),
             slash_palette: Default::default(),
-            predictions: Default::default(),
+            predictive_typing_suggestions: Default::default(),
             prediction_ui: Default::default(),
             chrome_selection: Default::default(),
             tab_motion,
@@ -1439,7 +1439,7 @@ impl UtterApp {
             pill_phase: None,
             empty_opened_at: now,
             starter_flight: None,
-            starters: Default::default(),
+            chat_start_suggestions: Default::default(),
             popover_opened_at: now,
             header_popover_opened_at: now,
             popover_exit: None,
@@ -1879,7 +1879,8 @@ impl UtterApp {
         let empty_animating = self
             .active_chat()
             .is_none_or(|chat| chat.messages.is_empty())
-            && self.motion_age(self.starters.row_start(self.empty_opened_at)) < empty_span;
+            && self.motion_age(self.chat_start_suggestions.row_start(self.empty_opened_at))
+                < empty_span;
         let toast_animating = self
             .toast
             .as_ref()
@@ -4490,6 +4491,9 @@ impl UtterApp {
             let msg = self.settings.language.attachment_image_limit();
             self.show_toast(msg, None, cx);
         }
+        if self.settings.chat_start_suggestions && self.settings.personalized_starters {
+            crate::harness::suggestions::observe(&mut self.settings.starter_topics, &prompt);
+        }
         self.append_prompt(prompt, attachments, overrides, cx);
         true
     }
@@ -5307,6 +5311,16 @@ impl Render for UtterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::frame(cx);
         self.sync_predictions();
+        if self.chat_start_suggestions.in_use()
+            && self.starter_flight.is_none()
+            && (!self.composer_input.read(cx).value.is_empty()
+                || !self.pending_attachments.is_empty()
+                || self
+                    .active_chat()
+                    .is_some_and(|chat| !chat.messages.is_empty() || chat.goal.is_some()))
+        {
+            self.chat_start_suggestions.release();
+        }
         if self.decor_observers.is_empty() {
             self.observe_decor_pause(window, cx);
         }

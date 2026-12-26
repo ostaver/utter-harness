@@ -1081,7 +1081,7 @@ impl UtterApp {
         if show_starters && flight.is_none() {
             self.prepare_starters(cx);
         }
-        let rows_age = self.motion_age(self.starters.row_start(self.empty_opened_at));
+        let rows_age = self.motion_age(self.chat_start_suggestions.row_start(self.empty_opened_at));
         let name = self.settings.greeting_name.trim();
         let title = if self.settings.time_of_day_greeting {
             use chrono::Timelike;
@@ -1163,7 +1163,11 @@ impl UtterApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .h(px(156.0))
+                    .h(px(if self.settings.chat_start_suggestions {
+                        156.0
+                    } else {
+                        40.0
+                    }))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1180,9 +1184,7 @@ impl UtterApp {
                     .when(
                         show_starters || flight.is_some_and(|(_, p)| p < 0.6),
                         |mut list| {
-                            let rows =
-                                text.starter_suggestions(self.starters.project, self.starters.page);
-                            for (idx, row) in rows.into_iter().enumerate() {
+                            for (idx, row) in self.chat_start_suggestions.rows.iter().enumerate() {
                                 // Paint-only copies: the composer already owns the entire draft.
                                 if let Some((selected, p)) = flight {
                                     let chosen = selected == idx;
@@ -1218,11 +1220,11 @@ impl UtterApp {
                                             })
                                             .child(
                                                 svg()
-                                                    .path(row.icon)
+                                                    .path(row.icon.clone())
                                                     .size(px(16.0))
                                                     .text_color(theme.accent_ink),
                                             )
-                                            .child(row.label),
+                                            .child(row.label.clone()),
                                     );
                                     continue;
                                 }
@@ -1237,7 +1239,7 @@ impl UtterApp {
                                         .top(px(shift * mode.travel(6.0, 2.0)))
                                         .opacity(alpha)
                                         .role(gpui::Role::Button)
-                                        .aria_label(row.label)
+                                        .aria_label(row.label.clone())
                                         .when(keyboard_enabled, |el| el.tab_index(0))
                                         .cursor_pointer()
                                         .flex()
@@ -1261,10 +1263,17 @@ impl UtterApp {
                                             {
                                                 return;
                                             }
+                                            let Some(selected) =
+                                                this.chat_start_suggestions.rows.get(idx)
+                                            else {
+                                                return;
+                                            };
                                             this.composer_input.update(cx, |input, cx| {
-                                                input.complete(row.prompt, cx);
+                                                input.complete(&selected.prompt, cx);
                                                 input.focus_handle.focus(window, cx);
                                             });
+                                            // Keep only paint data for the short flight.
+                                            this.chat_start_suggestions.begin_flight();
                                             this.starter_flight = this
                                                 .settings
                                                 .motion
@@ -1274,7 +1283,7 @@ impl UtterApp {
                                         }))
                                         .child(
                                             svg()
-                                                .path(row.icon)
+                                                .path(row.icon.clone())
                                                 .size(px(16.0))
                                                 .flex_shrink_0()
                                                 .text_color(hover_mix(
@@ -1288,7 +1297,7 @@ impl UtterApp {
                                                 .truncate()
                                                 .text_size(typography::BODY)
                                                 .text_color(theme.fg)
-                                                .child(row.label),
+                                                .child(row.label.clone()),
                                         )
                                         .child(
                                             svg()

@@ -32,6 +32,14 @@ When the reviewer finds a fixable gap, Utter gives the worker its feedback and c
 - While idle, `/goal budget 200k`, `/goal budget time 45m` and `/goal budget cost 2.50` set total token, active time and estimated USD limits. Defaults: 200,000 tokens, one hour, no dollar limit. Time accepts `s`, `m`, `h`; tokens accept `k`, `m`. Use `tokens off`, `time off` or `cost off` after `/goal budget` for individual limits. `/goal budget off` removes all three. Token and cost limits are checked after requests, not billing caps: a request can overshoot, pricing is approximate and missing usage is estimated. Interrupted requests may not report charges.
 - `/goal verifier <model-id>` selects another review model on the same provider endpoint; `/goal verifier off` restores the worker model. Planning, work and review can all incur charges.
 
+## New chat suggestions
+
+With Agent Harness enabled, ask for changes such as “Add a custom new-chat suggestion for reviewing a release checklist.” `manage_suggestions` can list IDs and titles, get one entry, add or replace an entry by ID, or remove it. Changes apply on **More ideas** or the next new chat. See [suggestion packs](FRONTEND.md#lists-search-and-rendering) for the file format and limits.
+
+This tool accepts pack names, not filesystem paths. A matching Deny rule blocks access. Otherwise each call requires one-time approval even with YOLO on. Review the proposed text before approving. Tool arguments and returned data become part of the conversation and can be sent to the provider. Don't put secrets in suggestions.
+
+With **Chat Starters** and **Personalized starters** on, the agent can also propose a reusable custom idea after repeated requests of the same kind in the current chat. It uses the normal tool round and approval flow, not a background generation. The local category history isn't sent to the model. Approved custom entries remain until removed, even if personalization is turned off.
+
 ## Permission order
 
 When agent tools are enabled, **YOLO auto-approval** is on by default. It allows tool calls without a matching rule, including complex, guarded or destructive shell commands. Turn it off in **Settings → Agent Harness** to review unmatched calls. Turning it on does not override explicit `Deny`/`Ask` rules, trust boundaries or restore consent.
