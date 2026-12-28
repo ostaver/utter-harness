@@ -168,10 +168,25 @@ pub enum UpdateState {
     },
     Verifying,
     Installing,
+    Installed(crate::updater::RestartRequest),
     Error {
         message: String,
         release: Option<(crate::updater::ReleaseInfo, crate::updater::InstallSupport)>,
     },
+}
+
+impl UpdateState {
+    fn schedule_restart_if_idle(
+        &self,
+        busy: bool,
+        reporter: &crate::shutdown::ShutdownReporter,
+    ) -> bool {
+        if !busy && let Self::Installed(request) = self {
+            reporter.request_restart(request.clone());
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Default)]
@@ -5739,6 +5754,7 @@ impl UtterApp {
                 | UpdateState::Downloading { .. }
                 | UpdateState::Verifying
                 | UpdateState::Installing
+                | UpdateState::Installed(_)
         ) {
             return;
         }
@@ -5785,6 +5801,29 @@ impl UtterApp {
         cx.notify();
     }
 
+    fn update_busy(&self) -> bool {
+        !self.generations.is_empty()
+            || self.pending_approval.is_some()
+            || self.pending_restore.is_some()
+            || self.pending_import.is_some()
+    }
+
+    // Called at quit dispatch, not at download completion: a chat may have
+    // started while the update or its queued restart was in flight.
+    pub fn prepare_update_restart(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .update_state
+            .schedule_restart_if_idle(self.update_busy(), &self.shutdown_reporter)
+        {
+            self.update_state = UpdateState::Installing;
+            return true;
+        }
+        if matches!(self.update_state, UpdateState::Installed(_)) {
+            self.show_toast(self.settings.language.update_deferred(), None, cx);
+        }
+        false
+    }
+
     pub fn start_app_update_install(&mut self, cx: &mut Context<Self>) {
         let (release, install_support) = match &self.update_state {
             UpdateState::Available {
@@ -5803,11 +5842,7 @@ impl UtterApp {
             crate::theme::open_external_url(&release.html_url, cx);
             return;
         };
-        if !self.generations.is_empty()
-            || self.pending_approval.is_some()
-            || self.pending_restore.is_some()
-            || self.pending_import.is_some()
-        {
+        if self.update_busy() {
             let msg = self.settings.language.update_busy().to_string();
             self.show_toast(msg, None, cx);
             return;
@@ -5858,15 +5893,11 @@ impl UtterApp {
                         }
                         crate::updater::UpdateProgress::ReadyToRestart(restart) => {
                             this.update_cancel = None;
-                            this.shutdown_reporter.request_restart(restart);
+                            this.update_state = UpdateState::Installed(restart);
                             should_stop = true;
-                            if this
+                            let _ = this
                                 .tray_events_tx
-                                .send(crate::tray::TrayEvent::QuitApp)
-                                .is_err()
-                            {
-                                cx.quit();
-                            }
+                                .send(crate::tray::TrayEvent::RestartIfIdle);
                         }
                         crate::updater::UpdateProgress::Cancelled => {
                             this.update_cancel = None;
@@ -6542,6 +6573,20 @@ impl Drop for UtterApp {
         if let Some(flag) = self.update_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        // A manual quit after deferral should apply the staged update without
+        // opening another window. An explicit restart already consumed it.
+        #[cfg(windows)]
+        if let UpdateState::Installed(crate::updater::RestartRequest::WindowsStaged {
+            staged,
+            ..
+        }) = &self.update_state
+        {
+            self.shutdown_reporter
+                .request_restart(crate::updater::RestartRequest::WindowsStaged {
+                    staged: staged.clone(),
+                    relaunch: false,
+                });
+        }
         self.cancel_prediction();
         self.composer_session.cancel_batch();
         self.cancel_all_runs();
@@ -6581,6 +6626,19 @@ mod selection_tests {
     use super::repair_chat_selection;
     use crate::models::Conversation;
     use std::sync::Arc;
+
+    #[test]
+    fn update_restart_defers_until_explicit_idle_retry() {
+        let reporter = crate::shutdown::ShutdownReporter::default();
+        let request = crate::updater::RestartRequest::Binary("app.exe".into());
+        let state = super::UpdateState::Installed(request.clone());
+        assert!(!state.schedule_restart_if_idle(true, &reporter));
+        assert_eq!(reporter.take_restart(), None);
+        assert!(state.schedule_restart_if_idle(false, &reporter));
+        assert_eq!(reporter.take_restart(), Some(request));
+        assert!(!super::UpdateState::Installing.schedule_restart_if_idle(false, &reporter));
+        assert_eq!(reporter.take_restart(), None);
+    }
 
     fn chat(id: &str) -> Arc<Conversation> {
         Arc::new(

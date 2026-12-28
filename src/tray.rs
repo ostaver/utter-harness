@@ -29,6 +29,7 @@ pub enum TrayEvent {
     #[cfg(windows)]
     NativeStateChanged,
     ToggleQuickOverlay,
+    RestartIfIdle,
     QuitApp,
 }
 

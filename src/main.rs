@@ -360,7 +360,21 @@ fn acquire_profile_lock_for_startup(
 
 fn main() {
     let is_updated_relaunch = std::env::args_os().any(|arg| arg == updater::RELAUNCH_ARG);
-    updater::cleanup_old_install(is_updated_relaunch);
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(updater::INSTALL_ARG)) {
+        if let Err(error) = std::env::current_exe()
+            .and_then(|path| updater::finish_windows_update(&path, is_updated_relaunch))
+        {
+            rfd::MessageDialog::new()
+                .set_title("Utter Harness")
+                .set_description(
+                    app_text::Language::English.update_failed_detail(&error.to_string()),
+                )
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+        }
+        return;
+    }
 
     // Hold the OS lock across startup, the event loop and the final Drop flush.
     let data_dir = storage::data_dir();
@@ -470,7 +484,18 @@ fn main() {
                         }
                     }
                     TrayEvent::ToggleQuickOverlay => toggle_quick_overlay_window(shell, cx),
-                    TrayEvent::QuitApp => {
+                    TrayEvent::QuitApp | TrayEvent::RestartIfIdle => {
+                        if event == TrayEvent::RestartIfIdle {
+                            let main = shell.borrow().main;
+                            let ready = main.is_some_and(|window| {
+                                window
+                                    .update(cx, |app, _, cx| app.prepare_update_restart(cx))
+                                    .unwrap_or(false)
+                            });
+                            if !ready {
+                                return;
+                            }
+                        }
                         shell.borrow_mut().quitting = true;
                         close_quick_overlay_window(shell, cx);
                         cx.quit();
