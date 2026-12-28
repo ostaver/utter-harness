@@ -143,6 +143,13 @@ labels! {
     chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT plan usage limit reached. Try again later, adjust your app limit in ChatGPT settings, or switch to an API key.";
     chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for plan sharing, or permission was revoked. Re-sign in or switch to an API key in Settings → Providers.";
     chatgpt_mode => "provider.mode.chatgpt", "ChatGPT";
+    local_mode => "provider.mode.local", "Local";
+    local_description => "provider.local.description", "Use models on this computer without an API key.";
+    local_checking => "provider.local.checking", "Looking for local models…";
+    local_ollama_offline => "provider.local.ollama_offline", "Start Ollama on port 11434, then refresh.";
+    local_llama_offline => "provider.local.llama_offline", "Start llama-server on port 8080, then refresh.";
+    local_context_pending => "provider.local.context_pending", "Context available after loading";
+    local_empty => "provider.local.empty", "No chat models found. Install or load a model, then refresh.";
     api_key_mode => "provider.mode.api_key", "API Key";
     provider_connection => "provider.connection", "Connection";
     chatgpt_sign_in_btn => "chatgpt.sign_in", "Sign in with ChatGPT";
@@ -471,7 +478,7 @@ labels! {
     settings_sub_appearance => "settings.sub.appearance", "Personalize Utter’s palette, surface contrast edges, and motion intensity.";
     settings_sub_shortcuts => "settings.sub.shortcuts", "Navigate tabs, search conversations, and drive the composer from your keyboard.";
     settings_sub_model => "settings.sub.model", "Choose your default model, reasoning depth, temperature, and system instructions.";
-    settings_sub_providers => "settings.sub.providers", "Connect your ChatGPT plan or configure OpenAI-compatible API keys and web search.";
+    settings_sub_providers => "settings.sub.providers", "Choose ChatGPT, a local model, or an API provider and configure web search.";
     settings_sub_harness => "settings.sub.harness", "Manage local agent tools, trusted folders, execution limits, permission rules, and MCP servers.";
     settings_sub_usage => "settings.sub.usage", "Monitor workspace token activity, estimated spend, and provider quota windows.";
     settings_sub_data => "settings.sub.data", "Back up conversations, import archives, or restore settings to defaults.";
@@ -519,7 +526,7 @@ labels! {
     settings_abliterated_desc => "settings.abliterated.desc", "Route completions through the configured abliterated model.";
     settings_session_override_reset => "settings.session_override.reset", "Clear override";
     provider_chatgpt_desc => "provider.chatgpt.desc", "Use your ChatGPT Plus or Pro plan directly with browser sign-in.";
-    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, Ollama, or any compatible endpoint.";
+    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, or a compatible endpoint.";
     provider_not_configured => "provider.not_configured", "Not connected";
     settings_max_iterations_desc => "settings.max_iterations.desc", "Maximum consecutive tool rounds per assistant turn (1–50).";
     settings_shell_timeout_desc => "settings.shell_timeout.desc", "Default timeout for local shell commands (5–300 s).";
@@ -1332,7 +1339,7 @@ impl Language {
                 term!(
                     self,
                     "intro.provider.body",
-                    "Sign in with your ChatGPT plan to start immediately, or use an API key for OpenAI, Mistral, OpenRouter, Ollama, or any compatible endpoint."
+                    "Sign in with ChatGPT, choose a local model, or connect with an API key."
                 ),
             ),
             _ => (

@@ -447,6 +447,10 @@ pub struct Settings {
     /// preserves API-key setups when a key or custom base URL is already configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_mode: Option<ProviderMode>,
+    #[serde(default)]
+    pub local_runtime: crate::local::Runtime,
+    #[serde(default)]
+    pub local_model: String,
     /// Stable per-installation host identifier (`urn:uuid:...`) for Sign in with ChatGPT.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chatgpt_host_id: String,
@@ -633,6 +637,8 @@ impl Default for Settings {
             recent_workspace_chats: Vec::new(),
             abliterated: false,
             provider_mode: None,
+            local_runtime: Default::default(),
+            local_model: String::new(),
             chatgpt_host_id: String::new(),
             chatgpt_auth: crate::chatgpt_auth::ChatGptAuth::default(),
             api_origin: None,
@@ -670,6 +676,7 @@ pub enum ProviderMode {
     #[default]
     ChatGpt,
     ApiKey,
+    Local,
 }
 
 impl Settings {
@@ -695,6 +702,7 @@ impl Settings {
         if !self.api_key.trim().is_empty()
             || !self.api_base_url.trim().is_empty()
             || !env.api_key.trim().is_empty()
+            || is_loopback_provider(&env.api_base_url)
         {
             return ProviderMode::ApiKey;
         }
@@ -999,6 +1007,16 @@ fn bound_key<'a>(
     }
 }
 
+pub fn is_loopback_provider(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
 fn config_path() -> Option<std::path::PathBuf> {
     if let Some(explicit) = std::env::var_os("UTTER_ENV_FILE") {
         let path = std::path::PathBuf::from(explicit);
@@ -1220,7 +1238,8 @@ impl EnvConfig {
     }
 
     pub fn abliterated_enabled(&self, settings: &Settings) -> bool {
-        !self.effective_abl_key(settings).is_empty()
+        settings.effective_provider_mode(self) != ProviderMode::Local
+            && !self.effective_abl_key(settings).is_empty()
     }
 }
 

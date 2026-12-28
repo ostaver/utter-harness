@@ -707,6 +707,8 @@ pub struct UtterApp {
 
     // Runtime state
     pub models: Vec<ProviderModel>,
+    pub(super) local_loading: bool,
+    pub(super) local_offline: bool,
     model_refresh: u64,
     pub(super) chatgpt_sign_in_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) chatgpt_sign_in_url: Option<String>,
@@ -1670,6 +1672,8 @@ impl UtterApp {
             theme_anim: 1.0,
             theme_blend: None,
             models: Vec::new(),
+            local_loading: false,
+            local_offline: false,
             model_refresh: 0,
             chatgpt_sign_in_cancel: None,
             chatgpt_sign_in_url: None,
@@ -3139,6 +3143,7 @@ impl UtterApp {
     pub fn active_provider_summary(&self) -> String {
         let model = self.effective_model();
         let mode_label = match self.effective_provider_mode() {
+            crate::models::ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             crate::models::ProviderMode::ChatGpt => {
                 if let Some(email) = self
                     .settings
@@ -3168,14 +3173,18 @@ impl UtterApp {
     }
 
     pub fn is_openai_provider(&self) -> bool {
-        self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt
-            || crate::model_filter::is_openai_base_url(
+        match self.effective_provider_mode() {
+            crate::models::ProviderMode::ChatGpt => true,
+            crate::models::ProviderMode::Local => false,
+            crate::models::ProviderMode::ApiKey => crate::model_filter::is_openai_base_url(
                 self.env.effective_api_base_url(&self.settings),
-            )
+            ),
+        }
     }
 
     pub fn effective_default_model(&self) -> &str {
         match self.effective_provider_mode() {
+            crate::models::ProviderMode::Local => self.models.first().map_or("", |m| m.id.as_str()),
             crate::models::ProviderMode::ChatGpt => crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
             crate::models::ProviderMode::ApiKey => {
                 let env_def = self.env.default_model.trim();
@@ -3192,6 +3201,11 @@ impl UtterApp {
     }
 
     pub fn effective_model(&self) -> &str {
+        if self.effective_provider_mode() == crate::models::ProviderMode::Local
+            && self.models.is_empty()
+        {
+            return "";
+        }
         if self.settings.abliterated && self.env.abliterated_enabled(&self.settings) {
             return self.env.effective_abl_model(&self.settings);
         }
@@ -3393,8 +3407,14 @@ impl UtterApp {
         if self.effective_provider_mode() == mode && self.settings.provider_mode == Some(mode) {
             return;
         }
+        self.models.clear();
         self.settings.provider_mode = Some(mode);
-        self.settings.model.clear();
+        self.settings.model = if mode == crate::models::ProviderMode::Local {
+            self.settings.abliterated = false;
+            self.settings.local_model.clone()
+        } else {
+            String::new()
+        };
         self.session_model_override = None;
         self.settings_ui
             .trigger_provider_body(Instant::now(), self.settings.motion);
@@ -3599,12 +3619,91 @@ impl UtterApp {
         }
     }
 
+    pub(super) fn local_status(&self) -> Option<&'static str> {
+        use crate::local::Runtime;
+        let text = self.settings.language;
+        if self.effective_provider_mode() != crate::models::ProviderMode::Local {
+            return None;
+        }
+        if self.local_loading {
+            return Some(text.local_checking());
+        }
+        if self.local_offline {
+            return Some(match self.settings.local_runtime {
+                Runtime::Ollama => text.local_ollama_offline(),
+                Runtime::LlamaCpp => text.local_llama_offline(),
+            });
+        }
+        self.models.is_empty().then(|| text.local_empty())
+    }
+
+    // Ollama reports the allocated window only after a cold model has loaded.
+    pub(super) fn refresh_local_context(&mut self, cx: &mut Context<Self>) {
+        if self.effective_provider_mode() != crate::models::ProviderMode::Local
+            || self.models.is_empty()
+        {
+            return;
+        }
+        let revision = self.model_refresh;
+        let runtime = self.settings.local_runtime;
+        let client = self.http.clone();
+        let mut models = self.models.clone();
+        let task = self.rt.spawn(async move {
+            runtime.update_context(&client, &mut models).await;
+            models
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(models) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.model_refresh == revision {
+                        this.models = models;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
         self.model_refresh = self.model_refresh.wrapping_add(1);
         let refresh = self.model_refresh;
         let client = self.http.clone();
         let mode = self.effective_provider_mode();
         let (base_url, api_key, default_model, protocol, chatgpt_auth) = match mode {
+            crate::models::ProviderMode::Local => {
+                let runtime = self.settings.local_runtime;
+                self.local_loading = true;
+                self.local_offline = false;
+                self.models.clear();
+                let rt = self.rt.clone();
+                cx.spawn(async move |this, cx| {
+                    let (tx, rx) = flume::bounded(1);
+                    rt.spawn(async move {
+                        let _ = tx.send(runtime.discover(&client).await);
+                    });
+                    if let Ok(result) = rx.recv_async().await {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.model_refresh != refresh {
+                                return;
+                            }
+                            this.local_loading = false;
+                            this.local_offline = result.is_err();
+                            this.models = result.unwrap_or_default();
+                            if let Some(first) = this.models.first()
+                                && !this.models.iter().any(|m| m.id == this.settings.model)
+                            {
+                                this.settings.model = first.id.clone();
+                                this.settings.local_model = first.id.clone();
+                                this.persist();
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
             crate::models::ProviderMode::ChatGpt => (
                 crate::chatgpt_auth::CHATGPT_API_BASE_URL.to_string(),
                 self.settings.chatgpt_auth.access_token.trim().to_string(),
@@ -4783,6 +4882,10 @@ impl UtterApp {
     }
 
     fn guard_submit(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(status) = self.local_status() {
+            self.show_toast(status, None, cx);
+            return false;
+        }
         if self.can_submit() {
             return true;
         }

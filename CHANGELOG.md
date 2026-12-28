@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Select Local during setup or in Providers to discover Ollama and llama.cpp models, chat without an API key, and see the active context window after loading.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

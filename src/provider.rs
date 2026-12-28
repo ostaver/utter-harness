@@ -36,6 +36,16 @@ impl Route {
             };
         }
         let mode = settings.effective_provider_mode(env);
+        if mode == ProviderMode::Local {
+            return Self {
+                model: settings.model.trim().into(),
+                base_url: settings.local_runtime.base_url().into(),
+                api_key: String::new(),
+                abliterated: false,
+                protocol: ApiProtocol::ChatCompletions,
+                chatgpt_auth: None,
+            };
+        }
         if mode == ProviderMode::ChatGpt {
             let saved = settings.model.trim();
             let model = if saved.is_empty() {
@@ -105,6 +115,50 @@ impl Route {
 mod tests {
     use super::*;
     use crate::models::provider_origin;
+
+    #[test]
+    fn local_route_keeps_remote_keys_and_model_overrides_out() {
+        let mut env = EnvConfig::load();
+        env.api_key = "remote-key".into();
+        env.abl_api_key = "override-key".into();
+        env.abl_api_base_url = "https://override.example/v1".into();
+        let mut settings = Settings {
+            provider_mode: Some(ProviderMode::Local),
+            model: "qwen3.5:9b".into(),
+            ..Default::default()
+        };
+        for runtime in [
+            crate::local::Runtime::Ollama,
+            crate::local::Runtime::LlamaCpp,
+        ] {
+            settings.local_runtime = runtime;
+            let route = Route::resolve(&env, &settings, Some(true));
+            assert!(!route.abliterated);
+            assert_eq!(route.base_url, runtime.base_url());
+            assert_eq!(route.model, "qwen3.5:9b");
+            assert!(route.api_key.is_empty());
+            assert!(route.chatgpt_auth.is_none());
+        }
+    }
+
+    #[test]
+    fn local_base_url_selects_chat_completions_without_a_key() {
+        let mut env = EnvConfig::load();
+        env.api_key.clear();
+        env.api_base_url = "http://localhost:11434/v1".into();
+        env.default_model = "qwen3.5:9b".into();
+        let mut settings = Settings::default();
+        let route = Route::resolve(&env, &settings, None);
+        assert_eq!(route.protocol, ApiProtocol::ChatCompletions);
+        assert_eq!(route.model, "qwen3.5:9b");
+        assert!(route.api_key.is_empty());
+
+        settings.provider_mode = Some(ProviderMode::ChatGpt);
+        assert_eq!(
+            settings.effective_provider_mode(&env),
+            ProviderMode::ChatGpt
+        );
+    }
 
     #[test]
     fn provider_credentials_follow_origin_and_turn() {

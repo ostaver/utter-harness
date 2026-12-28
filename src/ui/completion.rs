@@ -649,6 +649,9 @@ impl UtterApp {
                                             }
                                         }
                                         this.generations.remove(&chat_id);
+                                        if success {
+                                            this.refresh_local_context(cx);
+                                        }
                                         if goal_active {
                                             if budget_hit || !success {
                                                 this.pause_active_goal(

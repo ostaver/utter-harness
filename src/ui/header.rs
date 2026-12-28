@@ -22,6 +22,25 @@ impl UtterApp {
             .filter(|c| !c.messages.is_empty())
             .map(|c| c.title.clone())
             .unwrap_or_default();
+        let model_badge = if self.effective_provider_mode() == crate::models::ProviderMode::Local {
+            let model = self.effective_model();
+            let label = if model.is_empty() {
+                self.settings.local_runtime.label()
+            } else {
+                model
+            };
+            let runtime = self.settings.local_runtime.label();
+            match self.effective_context_window() {
+                Some(n) => format!(
+                    "{runtime} · {label} · {}",
+                    crate::usage::format_compact_tokens(n)
+                ),
+                None if model.is_empty() => self.settings.language.local_mode().to_owned(),
+                None => format!("{runtime} · {label}"),
+            }
+        } else {
+            self.effective_model().to_owned()
+        };
         let forked_origin = self
             .active_chat()
             .and_then(|c| c.forked_from.clone())

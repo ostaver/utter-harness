@@ -1556,6 +1556,7 @@ impl UtterApp {
             ),
             ("motion:none", self.settings.motion == MotionMode::None),
             ("prov:chatgpt", prov_mode == ProviderMode::ChatGpt),
+            ("prov:local", prov_mode == ProviderMode::Local),
             ("prov:apikey", prov_mode == ProviderMode::ApiKey),
         ] {
             let entry = ui
@@ -2723,6 +2724,7 @@ impl UtterApp {
                 .account_label()
                 .map(str::to_string)
                 .unwrap_or_else(|| text.provider_not_configured().to_string()),
+            ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             ProviderMode::ApiKey => {
                 if self.env.effective_api_key(&self.settings).trim().is_empty() {
                     text.provider_not_configured().to_string()
@@ -4426,10 +4428,14 @@ impl UtterApp {
         };
 
         let default_model = self.effective_default_model().to_string();
-        let mut model_choices: Vec<(String, String)> =
-            vec![(String::new(), text.server_default(&default_model))];
+        let local = self.effective_provider_mode() == ProviderMode::Local;
+        let mut model_choices = if local {
+            Vec::new()
+        } else {
+            vec![(String::new(), text.server_default(&default_model))]
+        };
         for m in &self.models {
-            if m.id != default_model {
+            if local || m.id != default_model {
                 model_choices.push((m.id.clone(), m.id.clone()));
             }
         }
@@ -4717,6 +4723,11 @@ impl UtterApp {
                                                 cx.stop_propagation();
                                                 this.pending_settings_focus = true;
                                                 this.settings.model = val_clone.clone();
+                                                if this.effective_provider_mode()
+                                                    == ProviderMode::Local
+                                                {
+                                                    this.settings.local_model = val_clone.clone();
+                                                }
                                                 this.session_model_override = None;
                                                 this.model_dropdown_open = false;
                                                 this.persist();
@@ -4973,7 +4984,9 @@ impl UtterApp {
                             .child(reasoning_control)
                             .into_any_element(),
                         temp_row.into_any_element(),
-                        abl_toggle_row.into_any_element(),
+                        div()
+                            .when(!local, |row| row.child(abl_toggle_row))
+                            .into_any_element(),
                     ],
                 ),
             ))
@@ -4989,6 +5002,117 @@ impl UtterApp {
                 ),
             ))
             .into_any_element()
+    }
+
+    pub(super) fn local_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::local::Runtime;
+        let theme = self.theme();
+        let text = self.settings.language;
+        let runtime = self.settings.local_runtime;
+        let mut row = div().flex().items_center().gap_2();
+        for (id, choice) in [
+            ("local-ollama", Runtime::Ollama),
+            ("local-llama", Runtime::LlamaCpp),
+        ] {
+            row = row.child(settings_action_btn(
+                id,
+                choice.label(),
+                self.hover_p(id, HOVER_CONTROL, cx),
+                choice == runtime,
+                theme,
+                cx.listener(move |this, h, _, cx| this.set_hover(id, *h, cx)),
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.settings.local_runtime != choice {
+                        this.settings.local_runtime = choice;
+                        this.settings.model.clear();
+                        this.session_model_override = None;
+                        this.cancel_prediction();
+                        this.persist();
+                    }
+                    this.refresh_models(cx);
+                    cx.notify();
+                }),
+            ));
+        }
+        row = row.child(settings_action_btn(
+            "local-refresh",
+            text.refresh_models(),
+            self.hover_p("local-refresh", HOVER_CONTROL, cx),
+            false,
+            theme,
+            cx.listener(|this, h, _, cx| this.set_hover("local-refresh", *h, cx)),
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.refresh_models(cx);
+                cx.notify();
+            }),
+        ));
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(typography::SM)
+            .text_color(theme.muted)
+            .p_3()
+            .rounded(radius::MD)
+            .bg(theme.surface)
+            .child(row);
+        if let Some(status) = self.local_status() {
+            return panel.child(status).into_any_element();
+        }
+        let mut list = div()
+            .id("local-model-list")
+            .max_h(px(150.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (index, model) in self.models.iter().enumerate() {
+            let selected = self.settings.model == model.id;
+            let name = model.id.clone();
+            let context = model
+                .context_window
+                .map(|n| format!("{} · {n} {}", text.context_window(), text.tokens_unit()))
+                .unwrap_or_else(|| text.local_context_pending().to_string());
+            list = list.child(
+                div()
+                    .id(("local-model", index))
+                    .flex_none()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .rounded(radius::MD)
+                    .px_3()
+                    .py_2()
+                    .bg(if selected {
+                        theme.accent_soft
+                    } else {
+                        theme.surface
+                    })
+                    .text_color(if selected { theme.accent_ink } else { theme.fg })
+                    .hover(|el| el.bg(theme.surface_2))
+                    .child(div().min_w_0().truncate().child(name.clone()))
+                    .child(div().flex_none().child(context))
+                    .when(selected, |el| el.child("✓"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.model = name.clone();
+                            this.settings.local_model = name.clone();
+                            this.session_model_override = None;
+                            this.cancel_prediction();
+                            this.persist();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        panel = panel.child(list);
+        panel.into_any_element()
     }
 
     fn render_settings_providers_pane(
@@ -5009,7 +5133,6 @@ impl UtterApp {
         let mode = self.effective_provider_mode();
         let hp_refresh_models = self.hover_p("set:refresh-models", HOVER_CONTROL, cx);
 
-        // Two visual connection cards (ChatGPT vs API Key)
         let mut connection_cards = div().flex().gap_3();
         for (choice, id, hover_key, sel_key, icon, title, desc) in [
             (
@@ -5020,6 +5143,15 @@ impl UtterApp {
                 "icons/sparkles.svg",
                 text.chatgpt_mode(),
                 text.provider_chatgpt_desc(),
+            ),
+            (
+                ProviderMode::Local,
+                "settings-provider-local",
+                "set:prov:local",
+                "prov:local",
+                "icons/monitor.svg",
+                text.local_mode(),
+                text.local_description(),
             ),
             (
                 ProviderMode::ApiKey,
@@ -5120,7 +5252,9 @@ impl UtterApp {
                 );
         }
 
-        let primary_body = if mode == ProviderMode::ChatGpt {
+        let primary_body = if mode == ProviderMode::Local {
+            self.local_controls(cx)
+        } else if mode == ProviderMode::ChatGpt {
             let signed_in = self.settings.chatgpt_auth.is_signed_in();
             let signing_in = self.chatgpt_signing_in();
             let hp_cta = self.hover_p("set:chatgpt-signin", HOVER_CONTROL, cx);

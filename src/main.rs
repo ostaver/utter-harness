@@ -11,6 +11,7 @@ mod commands;
 mod compaction;
 mod goal;
 mod harness;
+mod local;
 mod model_filter;
 mod models;
 mod perf;

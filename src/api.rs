@@ -145,6 +145,10 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
     }
 }
 
+fn allows_keyless_chat(base_url: &str, protocol: ApiProtocol) -> bool {
+    protocol == ApiProtocol::ChatCompletions && crate::models::is_loopback_provider(base_url)
+}
+
 pub async fn fetch_models(
     client: &reqwest::Client,
     base_url: &str,
@@ -164,17 +168,17 @@ pub async fn fetch_models(
             })
             .collect()
     };
-    if api_key.trim().is_empty() {
+    let key = api_key.trim();
+    if key.is_empty() && !allows_keyless_chat(base_url, protocol) {
         return fallback(default_model);
     }
 
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let resp = client
-        .get(&url)
-        .bearer_auth(api_key.trim())
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await;
+    let mut request = client.get(&url);
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    let resp = request.timeout(Duration::from_secs(10)).send().await;
 
     let mut all_chat = Vec::new();
     let mut all_chat_seen = HashSet::new();
@@ -1521,7 +1525,9 @@ impl Completion<'_> {
                 .emit(StreamEvent::AuthRefreshed(Box::new(refreshed)))
                 .await;
         }
-        if params.api_key.trim().is_empty() {
+        if params.api_key.trim().is_empty()
+            && !allows_keyless_chat(&params.base_url, params.protocol)
+        {
             return Err(StreamEvent::Error(match params.protocol {
                 ApiProtocol::OpenAiResponses => Notice::ChatGptSignInRequired,
                 ApiProtocol::ChatCompletions => Notice::ProviderKeyMissing,
@@ -1848,6 +1854,7 @@ impl Completion<'_> {
         snapshot: Option<Snapshot>,
     ) -> Result<(), StreamEvent> {
         if params.api_key.trim().is_empty()
+            && !allows_keyless_chat(&params.base_url, params.protocol)
             && !params
                 .chatgpt_auth
                 .as_ref()
@@ -1885,9 +1892,11 @@ async fn post_chat(
     }
     let mut req = client
         .post(url)
-        .bearer_auth(api_key.trim())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
     if let Some((key, session)) = routing {
         req = req
             .header("X-Prompt-Cache-Key", key)
@@ -2386,6 +2395,79 @@ mod responses_api_tests {
             Value::Null
         };
         (stream.into_inner(), headers, json_val)
+    }
+
+    #[test]
+    fn keyless_chat_requires_a_loopback_chat_completions_endpoint() {
+        for base in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080",
+            "https://[::1]/v1",
+        ] {
+            assert!(allows_keyless_chat(base, ApiProtocol::ChatCompletions));
+            assert!(!allows_keyless_chat(base, ApiProtocol::OpenAiResponses));
+        }
+        for base in [
+            "https://localhost.example.org",
+            "http://localhost@example.org",
+            "http://192.168.1.1",
+            "file:///tmp",
+        ] {
+            assert!(!allows_keyless_chat(base, ApiProtocol::ChatCompletions));
+        }
+    }
+
+    #[tokio::test]
+    async fn keyless_chat_omits_authorization() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, headers, _) = read_request(&listener).await;
+            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        post_chat(&client, &url, "", &json!({"stream": true}), None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_model_discovery_preserves_auth_and_model_tags() {
+        check_local_discovery("test-key").await;
+        check_local_discovery("").await;
+    }
+
+    async fn check_local_discovery(key: &'static str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, headers, _) = read_request(&listener).await;
+            assert!(headers.starts_with("GET /v1/models "));
+            let headers = headers.to_ascii_lowercase();
+            if key.is_empty() {
+                assert!(!headers.contains("authorization:"));
+            } else {
+                assert!(headers.contains("authorization: bearer test-key"));
+            }
+            let body = r#"{"object":"list","data":[{"id":"qwen3.5:9b","object":"model","owned_by":"library"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let models = fetch_models(&client, &base, key, "", ApiProtocol::ChatCompletions).await;
+        assert_eq!(models[0].id, "qwen3.5:9b");
+        server.await.unwrap();
     }
 
     #[tokio::test]
