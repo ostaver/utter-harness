@@ -150,6 +150,30 @@ pub struct PendingImport {
     pub conflicts: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        release: crate::updater::ReleaseInfo,
+        install_support: crate::updater::InstallSupport,
+    },
+    Downloading {
+        release: crate::updater::ReleaseInfo,
+        install_support: crate::updater::InstallSupport,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+    Installing,
+    Error {
+        message: String,
+        release: Option<(crate::updater::ReleaseInfo, crate::updater::InstallSupport)>,
+    },
+}
+
 #[derive(Clone, Default)]
 pub struct CompletionOverrides {
     pub start_goal: bool,
@@ -758,6 +782,9 @@ pub struct UtterApp {
     pub usage_fetch_gen: u64,
     pub usage_hovered_day: Option<usize>,
     pub usage_activity_cache: Option<(u64, chrono::NaiveDate, Arc<crate::usage::ActivitySummary>)>,
+    pub update_state: UpdateState,
+    pub update_gen: u64,
+    pub(super) update_cancel: Option<Arc<AtomicBool>>,
     pub book_search_input: Entity<TextInput>,
     pub book_search_query: String,
     pub suggestion_modal: Option<(String, ResponseSuggestion)>,
@@ -1718,6 +1745,9 @@ impl UtterApp {
             usage_fetch_gen: 0,
             usage_hovered_day: None,
             usage_activity_cache: None,
+            update_state: UpdateState::Idle,
+            update_gen: 0,
+            update_cancel: None,
             book_search_input,
             book_search_query: String::new(),
             suggestion_modal: None,
@@ -5702,6 +5732,189 @@ impl UtterApp {
         cx.notify();
     }
 
+    pub fn check_for_app_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking
+                | UpdateState::Downloading { .. }
+                | UpdateState::Verifying
+                | UpdateState::Installing
+        ) {
+            return;
+        }
+        self.update_gen = self.update_gen.wrapping_add(1);
+        let update_gen = self.update_gen;
+        self.update_state = UpdateState::Checking;
+        let task = self
+            .rt
+            .spawn(async move { crate::updater::check_for_updates().await });
+        cx.spawn(async move |this, cx| {
+            let outcome = task
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("update check interrupted: {e}")));
+            let _ = this.update(cx, |this, cx| {
+                if this.update_gen != update_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(crate::updater::UpdateCheckOutcome::UpToDate { .. }) => {
+                        this.update_state = UpdateState::UpToDate;
+                    }
+                    Ok(crate::updater::UpdateCheckOutcome::Available {
+                        release,
+                        install_support,
+                    }) => {
+                        this.update_state = UpdateState::Available {
+                            release,
+                            install_support,
+                        };
+                    }
+                    Err(err) => {
+                        let reason = format!("{err:#}");
+                        let message = this.settings.language.update_check_failed_detail(&reason);
+                        this.update_state = UpdateState::Error {
+                            message,
+                            release: None,
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn start_app_update_install(&mut self, cx: &mut Context<Self>) {
+        let (release, install_support) = match &self.update_state {
+            UpdateState::Available {
+                release,
+                install_support,
+            } => (release.clone(), install_support.clone()),
+            UpdateState::Error {
+                release: Some((release, install_support)),
+                ..
+            } => (release.clone(), install_support.clone()),
+            _ => return,
+        };
+        let (Some(assets), crate::updater::InstallSupport::Supported(target)) =
+            (release.assets.clone(), install_support.clone())
+        else {
+            crate::theme::open_external_url(&release.html_url, cx);
+            return;
+        };
+        if !self.generations.is_empty()
+            || self.pending_approval.is_some()
+            || self.pending_restore.is_some()
+            || self.pending_import.is_some()
+        {
+            let msg = self.settings.language.update_busy().to_string();
+            self.show_toast(msg, None, cx);
+            return;
+        }
+
+        if let Some(prev) = self.update_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.update_gen = self.update_gen.wrapping_add(1);
+        let update_gen = self.update_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        let (tx, rx) = flume::bounded::<crate::updater::UpdateProgress>(32);
+
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+            install_support: install_support.clone(),
+            downloaded: 0,
+            total: (assets.archive_size > 0).then_some(assets.archive_size),
+        };
+
+        self.rt.spawn(async move {
+            crate::updater::download_and_install(assets, target, cancel, tx).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(progress) = rx.recv_async().await {
+                let mut should_stop = false;
+                let updated = this.update(cx, |this, cx| {
+                    if this.update_gen != update_gen {
+                        should_stop = true;
+                        return;
+                    }
+                    match progress {
+                        crate::updater::UpdateProgress::Downloading { downloaded, total } => {
+                            this.update_state = UpdateState::Downloading {
+                                release: release.clone(),
+                                install_support: install_support.clone(),
+                                downloaded,
+                                total,
+                            };
+                        }
+                        crate::updater::UpdateProgress::Verifying => {
+                            this.update_state = UpdateState::Verifying;
+                        }
+                        crate::updater::UpdateProgress::Installing => {
+                            this.update_state = UpdateState::Installing;
+                        }
+                        crate::updater::UpdateProgress::ReadyToRestart(restart) => {
+                            this.update_cancel = None;
+                            this.shutdown_reporter.request_restart(restart);
+                            should_stop = true;
+                            if this
+                                .tray_events_tx
+                                .send(crate::tray::TrayEvent::QuitApp)
+                                .is_err()
+                            {
+                                cx.quit();
+                            }
+                        }
+                        crate::updater::UpdateProgress::Cancelled => {
+                            this.update_cancel = None;
+                            this.update_state = UpdateState::Available {
+                                release: release.clone(),
+                                install_support: install_support.clone(),
+                            };
+                            should_stop = true;
+                        }
+                        crate::updater::UpdateProgress::Failed(reason) => {
+                            this.update_cancel = None;
+                            let message = this.settings.language.update_failed_detail(&reason);
+                            this.update_state = UpdateState::Error {
+                                message,
+                                release: Some((release.clone(), install_support.clone())),
+                            };
+                            should_stop = true;
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || should_stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn cancel_app_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let UpdateState::Downloading {
+            release,
+            install_support,
+            ..
+        } = &self.update_state
+        {
+            self.update_state = UpdateState::Available {
+                release: release.clone(),
+                install_support: install_support.clone(),
+            };
+            cx.notify();
+        }
+    }
+
     pub fn close_top_overlay(&mut self, cx: &mut Context<Self>) {
         if self.pending_restore.is_some() {
             self.cancel_restore(cx);
@@ -6324,6 +6537,9 @@ impl Render for UtterApp {
 impl Drop for UtterApp {
     fn drop(&mut self) {
         if let Some(flag) = self.chatgpt_sign_in_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(flag) = self.update_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.cancel_prediction();

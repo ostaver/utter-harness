@@ -500,6 +500,23 @@ labels! {
     settings_group_quota => "settings.group.quota", "Quota & Rolling Windows";
     settings_group_activity => "settings.group.activity", "Workspace Activity";
     settings_app_version => "settings.app_version", "App version";
+    dev_build_badge => "app.dev_build_badge", "DEVELOPMENT";
+    dev_build_badge_tooltip => "app.dev_build_badge.tooltip", "Built from source (development build)";
+    settings_updates_desc => "settings.updates.desc", "Check GitHub Releases for a newer version of Utter Harness.";
+    update_check_btn => "update.check", "Check for updates";
+    update_checking => "update.checking", "Checking…";
+    update_up_to_date => "update.up_to_date", "You’re up to date.";
+    update_install_btn => "update.install", "Update & restart";
+    update_release_notes => "update.release_notes", "Release notes";
+    update_open_releases => "update.open_releases", "Open releases";
+    update_download_manually => "update.download_manually", "Download update";
+    update_verifying => "update.verifying", "Verifying checksum…";
+    update_installing => "update.installing", "Installing update…";
+    update_dev_build_hint => "update.dev_build_hint", "In-app replacement is disabled in development builds. Download the release package manually.";
+    update_read_only_hint => "update.read_only_hint", "Utter can’t write to its install folder. Download and install the update manually.";
+    update_no_asset_hint => "update.no_asset_hint", "No verified package is published for this platform yet. View the release on GitHub.";
+    update_busy => "update.busy", "Stop active chats or pending approvals before installing an update.";
+    update_relaunch_failed => "update.relaunch_failed", "The update was installed, but Utter Harness could not restart automatically. Please open Utter Harness again.";
     settings_shortcut_label => "settings.shortcut.label", "Open Settings";
     settings_shortcut_desc => "settings.shortcut.desc", "Toggle this Settings dialog from anywhere in Utter.";
     theme_light_desc => "theme.light.desc", "Crisp Cloud surfaces with Navy ink.";
@@ -572,6 +589,7 @@ labels! {
     generate_reply => "chat.generate_reply", "Generate reply";
     shortcut_command_palette => "shortcut.command_palette", "Command palette";
     palette_placeholder => "palette.placeholder", "Jump to chat, command, theme, or setting…";
+    palette_check_updates => "palette.check_updates", "Check for updates";
     palette_cat_chats => "palette.cat.chats", "Chats";
     palette_cat_actions => "palette.cat.actions", "Actions";
     palette_cat_commands => "palette.cat.commands", "Slash Commands";
@@ -1815,6 +1833,46 @@ impl Language {
             "Could not open terminal: {reason}",
             reason
         )
+    }
+
+    pub fn update_available_title(self, version: &str) -> String {
+        phrase!(
+            self,
+            "update.available.title",
+            "Update available: v{version}",
+            version
+        )
+    }
+
+    pub fn update_downloading_pct(self, percent: u8) -> String {
+        phrase!(
+            self,
+            "update.downloading.pct",
+            "Downloading update… {percent}%",
+            percent
+        )
+    }
+
+    pub fn update_downloading_mb(self, mb: &str) -> String {
+        phrase!(
+            self,
+            "update.downloading.mb",
+            "Downloading update… {mb} MB",
+            mb
+        )
+    }
+
+    pub fn update_check_failed_detail(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "update.check_failed",
+            "Couldn’t check for updates: {reason}",
+            reason
+        )
+    }
+
+    pub fn update_failed_detail(self, reason: &str) -> String {
+        phrase!(self, "update.failed", "Update failed: {reason}", reason)
     }
 
     pub fn motion_description(self, motion: crate::models::MotionMode) -> &'static str {

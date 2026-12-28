@@ -31,6 +31,7 @@ struct Report {
 struct ReportState {
     language: Language,
     errors: Vec<Report>,
+    pending_restart: Option<crate::updater::RestartRequest>,
 }
 
 #[derive(Clone, Default)]
@@ -69,6 +70,16 @@ impl ShutdownReporter {
             kind: ErrorKind::Fonts,
             reason: reason.into(),
         });
+    }
+
+    /// Schedules an updated binary relaunch for `main` to spawn after GPUI
+    /// stops, state flushes complete, and `profile.lock` is released.
+    pub fn request_restart(&self, request: crate::updater::RestartRequest) {
+        lock(&self.state).pending_restart = Some(request);
+    }
+
+    pub fn take_restart(&self) -> Option<crate::updater::RestartRequest> {
+        lock(&self.state).pending_restart.take()
     }
 
     fn take_messages(&self) -> Vec<String> {
@@ -283,5 +294,16 @@ mod tests {
             ]
         );
         assert!(reporter.take_messages().is_empty());
+    }
+
+    #[test]
+    fn shutdown_reporter_stores_and_takes_restart_request() {
+        let reporter = ShutdownReporter::default();
+        assert_eq!(reporter.take_restart(), None);
+        let req =
+            crate::updater::RestartRequest::Binary(std::path::PathBuf::from("/tmp/utter-harness"));
+        reporter.request_restart(req.clone());
+        assert_eq!(reporter.take_restart(), Some(req));
+        assert_eq!(reporter.take_restart(), None);
     }
 }

@@ -57,6 +57,7 @@ pub enum PaletteAction {
     ExportMarkdown,
     CloseActiveTab,
     TogglePinActiveChat,
+    CheckForUpdates,
 }
 
 #[derive(Debug, Clone)]
@@ -601,6 +602,17 @@ impl UtterApp {
             action: PaletteAction::ToggleSidebarSearch,
         });
 
+        items.push(PaletteItem {
+            id: "cp:act:check-updates".into(),
+            category: PaletteCategory::Actions,
+            icon: "icons/download.svg",
+            title: text.palette_check_updates().to_owned(),
+            subtitle: None,
+            badge: None,
+            keywords: "update updates upgrade version release latest check".into(),
+            action: PaletteAction::CheckForUpdates,
+        });
+
         if !self.open_tabs.is_empty() || self.new_tab_pending {
             items.push(PaletteItem {
                 id: "cp:act:close-tab".into(),
@@ -860,6 +872,10 @@ impl UtterApp {
                 if let Some(id) = self.active_id.clone() {
                     self.toggle_pin_chat(&id, cx);
                 }
+            }
+            PaletteAction::CheckForUpdates => {
+                self.open_settings(Some(SettingsTab::General), cx);
+                self.check_for_app_updates(cx);
             }
         }
     }

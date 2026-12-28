@@ -330,14 +330,41 @@ impl UtterApp {
                         )
                     }),
             )
-            // Right controls: Export, Settings, Model Badge (Details)
+            // Right controls: Dev build badge, Export, Settings, Model Badge (Details)
             .child({
                 let can_export = self.active_chat().is_some_and(|c| !c.messages.is_empty());
+                let is_dev_build = crate::updater::is_development_build();
                 div()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
                     .gap_1p5()
+                    .when(is_dev_build, |el| {
+                        el.child(
+                            div()
+                                .id("hdr-dev-build-badge")
+                                .hint(text.dev_build_badge_tooltip(), cx)
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(radius::XS)
+                                .border(px(theme.border_width()))
+                                .border_color(if theme.contrast {
+                                    Hsla::from(theme.accent)
+                                } else {
+                                    with_alpha(theme.accent, 0.35)
+                                })
+                                .bg(theme.accent_soft)
+                                .font_family(FONT_MONO)
+                                .text_size(typography::MICRO)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.accent_ink)
+                                .whitespace_nowrap()
+                                .child(text.dev_build_badge()),
+                        )
+                    })
                     .child(
                         div()
                             .id("export-chat-btn")
