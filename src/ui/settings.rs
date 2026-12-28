@@ -3723,6 +3723,7 @@ impl UtterApp {
             }
             UpdateState::Verifying => (text.update_verifying().into(), false),
             UpdateState::Installing => (text.update_installing().into(), false),
+            UpdateState::Installed(_) => (text.update_installed().into(), false),
             UpdateState::Error { message, .. } => (message.clone().into(), true),
         };
 
@@ -3781,9 +3782,14 @@ impl UtterApp {
             UpdateState::Idle
             | UpdateState::UpToDate
             | UpdateState::Available { .. }
+            | UpdateState::Installed(_)
             | UpdateState::Error { .. } => settings_action_btn(
                 "set:update-check",
-                text.update_check_btn(),
+                if matches!(update_state, UpdateState::Installed(_)) {
+                    text.update_restart()
+                } else {
+                    text.update_check_btn()
+                },
                 hp_check,
                 false,
                 theme,
@@ -3796,7 +3802,13 @@ impl UtterApp {
                     }
                     cx.stop_propagation();
                     this.pending_settings_focus = true;
-                    this.check_for_app_updates(cx);
+                    if matches!(this.update_state, UpdateState::Installed(_)) {
+                        let _ = this
+                            .tray_events_tx
+                            .send(crate::tray::TrayEvent::RestartIfIdle);
+                    } else {
+                        this.check_for_app_updates(cx);
+                    }
                 }),
             )
             .into_any_element(),
@@ -4091,7 +4103,10 @@ impl UtterApp {
                     .into_any_element(),
                 );
             }
-            UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate => {}
+            UpdateState::Idle
+            | UpdateState::Checking
+            | UpdateState::UpToDate
+            | UpdateState::Installed(_) => {}
         }
 
         rows

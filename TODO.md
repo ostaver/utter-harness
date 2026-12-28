@@ -8,12 +8,19 @@
 ## Memory & Performance
 - [ ] Profile macOS RAM breakdown with `footprint $(pgrep utter-harness)` to confirm the `IOAccelerator`/`IOSurface` (Metal)
 
+
+## Layout & Drag & Drop
+- [ ] **Zed-style split panes & docking** — drag tabs, chats, or panels to any pane edge (left, right, top, bottom) to split, onto another tab bar to move, or to center to merge, with live drop-zone previews and resizable split dividers.
+- [ ] **Draggable tabs** — reorder tabs within a tab bar, move tabs across split panes, support detaching/docking, and persist pane/tab layout across sessions.
+- [ ] **Draggable chats & sidebar items** — reorder chats, drag chats between groups/sections, and drag a chat straight into a tab bar or split pane to open it there.
+- [ ] **Workspace-wide drag & drop** — consistent click-and-drag interactions across panels, docks, and lists (e.g., sidebar sections and future terminal/file panels) with smooth insertion indicators and transitions.
+- [ ] **Drag and drop files into the chat composer** — dedicated composer drop target with drag-over highlight and drop feedback (extending the existing root `ExternalPaths` `on_drop` handler in `src/ui/app.rs`), supporting OS files/folders and internal items, clear unsupported-file feedback, and reordering attachments.
+
 ## UI
 - [ ] Add new themes (`src/theme.rs`, Settings theme selector, and `IDENTITY.md`).
 
 ## Extensibility
 - [ ] Add plugins support (namespaced bundles for skills, tools/MCP servers, rules, and themes).
-- [ ] Add click + drag support (Files, Tabs, Chats, etc...)
 - [ ] Add terminal (headless, optimal)
 
 ## Documentation

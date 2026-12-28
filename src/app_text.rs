@@ -512,11 +512,14 @@ labels! {
     update_download_manually => "update.download_manually", "Download update";
     update_verifying => "update.verifying", "Verifying checksum…";
     update_installing => "update.installing", "Installing update…";
+    update_installed => "update.installed", "Update ready. Restart to use the new version.";
+    update_restart => "update.restart", "Restart now";
+    update_deferred => "update.deferred", "Update ready. Finish active work, then restart from Settings → General.";
     update_dev_build_hint => "update.dev_build_hint", "In-app replacement is disabled in development builds. Download the release package manually.";
     update_read_only_hint => "update.read_only_hint", "Utter can’t write to its install folder. Download and install the update manually.";
     update_no_asset_hint => "update.no_asset_hint", "No verified package is published for this platform yet. View the release on GitHub.";
     update_busy => "update.busy", "Stop active chats or pending approvals before installing an update.";
-    update_relaunch_failed => "update.relaunch_failed", "The update was installed, but Utter Harness could not restart automatically. Please open Utter Harness again.";
+    update_relaunch_failed => "update.relaunch_failed", "Utter Harness could not finish the update automatically. Please open Utter Harness again.";
     settings_shortcut_label => "settings.shortcut.label", "Open Settings";
     settings_shortcut_desc => "settings.shortcut.desc", "Toggle this Settings dialog from anywhere in Utter.";
     theme_light_desc => "theme.light.desc", "Crisp Cloud surfaces with Navy ink.";

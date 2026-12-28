@@ -2,8 +2,8 @@
 //!
 //! Network requests happen only when the user explicitly clicks Check / Update
 //! in Settings. Downloads are pinned to HTTPS GitHub release hosts, verified
-//! against the matching `*-SHA256SUMS.txt` asset before touching disk, and
-//! swapped with rollback on failure.
+//! against the matching `*-SHA256SUMS.txt` asset before extraction, and
+//! committed in one filesystem operation.
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
@@ -27,7 +27,6 @@ pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/ostaver/utter-harness/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/ostaver/utter-harness/releases";
 pub const RELAUNCH_ARG: &str = "--utter-updated";
-pub const OLD_BACKUP_SUFFIX: &str = ".utter-old";
 
 const USER_AGENT: &str = concat!("utter-harness/", env!("CARGO_PKG_VERSION"));
 const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
@@ -194,6 +193,11 @@ pub enum InstallSupport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartRequest {
     Binary(PathBuf),
+    #[cfg(windows)]
+    WindowsStaged {
+        staged: PathBuf,
+        relaunch: bool,
+    },
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MacAppBundle(PathBuf),
 }
@@ -488,11 +492,21 @@ pub fn detect_install_support() -> InstallSupport {
         return InstallSupport::Unsupported;
     };
     let exe_path = dunce::canonicalize(&raw_exe).unwrap_or(raw_exe);
-    detect_install_support_for_path(&exe_path, std::env::consts::OS)
+    detect_install_support_for_path(
+        &exe_path,
+        std::env::consts::OS,
+        IS_OFFICIAL_BUILD,
+        cfg!(debug_assertions),
+    )
 }
 
-fn detect_install_support_for_path(exe_path: &Path, os: &str) -> InstallSupport {
-    if is_cargo_dev_build(exe_path) {
+fn detect_install_support_for_path(
+    exe_path: &Path,
+    os: &str,
+    official: bool,
+    debug: bool,
+) -> InstallSupport {
+    if is_development_build_for(official, debug, Some(exe_path)) {
         return InstallSupport::DevBuild;
     }
 
@@ -810,17 +824,53 @@ fn install_verified_archive(archive_path: &Path, target: &InstallTarget) -> Resu
     }
 }
 
-fn backup_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(OLD_BACKUP_SUFFIX);
-    PathBuf::from(os)
+// A running Windows image cannot be replaced. Launch the verified image
+// after shutdown; it can rename itself over the original once that exits.
+#[cfg(windows)]
+pub const INSTALL_ARG: &str = "--utter-finish-install";
+
+#[cfg(windows)]
+pub fn finish_windows_update(staged: &Path, relaunch: bool) -> io::Result<()> {
+    let invalid = || io::Error::other("invalid update staging path");
+    let dir = staged.parent().ok_or_else(invalid)?;
+    let id = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".utter-update-"))
+        .ok_or_else(invalid)?;
+    if Uuid::parse_str(id).is_err() {
+        return Err(invalid());
+    }
+    let installed = dir
+        .parent()
+        .ok_or_else(invalid)?
+        .join(staged.file_name().ok_or_else(invalid)?);
+    // Only retry sharing/permission failures while the parent releases its
+    // image. Never unlink the destination, even if replacement is denied.
+    for attempt in 0..=50 {
+        match fs::rename(staged, &installed) {
+            Ok(()) => break,
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) && attempt < 50 => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let _ = fs::remove_dir(dir);
+    if relaunch {
+        spawn_relaunch(&RestartRequest::Binary(installed))?;
+    }
+    Ok(())
 }
 
 fn install_windows_zip(archive_path: &Path, exe_path: &Path) -> Result<RestartRequest> {
     let exe_dir = exe_path
         .parent()
         .ok_or_else(|| anyhow!("executable has no parent directory"))?;
-    let staged_exe = exe_dir.join(format!(".utter-update-{}.exe", Uuid::new_v4().simple()));
+    let name = exe_path.file_name().context("missing executable name")?;
+    let stage = exe_dir.join(format!(".utter-update-{}", Uuid::new_v4().simple()));
+    fs::create_dir(&stage).context("create Windows update staging directory")?;
+    let staged_exe = stage.join(name);
 
     let extract_res = extract_zip_entry(
         archive_path,
@@ -829,28 +879,23 @@ fn install_windows_zip(archive_path: &Path, exe_path: &Path) -> Result<RestartRe
     );
     if let Err(err) = extract_res {
         let _ = fs::remove_file(&staged_exe);
+        let _ = fs::remove_dir(stage);
         return Err(err);
     }
 
-    let backup = backup_path_for(exe_path);
-    if backup.exists() {
-        let _ = fs::remove_file(&backup);
+    #[cfg(windows)]
+    {
+        Ok(RestartRequest::WindowsStaged {
+            staged: staged_exe,
+            relaunch: true,
+        })
     }
-
-    // Windows allows renaming a currently executing binary on the same volume.
-    if let Err(err) = fs::rename(exe_path, &backup) {
-        let _ = fs::remove_file(&staged_exe);
-        return Err(err).context("could not move current executable aside");
+    #[cfg(not(windows))]
+    {
+        let _guard = TempDirGuard(stage);
+        fs::rename(staged_exe, exe_path).context("could not atomically replace executable")?;
+        Ok(RestartRequest::Binary(exe_path.to_path_buf()))
     }
-
-    if let Err(err) = fs::rename(&staged_exe, exe_path) {
-        // Roll back immediately so the installation is never left broken.
-        let _ = fs::rename(&backup, exe_path);
-        let _ = fs::remove_file(&staged_exe);
-        return Err(err).context("could not place updated executable");
-    }
-
-    Ok(RestartRequest::Binary(exe_path.to_path_buf()))
 }
 
 fn install_unix_binary(archive_path: &Path, exe_path: &Path) -> Result<RestartRequest> {
@@ -895,7 +940,7 @@ fn install_macos_app_zip(archive_path: &Path, app_bundle: &Path) -> Result<Resta
         .parent()
         .ok_or_else(|| anyhow!("app bundle has no parent directory"))?;
     let stage_dir = parent.join(format!(".utter-update-{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&stage_dir).context("create macOS update staging directory")?;
+    fs::create_dir(&stage_dir).context("create macOS update staging directory")?;
     let _guard = TempDirGuard(stage_dir.clone());
 
     let status = std::process::Command::new("/usr/bin/ditto")
@@ -919,18 +964,25 @@ fn install_macos_app_zip(archive_path: &Path, app_bundle: &Path) -> Result<Resta
         bail!("extracted macOS app bundle is missing Contents/MacOS/utter-harness");
     }
 
-    let backup = backup_path_for(app_bundle);
-    if backup.exists() {
-        let _ = fs::remove_dir_all(&backup);
-    }
-
-    fs::rename(app_bundle, &backup).context("could not move current app bundle aside")?;
-    if let Err(err) = fs::rename(&extracted_bundle, app_bundle) {
-        let _ = fs::rename(&backup, app_bundle);
-        return Err(err).context("could not install updated app bundle");
-    }
+    // The old bundle lands inside our private staging directory. Even if
+    // interrupted before cleanup, the public path always contains a bundle.
+    swap_app_bundles(&extracted_bundle, app_bundle)?;
 
     Ok(RestartRequest::MacAppBundle(app_bundle.to_path_buf()))
+}
+
+#[cfg(target_os = "macos")]
+fn swap_app_bundles(staged: &Path, installed: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(staged.as_os_str().as_bytes())?;
+    let to = CString::new(installed.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths live through the synchronous call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
+        return Err(io::Error::last_os_error()).context("could not atomically swap app bundles");
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1170,6 +1222,16 @@ fn parse_pax_path(data: &[u8]) -> Option<String> {
 /// both been shut down cleanly.
 pub fn spawn_relaunch(request: &RestartRequest) -> io::Result<()> {
     match request {
+        #[cfg(windows)]
+        RestartRequest::WindowsStaged { staged, relaunch } => {
+            let mut helper = std::process::Command::new(staged);
+            helper.arg(INSTALL_ARG);
+            if *relaunch {
+                helper.arg(RELAUNCH_ARG);
+            }
+            helper.spawn()?;
+            Ok(())
+        }
         RestartRequest::Binary(path) => {
             std::process::Command::new(path).arg(RELAUNCH_ARG).spawn()?;
             Ok(())
@@ -1195,50 +1257,6 @@ pub fn spawn_relaunch(request: &RestartRequest) -> io::Result<()> {
             }
         }
     }
-}
-
-/// Removes any leftover `.utter-old` executable or `.app` bundle from a prior
-/// in-place update. When `retry_in_background` is true (right after relaunch),
-/// retries briefly in case the exiting process takes a moment to unlock its image.
-pub fn cleanup_old_install(retry_in_background: bool) {
-    let Ok(raw_exe) = std::env::current_exe() else {
-        return;
-    };
-    let exe_path = dunce::canonicalize(&raw_exe).unwrap_or(raw_exe);
-    let target = if cfg!(target_os = "macos") {
-        enclosing_macos_app_bundle(&exe_path).unwrap_or(exe_path)
-    } else {
-        exe_path
-    };
-    let old_path = backup_path_for(&target);
-    if !old_path.exists() {
-        return;
-    }
-
-    let try_remove = |path: &Path| -> bool {
-        if !path.exists() {
-            return true;
-        }
-        if path.is_dir() {
-            fs::remove_dir_all(path).is_ok()
-        } else {
-            fs::remove_file(path).is_ok()
-        }
-    };
-
-    if try_remove(&old_path) || !retry_in_background {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("utter-update-cleanup".into())
-        .spawn(move || {
-            for _ in 0..12 {
-                std::thread::sleep(Duration::from_millis(250));
-                if try_remove(&old_path) {
-                    break;
-                }
-            }
-        });
 }
 
 #[cfg(test)]
@@ -1377,7 +1395,7 @@ mod tests {
         fs::write(&dev_exe, b"bin").unwrap();
 
         assert_eq!(
-            detect_install_support_for_path(&dev_exe, "windows"),
+            detect_install_support_for_path(&dev_exe, "windows", true, false),
             InstallSupport::DevBuild
         );
 
@@ -1386,11 +1404,18 @@ mod tests {
         let prod_exe = portable.join("Utter Harness.exe");
         fs::write(&prod_exe, b"bin").unwrap();
         assert_eq!(
-            detect_install_support_for_path(&prod_exe, "windows"),
+            detect_install_support_for_path(&prod_exe, "windows", true, false),
             InstallSupport::Supported(InstallTarget::WindowsExe {
                 exe_path: prod_exe.clone()
             })
         );
+
+        for (official, debug) in [(false, false), (true, true), (false, true)] {
+            assert_eq!(
+                detect_install_support_for_path(&prod_exe, "windows", official, debug),
+                InstallSupport::DevBuild
+            );
+        }
 
         let bundle_exe = Path::new("/Applications/Utter Harness.app/Contents/MacOS/utter-harness");
         assert_eq!(
@@ -1402,10 +1427,12 @@ mod tests {
     }
 
     #[test]
-    fn windows_zip_swap_replaces_exe_and_preserves_old_backup() {
+    fn windows_zip_swap_preserves_unmanaged_sibling() {
         let dir = std::env::temp_dir().join(format!("utter-win-swap-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         let exe_path = dir.join("Utter Harness.exe");
+        let sibling = dir.join("Utter Harness.exe.utter-old");
+        fs::write(&sibling, b"unmanaged").unwrap();
         fs::write(&exe_path, b"old-binary-v0.4.0").unwrap();
 
         let zip_path = dir.join("update.zip");
@@ -1420,14 +1447,82 @@ mod tests {
         }
 
         let restart = install_windows_zip(&zip_path, &exe_path).unwrap();
+        #[cfg(windows)]
+        {
+            let RestartRequest::WindowsStaged { staged, .. } = restart else {
+                panic!("expected staged update");
+            };
+            assert_eq!(fs::read(&exe_path).unwrap(), b"old-binary-v0.4.0");
+            finish_windows_update(&staged, false).unwrap();
+        }
+        #[cfg(not(windows))]
         assert_eq!(restart, RestartRequest::Binary(exe_path.clone()));
         assert_eq!(fs::read(&exe_path).unwrap(), b"new-binary-v0.5.0");
-        assert_eq!(
-            fs::read(backup_path_for(&exe_path)).unwrap(),
-            b"old-binary-v0.4.0"
-        );
+        assert_eq!(fs::read(sibling).unwrap(), b"unmanaged");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replace_keeps_live_image_and_leaves_target_on_failure() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let installed = dir.join("running.exe");
+        let stage = dir.join(format!(".utter-update-{}", Uuid::new_v4().simple()));
+        fs::create_dir(&stage).unwrap();
+        let staged = stage.join("running.exe");
+        fs::copy(std::env::current_exe().unwrap(), &installed).unwrap();
+        let mut child = Command::new(&installed)
+            .args(["--exact", "updater::tests::hold_running_image", "--ignored"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fs::write(&staged, b"new image").unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let finish = staged.clone();
+        let worker = std::thread::spawn(move || finish_windows_update(&finish, false));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            fs::metadata(&installed).unwrap().len(),
+            fs::metadata(std::env::current_exe().unwrap())
+                .unwrap()
+                .len()
+        );
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        worker.join().unwrap().unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"new image");
+        assert!(finish_windows_update(&staged, false).is_err());
+        assert_eq!(fs::read(installed).unwrap(), b"new image");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess fixture for the live image replacement test"]
+    fn hold_running_image() {
+        let _ = io::stdin().read(&mut [0]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_swap_exchanges_nonempty_directories_or_leaves_both_intact() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let installed = dir.join("Utter.app");
+        let staged = dir.join("next.app");
+        fs::create_dir(&installed).unwrap();
+        fs::write(installed.join("binary"), b"old").unwrap();
+        assert!(swap_app_bundles(&staged, &installed).is_err());
+        assert_eq!(fs::read(installed.join("binary")).unwrap(), b"old");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("binary"), b"new").unwrap();
+        swap_app_bundles(&staged, &installed).unwrap();
+        assert_eq!(fs::read(installed.join("binary")).unwrap(), b"new");
+        assert_eq!(fs::read(staged.join("binary")).unwrap(), b"old");
     }
 
     #[test]
@@ -1592,6 +1687,21 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, UpdateProgress::ReadyToRestart(_)))
         );
+        #[cfg(windows)]
+        {
+            let staged = events2
+                .iter()
+                .find_map(|event| match event {
+                    UpdateProgress::ReadyToRestart(RestartRequest::WindowsStaged {
+                        staged,
+                        ..
+                    }) => Some(staged),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(fs::read(&exe_path).unwrap(), b"old-exe");
+            finish_windows_update(staged, false).unwrap();
+        }
         assert_eq!(fs::read(&exe_path).unwrap(), b"fresh-exe-v0.5.0");
 
         server.abort();
