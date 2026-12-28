@@ -10,7 +10,7 @@ use crate::compaction::estimate_tokens;
 use crate::models::MotionMode;
 use crate::models::{
     AgentPhase, AttachmentFile, CompactionState, Conversation, EnvConfig, Message, PersistedState,
-    ProviderModel, ResponseSuggestion, Role, Settings, SkillId, SuggestionKind,
+    ProviderModel, Role, Settings, SkillId,
 };
 use crate::provider::Route;
 use crate::storage::{
@@ -74,7 +74,6 @@ pub(super) enum ModalKind {
     Usage,
     BookIndex,
     Import,
-    Suggestion,
 }
 
 struct TailGlide {
@@ -193,7 +192,6 @@ impl UpdateState {
 pub struct CompletionOverrides {
     pub start_goal: bool,
     pub route: Option<Route>,
-    pub abliterated: Option<bool>,
     pub disable_tools: bool,
     pub target_chat_id: Option<String>,
     pub replace_id: Option<String>,
@@ -644,6 +642,7 @@ pub struct UtterApp {
     pub pinned_tabs: Vec<String>,
     /// User-created sidebar folders (persisted even when empty).
     pub sidebar_folders: Vec<String>,
+    pub(super) pending_project: Option<String>,
     /// Optional sidebar search mode: also scan indexed `/book` document bodies.
     pub search_book_bodies: bool,
     /// Active sidebar organization filter (`All`, `Folder`, `Tag`).
@@ -802,7 +801,6 @@ pub struct UtterApp {
     pub(super) update_cancel: Option<Arc<AtomicBool>>,
     pub book_search_input: Entity<TextInput>,
     pub book_search_query: String,
-    pub suggestion_modal: Option<(String, ResponseSuggestion)>,
     pub pending_import: Option<PendingImport>,
 
     // Settings inputs
@@ -812,9 +810,6 @@ pub struct UtterApp {
     pub system_prompt_input: Entity<TextInput>,
     pub api_key_input: Entity<TextInput>,
     pub api_base_url_input: Entity<TextInput>,
-    pub abl_key_input: Entity<TextInput>,
-    pub abl_base_url_input: Entity<TextInput>,
-    pub abl_model_input: Entity<TextInput>,
     pub searxng_endpoint_input: Entity<TextInput>,
 
     // Expandable message sections
@@ -837,9 +832,7 @@ pub struct UtterApp {
     pub(super) usage_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
     pub(super) book_index_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
     pub(super) import_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
-    pub(super) suggestion_anim: Option<(crate::ui::animations::MotionTrack, MotionCue)>,
     pub(super) import_exit_conflicts: Option<usize>,
-    pub(super) suggestion_exit: Option<(crate::app_text::FormattedResponseSuggestion, String)>,
     pub(super) usage_bars_opened_at: Option<Instant>,
     pub(super) approval_opened_at: Instant,
     pub(super) restore_opened_at: Instant,
@@ -1076,19 +1069,6 @@ impl UtterApp {
             TextInput::new(&env.api_base_url, false, cx)
                 .with_value(persisted.settings.api_base_url.clone())
         });
-        let abl_key_input = cx.new(|cx| {
-            TextInput::new(language.abl_key_placeholder(), false, cx)
-                .with_masked(true)
-                .with_value(persisted.settings.abl_api_key.clone())
-        });
-        let abl_base_url_input = cx.new(|cx| {
-            TextInput::new(&env.abl_api_base_url, false, cx)
-                .with_value(persisted.settings.abl_api_base_url.clone())
-        });
-        let abl_model_input = cx.new(|cx| {
-            TextInput::new(&env.abl_model, false, cx)
-                .with_value(persisted.settings.abl_model.clone())
-        });
         let searxng_endpoint_input = cx.new(|cx| {
             let ph = if env.web_search.searxng_endpoint.is_empty() {
                 language.searxng_placeholder()
@@ -1116,9 +1096,6 @@ impl UtterApp {
             &system_prompt_input,
             &api_key_input,
             &api_base_url_input,
-            &abl_key_input,
-            &abl_base_url_input,
-            &abl_model_input,
             &searxng_endpoint_input,
         ] {
             cx.observe(ti, |this, _, cx| {
@@ -1303,6 +1280,7 @@ impl UtterApp {
                         this.theme_dropdown_open = false;
                         this.settings_ui.cancel_reset();
                     }
+                    this.sync_settings_performance(cx);
                     cx.notify();
                 }
                 TextInputEvent::Submit(_) => {
@@ -1357,11 +1335,17 @@ impl UtterApp {
                     this.intro_next(cx);
                 }
                 TextInputEvent::Change(v) => {
+                    let previous_mode = this.effective_provider_mode();
                     this.settings.api_origin = crate::models::provider_origin(
                         this.env.effective_api_base_url(&this.settings),
                     );
                     this.cancel_prediction();
                     this.settings.api_key = v.clone();
+                    if previous_mode != this.effective_provider_mode() {
+                        this.reset_model_selection();
+                    } else if previous_mode == crate::models::ProviderMode::ApiKey {
+                        this.models.clear();
+                    }
                     this.model_refresh = this.model_refresh.wrapping_add(1);
                     this.schedule_persist();
                     cx.notify();
@@ -1387,7 +1371,23 @@ impl UtterApp {
                 }
                 TextInputEvent::Change(v) => {
                     this.cancel_prediction();
+                    let previous_mode = this.effective_provider_mode();
+                    let next = if v.trim().is_empty() {
+                        this.env.api_base_url.trim()
+                    } else {
+                        v.trim()
+                    };
+                    let changed = this
+                        .env
+                        .effective_api_base_url(&this.settings)
+                        .trim_end_matches('/')
+                        != next.trim_end_matches('/');
                     this.settings.api_base_url = v.clone();
+                    if previous_mode != this.effective_provider_mode()
+                        || (previous_mode == crate::models::ProviderMode::ApiKey && changed)
+                    {
+                        this.reset_model_selection();
+                    }
                     this.model_refresh = this.model_refresh.wrapping_add(1);
                     this.schedule_persist();
                     cx.notify();
@@ -1401,51 +1401,6 @@ impl UtterApp {
                         this.close_top_overlay(cx);
                     }
                 }
-                _ => {}
-            },
-        )
-        .detach();
-        cx.subscribe(
-            &abl_key_input,
-            |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Change(v) => {
-                    this.settings.abl_origin = crate::models::provider_origin(
-                        this.env.effective_abl_base_url(&this.settings),
-                    );
-                    this.cancel_prediction();
-                    this.settings.abl_api_key = v.clone();
-                    this.schedule_persist();
-                    cx.notify();
-                }
-                TextInputEvent::Escape => this.close_top_overlay(cx),
-                _ => {}
-            },
-        )
-        .detach();
-        cx.subscribe(
-            &abl_base_url_input,
-            |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Change(v) => {
-                    this.cancel_prediction();
-                    this.settings.abl_api_base_url = v.clone();
-                    this.schedule_persist();
-                    cx.notify();
-                }
-                TextInputEvent::Escape => this.close_top_overlay(cx),
-                _ => {}
-            },
-        )
-        .detach();
-        cx.subscribe(
-            &abl_model_input,
-            |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Change(v) => {
-                    this.cancel_prediction();
-                    this.settings.abl_model = v.clone();
-                    this.schedule_persist();
-                    cx.notify();
-                }
-                TextInputEvent::Escape => this.close_top_overlay(cx),
                 _ => {}
             },
         )
@@ -1640,6 +1595,7 @@ impl UtterApp {
             open_tabs,
             pinned_tabs,
             sidebar_folders: persisted.sidebar_folders,
+            pending_project: None,
             search_book_bodies: persisted.search_book_bodies,
             sidebar_filter: super::sidebar::SidebarFilter::All,
             collapsed_folders: HashSet::new(),
@@ -1765,7 +1721,6 @@ impl UtterApp {
             update_cancel: None,
             book_search_input,
             book_search_query: String::new(),
-            suggestion_modal: None,
             pending_import: None,
             settings_search_input,
             settings_search_query: String::new(),
@@ -1773,9 +1728,6 @@ impl UtterApp {
             system_prompt_input,
             api_key_input,
             api_base_url_input,
-            abl_key_input,
-            abl_base_url_input,
-            abl_model_input,
             searxng_endpoint_input,
             expanded_thinking: HashSet::new(),
             expanded_compaction: HashSet::new(),
@@ -1794,9 +1746,7 @@ impl UtterApp {
             usage_anim: None,
             book_index_anim: None,
             import_anim: None,
-            suggestion_anim: None,
             import_exit_conflicts: None,
-            suggestion_exit: None,
             usage_bars_opened_at: None,
             approval_opened_at: now,
             restore_opened_at: now,
@@ -2081,24 +2031,17 @@ impl UtterApp {
         let header_animating = self.popover_exit.is_some()
             || (self.details_open && self.header_popover_progress(now) < 1.0);
         // Prune settled workspace modal tracks & exit ghosts.
-        for (anim, ghost) in [
-            (&mut self.usage_anim, None),
-            (&mut self.book_index_anim, None),
-            (&mut self.import_anim, Some("import")),
-            (&mut self.suggestion_anim, Some("suggestion")),
+        for (anim, is_import) in [
+            (&mut self.usage_anim, false),
+            (&mut self.book_index_anim, false),
+            (&mut self.import_anim, true),
         ] {
             if let Some((track, cue)) = *anim
                 && !track.running(now, motion, cue)
             {
                 *anim = None;
-                match ghost {
-                    Some("import") if self.pending_import.is_none() => {
-                        self.import_exit_conflicts = None;
-                    }
-                    Some("suggestion") if self.suggestion_modal.is_none() => {
-                        self.suggestion_exit = None;
-                    }
-                    _ => {}
+                if is_import && self.pending_import.is_none() {
+                    self.import_exit_conflicts = None;
                 }
             }
         }
@@ -2114,7 +2057,6 @@ impl UtterApp {
                 || self.usage_anim.is_some()
                 || self.book_index_anim.is_some()
                 || self.import_anim.is_some()
-                || self.suggestion_anim.is_some()
                 || self.usage_bars_opened_at.is_some()
                 || self.tab_context_menu.as_ref().is_some_and(|m| {
                     motion.progress(PopoverIn, self.motion_age(m.opened_at)) < 1.0
@@ -2129,10 +2071,7 @@ impl UtterApp {
                     && motion.progress(PopoverIn, self.motion_age(self.approval_opened_at)) < 1.0)
                 || (self.pending_restore.is_some()
                     && motion.progress(PopoverIn, self.motion_age(self.restore_opened_at)) < 1.0)
-                || ((self.book_index_open
-                    || self.usage_open
-                    || self.suggestion_modal.is_some()
-                    || self.pending_import.is_some())
+                || ((self.book_index_open || self.usage_open || self.pending_import.is_some())
                     && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0);
         let empty_span = motion
             .duration(EmptyHero)
@@ -2246,6 +2185,7 @@ impl UtterApp {
                 this.dna_helix.update(cx, |helix, _| helix.pause());
             }
             if was_hidden != now_hidden {
+                this.sync_settings_performance(cx);
                 let _ = this.housekeeping_wake.try_send(());
                 this.sync_tray_menu();
             }
@@ -2334,6 +2274,7 @@ impl UtterApp {
     pub fn on_hidden_to_tray(&mut self, cx: &mut Context<Self>) {
         self.hidden_to_tray = true;
         self.window_hidden = true;
+        self.sync_settings_performance(cx);
         self.cancel_hotkey_recording();
         let _ = self.housekeeping_wake.try_send(());
         if self.persist_dirty_at.is_some() {
@@ -2378,6 +2319,7 @@ impl UtterApp {
         crate::tray::show_window_from_tray(window, cx);
         self.hidden_to_tray = false;
         self.window_hidden = false;
+        self.sync_settings_performance(cx);
         let _ = self.housekeeping_wake.try_send(());
         self.sync_tray_menu();
         self.sync_decor(window, Instant::now());
@@ -2420,7 +2362,7 @@ impl UtterApp {
         }
         if parse_slash_command(prompt)
             .is_none_or(|p| slash_command_requires_inference(p.id, &p.args))
-            && let Some(status) = self.local_status()
+            && let Some(status) = self.inference_blocker()
         {
             return Some(status);
         }
@@ -2563,9 +2505,7 @@ impl UtterApp {
             self.usage_anim = None;
             self.book_index_anim = None;
             self.import_anim = None;
-            self.suggestion_anim = None;
             self.import_exit_conflicts = None;
-            self.suggestion_exit = None;
             self.usage_bars_opened_at = None;
             self.theme_anim = 1.0;
             self.theme_blend = None;
@@ -2612,9 +2552,6 @@ impl UtterApp {
             &self.system_prompt_input,
             &self.api_key_input,
             &self.api_base_url_input,
-            &self.abl_key_input,
-            &self.abl_base_url_input,
-            &self.abl_model_input,
             &self.searxng_endpoint_input,
         ]
         .iter()
@@ -3054,7 +2991,14 @@ impl UtterApp {
             return true;
         }
         match crate::storage::load_conversation(id) {
-            Ok(full) => {
+            Ok(mut full) => {
+                // The sidebar can move a closed chat before the ordered writer
+                // commits its metadata. Never restore the old workspace from disk.
+                if full.folder != self.chats[pos].folder {
+                    Arc::make_mut(&mut full)
+                        .folder
+                        .clone_from(&self.chats[pos].folder);
+                }
                 self.chats[pos] = full;
                 true
             }
@@ -3119,7 +3063,6 @@ impl UtterApp {
         let active_id = self.active_id.as_deref();
         let approval_chat = self.pending_approval.as_ref().map(|a| a.chat_id.as_str());
         let restore_chat = self.pending_restore.as_ref().map(|r| r.chat_id());
-        let suggestion_chat = self.suggestion_modal.as_ref().map(|(id, _)| id.as_str());
         let rename_chat = self.renaming_chat_id.as_deref();
         let mut evicted_ids: Vec<String> = Vec::new();
         for chat in &mut self.chats {
@@ -3132,7 +3075,6 @@ impl UtterApp {
                 || self.generations.contains_key(id)
                 || approval_chat == Some(id)
                 || restore_chat == Some(id)
-                || suggestion_chat == Some(id)
                 || rename_chat == Some(id)
             {
                 continue;
@@ -3168,18 +3110,22 @@ impl UtterApp {
             == Some(SkillId::Book)
     }
 
-    pub fn resolve_route(&self, override_abl: Option<bool>) -> crate::provider::Route {
-        if let Some(session_model) = self
-            .session_model_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let mut temp = self.settings.clone();
-            temp.model = session_model.to_string();
-            return crate::provider::Route::resolve(&self.env, &temp, override_abl);
-        }
-        crate::provider::Route::resolve(&self.env, &self.settings, override_abl)
+    fn model_selection(&self) -> crate::provider::Selection<'_> {
+        crate::provider::Selection::new(
+            &self.env,
+            &self.settings,
+            &self.models,
+            self.session_model_override.as_deref(),
+        )
+    }
+
+    pub fn resolve_route(&self) -> Route {
+        Route::resolve(
+            &self.env,
+            &self.settings,
+            &self.models,
+            self.session_model_override.as_deref(),
+        )
     }
 
     pub fn workspace_reported_tokens(&self) -> Option<u64> {
@@ -3195,10 +3141,18 @@ impl UtterApp {
     }
 
     pub fn active_provider_summary(&self) -> String {
-        let model = self.effective_model();
-        let mode_label = match self.effective_provider_mode() {
+        let selection = self.model_selection();
+        let model =
+            if selection.mode == crate::models::ProviderMode::Local && self.models.is_empty() {
+                ""
+            } else {
+                selection.model
+            };
+        let mode_label = match selection.mode {
+            _ if selection.subq => "SubQ".to_string(),
             crate::models::ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             crate::models::ProviderMode::ChatGpt => {
+                let label = self.settings.language.chatgpt_mode();
                 if let Some(email) = self
                     .settings
                     .chatgpt_auth
@@ -3206,18 +3160,15 @@ impl UtterApp {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                 {
-                    format!("ChatGPT ({email})")
+                    format!("{label} ({email})")
                 } else {
-                    "ChatGPT".to_string()
+                    label.to_string()
                 }
             }
-            crate::models::ProviderMode::ApiKey => {
-                let base = self.env.effective_api_base_url(&self.settings);
-                reqwest::Url::parse(base)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_owned))
-                    .unwrap_or_else(|| "API Key".to_string())
-            }
+            crate::models::ProviderMode::ApiKey => reqwest::Url::parse(selection.base_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| "API Key".to_string()),
         };
         format!("{mode_label} · {model}")
     }
@@ -3227,31 +3178,18 @@ impl UtterApp {
     }
 
     pub fn is_openai_provider(&self) -> bool {
-        match self.effective_provider_mode() {
-            crate::models::ProviderMode::ChatGpt => true,
+        let selection = self.model_selection();
+        match selection.mode {
+            crate::models::ProviderMode::ChatGpt => !selection.subq,
             crate::models::ProviderMode::Local => false,
-            crate::models::ProviderMode::ApiKey => crate::model_filter::is_openai_base_url(
-                self.env.effective_api_base_url(&self.settings),
-            ),
+            crate::models::ProviderMode::ApiKey => {
+                crate::model_filter::is_openai_base_url(selection.base_url)
+            }
         }
     }
 
     pub fn effective_default_model(&self) -> &str {
-        match self.effective_provider_mode() {
-            crate::models::ProviderMode::Local => self.models.first().map_or("", |m| m.id.as_str()),
-            crate::models::ProviderMode::ChatGpt => crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
-            crate::models::ProviderMode::ApiKey => {
-                let env_def = self.env.default_model.trim();
-                if crate::model_filter::is_openai_base_url(
-                    self.env.effective_api_base_url(&self.settings),
-                ) && (env_def.is_empty() || env_def == crate::models::DEFAULT_MODEL)
-                {
-                    crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL
-                } else {
-                    env_def
-                }
-            }
-        }
+        crate::provider::default_model(&self.env, &self.settings, &self.models)
     }
 
     pub fn effective_model(&self) -> &str {
@@ -3260,23 +3198,7 @@ impl UtterApp {
         {
             return "";
         }
-        if self.settings.abliterated && self.env.abliterated_enabled(&self.settings) {
-            return self.env.effective_abl_model(&self.settings);
-        }
-        if let Some(session_model) = self
-            .session_model_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return session_model;
-        }
-        let saved = self.settings.model.trim();
-        if !saved.is_empty() {
-            saved
-        } else {
-            self.effective_default_model()
-        }
+        self.model_selection().model
     }
 
     pub fn effective_reasoning_effort(&self) -> String {
@@ -3290,10 +3212,8 @@ impl UtterApp {
     }
 
     pub fn effective_context_window(&self) -> Option<u64> {
-        let model = self.effective_model();
-        self.models
-            .iter()
-            .find(|m| m.id == model)
+        self.model_selection()
+            .metadata(&self.models)
             .and_then(|m| m.context_window)
             .filter(|&window| window > 0)
     }
@@ -3304,9 +3224,9 @@ impl UtterApp {
     fn estimate_baseline_system_tokens(&mut self, skill: Option<SkillId>) -> usize {
         use std::hash::{Hash, Hasher};
 
-        let protocol = self.resolve_route(None).protocol;
+        let protocol = self.model_selection().protocol;
         let mcp_snapshot = self.mcp_manager.status_snapshot();
-        let roots = self.permission_engine.roots();
+        let project = self.project_root(self.active_id.as_deref());
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.settings.system_prompt.hash(&mut hasher);
@@ -3317,7 +3237,10 @@ impl UtterApp {
         }
         self.settings.harness_enabled.hash(&mut hasher);
         self.settings.harness_auto_approve.hash(&mut hasher);
-        roots.hash(&mut hasher);
+        project.hash(&mut hasher);
+        if project.is_none() {
+            self.permission_engine.roots().hash(&mut hasher);
+        }
         std::mem::discriminant(&protocol).hash(&mut hasher);
         mcp_snapshot.config_exists.hash(&mut hasher);
         mcp_snapshot.config_error.is_some().hash(&mut hasher);
@@ -3351,6 +3274,8 @@ impl UtterApp {
         .chars()
         .count();
 
+        let permissions = self.chat_permissions(self.active_id.as_deref());
+        let roots = permissions.roots();
         let harness_tools = self.tool_schemas_for_protocol(protocol);
         let manifest = crate::harness::SessionCapabilityManifest::from_runtime(
             harness_tools.as_deref(),
@@ -3457,19 +3382,21 @@ impl UtterApp {
         cx.notify();
     }
 
+    fn reset_model_selection(&mut self) {
+        self.models.clear();
+        self.settings.model.clear();
+        self.session_model_override = None;
+    }
+
     pub fn set_provider_mode(&mut self, mode: crate::models::ProviderMode, cx: &mut Context<Self>) {
         if self.effective_provider_mode() == mode && self.settings.provider_mode == Some(mode) {
             return;
         }
-        self.models.clear();
+        self.reset_model_selection();
         self.settings.provider_mode = Some(mode);
-        self.settings.model = if mode == crate::models::ProviderMode::Local {
-            self.settings.abliterated = false;
-            self.settings.local_model.clone()
-        } else {
-            String::new()
-        };
-        self.session_model_override = None;
+        if mode == crate::models::ProviderMode::Local {
+            self.settings.model.clone_from(&self.settings.local_model);
+        }
         self.settings_ui
             .trigger_provider_body(Instant::now(), self.settings.motion);
         if mode == crate::models::ProviderMode::ChatGpt
@@ -3488,8 +3415,7 @@ impl UtterApp {
     pub fn apply_provider_preset(&mut self, base_url: &str, cx: &mut Context<Self>) {
         self.settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
         self.settings.api_base_url = base_url.to_string();
-        self.settings.model.clear();
-        self.session_model_override = None;
+        self.reset_model_selection();
         if crate::model_filter::is_openai_base_url(base_url)
             && self.settings.reasoning_effort.trim().is_empty()
         {
@@ -3625,8 +3551,7 @@ impl UtterApp {
                             this.settings.chatgpt_auth = auth;
                             this.settings.provider_mode =
                                 Some(crate::models::ProviderMode::ChatGpt);
-                            this.settings.model.clear();
-                            this.session_model_override = None;
+                            this.reset_model_selection();
                             if this.settings.reasoning_effort.trim().is_empty() {
                                 this.settings.reasoning_effort =
                                     crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT
@@ -3657,7 +3582,11 @@ impl UtterApp {
         }
         self.chatgpt_sign_in_url = None;
         self.chatgpt_sign_in_error = None;
+        let previous_mode = self.effective_provider_mode();
         self.settings.chatgpt_auth.clear();
+        if previous_mode != self.effective_provider_mode() {
+            self.reset_model_selection();
+        }
         self.cancel_prediction();
         self.persist();
         let msg = self.settings.language.chatgpt_toast_signed_out();
@@ -3781,7 +3710,7 @@ impl UtterApp {
             crate::models::ProviderMode::ApiKey => (
                 self.env.effective_api_base_url(&self.settings).to_string(),
                 self.env.effective_api_key(&self.settings).to_string(),
-                self.effective_default_model().to_string(),
+                crate::provider::default_model(&self.env, &self.settings, &[]).to_string(),
                 crate::provider::ApiProtocol::ChatCompletions,
                 None,
             ),
@@ -3822,15 +3751,15 @@ impl UtterApp {
                     // selectable in Settings ("all models" list). Selecting it
                     // routes requests through api.subq.ai.
                     let mut models = models;
-                    let subq_model = this.env.effective_subq_model().to_string();
-                    if this.env.subq_enabled()
-                        && !subq_model.is_empty()
-                        && !models.iter().any(|m| m.id == subq_model)
-                    {
-                        models.push(ProviderModel {
-                            id: subq_model,
-                            context_window: None,
-                        });
+                    let subq_model = this.env.effective_subq_model();
+                    if this.env.subq_enabled() && !subq_model.is_empty() {
+                        models.retain(|m| m.id != subq_model);
+                        models.push(crate::catalog::model(
+                            this.env.effective_subq_base_url(),
+                            crate::provider::ApiProtocol::ChatCompletions,
+                            subq_model,
+                            &serde_json::Value::Null,
+                        ));
                     }
                     this.models = models;
                     cx.notify();
@@ -3927,7 +3856,6 @@ impl UtterApp {
                 language.system_prompt_placeholder(),
             ),
             (&self.api_key_input, language.api_key_placeholder()),
-            (&self.abl_key_input, language.abl_key_placeholder()),
         ] {
             input.update(cx, |input, _| input.placeholder = placeholder.to_owned());
         }
@@ -3947,9 +3875,6 @@ impl UtterApp {
         }
         let api_key = self.settings.api_key.clone();
         let api_base = self.settings.api_base_url.clone();
-        let abl_key = self.settings.abl_api_key.clone();
-        let abl_base = self.settings.abl_api_base_url.clone();
-        let abl_model = self.settings.abl_model.clone();
         let provider_mode = self.settings.provider_mode;
         let local_runtime = self.settings.local_runtime;
         let local_model = self.settings.local_model.clone();
@@ -3969,6 +3894,7 @@ impl UtterApp {
         let chatgpt_host_id = self.settings.chatgpt_host_id.clone();
         let chatgpt_auth = self.settings.chatgpt_auth.clone();
         self.settings = Settings {
+            project_roots: std::mem::take(&mut self.settings.project_roots),
             model: restored_model,
             provider_mode,
             local_runtime,
@@ -3976,13 +3902,9 @@ impl UtterApp {
             chatgpt_host_id,
             chatgpt_auth,
             api_origin: self.settings.api_origin.clone(),
-            abl_origin: self.settings.abl_origin.clone(),
             secrets_unavailable: self.settings.secrets_unavailable,
             api_key,
             api_base_url: api_base,
-            abl_api_key: abl_key,
-            abl_api_base_url: abl_base,
-            abl_model,
             motion: self.settings.motion,
             ..Settings::default()
         };
@@ -4741,12 +4663,12 @@ impl UtterApp {
                 } else if let Some(target) = SettingsTab::from_arg(trimmed) {
                     self.open_settings(Some(target), cx);
                 } else {
-                    self.open_settings(None, cx);
-                    self.pending_settings_focus = false;
-                    self.pending_settings_search_focus = true;
                     self.settings_search_query = trimmed.to_string();
                     self.settings_search_input
                         .update(cx, |ti, cx| ti.set_value(trimmed.to_string(), cx));
+                    self.open_settings(None, cx);
+                    self.pending_settings_focus = false;
+                    self.pending_settings_search_focus = true;
                     cx.notify();
                 }
             }
@@ -4839,7 +4761,7 @@ impl UtterApp {
             protocol,
             chatgpt_auth,
             ..
-        } = Route::resolve(&self.env, &self.settings, None);
+        } = self.resolve_route();
         let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
         let chat_id = chat.id.clone();
@@ -4967,8 +4889,16 @@ impl UtterApp {
         !self.has_blocking_modal() && self.composer_session.can_submit(self.streaming())
     }
 
+    fn inference_blocker(&self) -> Option<&'static str> {
+        self.local_status().or_else(|| {
+            self.effective_model()
+                .is_empty()
+                .then(|| self.settings.language.provider_model_missing())
+        })
+    }
+
     pub(super) fn guard_local_inference(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(status) = self.local_status() {
+        if let Some(status) = self.inference_blocker() {
             self.show_toast(status, None, cx);
             return false;
         }
@@ -5160,7 +5090,7 @@ impl UtterApp {
                 compaction: None,
                 prediction_usage: Vec::new(),
                 pinned: false,
-                folder: None,
+                folder: self.pending_project.take(),
                 tags: Vec::new(),
                 forked_from: None,
                 unloaded_meta: None,
@@ -5191,7 +5121,6 @@ impl UtterApp {
             usage: None,
             tokens_per_second: None,
             attachments,
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -5222,7 +5151,7 @@ impl UtterApp {
         self.persist();
         if overrides.start_goal {
             if let Some(id) = self.active_id.clone() {
-                self.plan_goal(id, self.resolve_route(None), cx);
+                self.plan_goal(id, self.resolve_route(), cx);
             }
         } else {
             self.run_completion(overrides, cx);
@@ -5374,52 +5303,20 @@ impl UtterApp {
         self.restore_edit_draft(cx);
     }
 
-    pub fn apply_suggestion(
-        &mut self,
-        kind: SuggestionKind,
-        persist_setting: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.guard_submit(cx) {
-            return;
-        }
-        if !self.guard_local_inference(cx) {
-            return;
-        }
-        self.close_suggestion_modal(cx);
-        if let Some(chat) = self.active_chat_mut()
-            && let Some(last) = chat.messages.last_mut()
-        {
-            last.suggestion = None;
-        }
-        let mut overrides = CompletionOverrides::default();
-        match kind {
-            SuggestionKind::Abliterated => {
-                if persist_setting {
-                    self.settings.abliterated = true;
-                    self.persist();
-                } else {
-                    overrides.abliterated = Some(true);
-                }
-            }
-        }
-        self.regenerate_last(overrides, cx);
-    }
-
-    pub fn dismiss_response_suggestion(&mut self, msg_id: &str, cx: &mut Context<Self>) {
-        if let Some(chat) = self.active_chat_mut()
-            && let Some(m) = chat.messages.iter_mut().find(|m| m.id == msg_id)
-        {
-            m.suggestion = None;
-        }
-        self.persist();
-        cx.notify();
+    fn sync_settings_performance(&mut self, cx: &mut Context<Self>) {
+        let style = (self.settings_open
+            && self.settings_ui.active_tab == SettingsTab::Performance
+            && !self.window_hidden
+            && self.settings_search_query.trim().is_empty())
+        .then(|| (self.theme(), self.settings.language));
+        self.settings_ui.sync_performance(style, cx);
     }
 
     /// Clears the live Settings search filter and input box.
     pub fn clear_settings_search(&mut self, cx: &mut Context<Self>) {
         self.settings_search_query.clear();
         self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+        self.sync_settings_performance(cx);
         cx.notify();
     }
 
@@ -5436,6 +5333,7 @@ impl UtterApp {
         self.pending_settings_search_focus = false;
         self.pending_settings_focus = true;
         self.cancel_hotkey_recording();
+        self.sync_settings_performance(cx);
         if tab == SettingsTab::Usage && self.usage_checked_instant.is_none() && !self.usage_checking
         {
             self.refresh_usage_quota(cx);
@@ -5470,6 +5368,7 @@ impl UtterApp {
         self.close_slash_palette();
         self.pending_settings_search_focus = false;
         self.pending_settings_focus = true;
+        self.sync_settings_performance(cx);
         if self.settings_ui.active_tab == SettingsTab::Usage
             && self.usage_checked_instant.is_none()
             && !self.usage_checking
@@ -5565,7 +5464,6 @@ impl UtterApp {
             ModalKind::Usage => &mut self.usage_anim,
             ModalKind::BookIndex => &mut self.book_index_anim,
             ModalKind::Import => &mut self.import_anim,
-            ModalKind::Suggestion => &mut self.suggestion_anim,
         };
         let from = slot.map_or(0.0, |(t, c)| t.sample(now, mode, c));
         *slot = mode.animated().then(|| {
@@ -5590,7 +5488,6 @@ impl UtterApp {
             ModalKind::Usage => &mut self.usage_anim,
             ModalKind::BookIndex => &mut self.book_index_anim,
             ModalKind::Import => &mut self.import_anim,
-            ModalKind::Suggestion => &mut self.suggestion_anim,
         };
         let from = slot.map_or(1.0, |(t, c)| t.sample(now, mode, c));
         *slot = (mode.animated() && from > 0.0).then(|| {
@@ -5613,7 +5510,6 @@ impl UtterApp {
             ModalKind::Usage => (&self.usage_anim, self.usage_open),
             ModalKind::BookIndex => (&self.book_index_anim, self.book_index_open),
             ModalKind::Import => (&self.import_anim, self.pending_import.is_some()),
-            ModalKind::Suggestion => (&self.suggestion_anim, self.suggestion_modal.is_some()),
         };
         if let Some((track, cue)) = *slot {
             track.sample(Instant::now(), self.settings.motion, cue)
@@ -5629,7 +5525,6 @@ impl UtterApp {
             ModalKind::Usage => self.usage_open,
             ModalKind::BookIndex => self.book_index_open,
             ModalKind::Import => self.pending_import.is_some(),
-            ModalKind::Suggestion => self.suggestion_modal.is_some(),
         };
         open || self.modal_anim_progress(kind) > 0.001
     }
@@ -5671,19 +5566,6 @@ impl UtterApp {
         if let Some(pending) = self.pending_import.take() {
             self.import_exit_conflicts = Some(pending.conflicts);
             self.begin_modal_close(ModalKind::Import);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn close_suggestion_modal(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, sug)) = self.suggestion_modal.take() {
-            let abl_model = self.env.effective_abl_model(&self.settings).to_string();
-            let formatted = self
-                .settings
-                .language
-                .format_response_suggestion(&sug, Some(&abl_model));
-            self.suggestion_exit = Some((formatted, abl_model));
-            self.begin_modal_close(ModalKind::Suggestion);
             cx.notify();
         }
     }
@@ -5955,8 +5837,6 @@ impl UtterApp {
             self.resolve_approval(ApprovalOutcome::Deny, cx);
         } else if self.pending_import.is_some() {
             self.close_import_modal(cx);
-        } else if self.suggestion_modal.is_some() {
-            self.close_suggestion_modal(cx);
         } else if self.command_palette.open {
             self.close_command_palette(true, cx);
             return;
@@ -6035,7 +5915,6 @@ impl UtterApp {
         self.pending_restore.is_some()
             || self.pending_approval.is_some()
             || self.pending_import.is_some()
-            || self.suggestion_modal.is_some()
             || self.command_palette.open
             || self.sidebar_org_prompt.is_some()
             || self.usage_open
@@ -6147,7 +6026,6 @@ impl UtterApp {
             && self.pending_restore.is_none()
             && self.pending_approval.is_none()
             && self.pending_import.is_none()
-            && self.suggestion_modal.is_none()
         {
             self.toggle_command_palette(cx);
             cx.stop_propagation();
@@ -6158,7 +6036,6 @@ impl UtterApp {
             && self.pending_restore.is_none()
             && self.pending_approval.is_none()
             && self.pending_import.is_none()
-            && self.suggestion_modal.is_none()
             && !self.command_palette.open
             && !self.usage_open
             && !self.book_index_open
@@ -6377,14 +6254,12 @@ impl Render for UtterApp {
         let usage_visible = self.is_modal_anim_visible(ModalKind::Usage);
         let book_visible = self.is_modal_anim_visible(ModalKind::BookIndex);
         let import_visible = self.is_modal_anim_visible(ModalKind::Import);
-        let suggestion_visible = self.is_modal_anim_visible(ModalKind::Suggestion);
         let toast_above_modal = palette_visible
             || self.sidebar_org_prompt.is_some()
             || settings_visible
             || usage_visible
             || book_visible
-            || import_visible
-            || suggestion_visible;
+            || import_visible;
 
         div()
             .id("utter-root")
@@ -6533,7 +6408,7 @@ impl Render for UtterApp {
                     .when(palette_visible, |el| {
                         el.child(self.render_command_palette(window, cx))
                     })
-                    // Modals (Usage, Book Index, Import & Suggestion Modal)
+                    // Usage, Book Index and Import modals
                     .when(usage_visible, |el| {
                         el.child(self.render_usage_modal(window, cx))
                     })
@@ -6541,9 +6416,6 @@ impl Render for UtterApp {
                         el.child(self.render_book_index_modal(window, cx))
                     })
                     .when(import_visible, |el| el.child(self.render_import_modal(cx)))
-                    .when(suggestion_visible, |el| {
-                        el.child(self.render_suggestion_modal(cx))
-                    })
                     // Lift toast above Settings & workspace modals so actions triggered
                     // inside them (Refresh models, Export all, Reset, Add/Remove folder)
                     // remain clearly visible and interactive.

@@ -62,7 +62,11 @@ impl Runtime {
             if crate::model_filter::is_chat_capable_model(name) {
                 models.push(ProviderModel {
                     id: name.into(),
-                    context_window: entry["context_length"].as_u64().filter(|&n| n > 0),
+                    metadata: crate::catalog::Metadata {
+                        context_window: entry["context_length"].as_u64().filter(|&n| n > 0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 });
             }
         }
@@ -99,7 +103,8 @@ impl Runtime {
                     .and_then(|m| m["context_length"].as_u64()),
                 Self::LlamaCpp => status["default_generation_settings"]["n_ctx"].as_u64(),
             };
-            model.context_window = active.filter(|&n| n > 0).or(model.context_window);
+            model.metadata.context_window =
+                active.filter(|&n| n > 0).or(model.metadata.context_window);
         }
     }
 }
@@ -113,31 +118,31 @@ mod tests {
     fn local_context_matches_the_loaded_model_by_tag() {
         let mut models = ["qwen3.5:4b", "qwen3.5:9b"].map(|id| ProviderModel {
             id: id.into(),
-            context_window: None,
+            ..Default::default()
         });
         Runtime::Ollama.apply_context(
             &mut models,
             &json!({"models":[{"name":"qwen3.5:9b","context_length":64000}]}),
         );
-        assert_eq!(models[0].context_window, None);
-        assert_eq!(models[1].context_window, Some(64000));
+        assert_eq!(models[0].metadata.context_window, None);
+        assert_eq!(models[1].metadata.context_window, Some(64000));
         Runtime::Ollama.apply_context(&mut models, &json!({"models":[]}));
-        assert_eq!(models[1].context_window, Some(64000));
+        assert_eq!(models[1].metadata.context_window, Some(64000));
         Runtime::Ollama.apply_context(
             &mut models,
             &json!({"models":[{"name":"qwen3.5:9b","context_length":0}]}),
         );
-        assert_eq!(models[1].context_window, Some(64000));
+        assert_eq!(models[1].metadata.context_window, Some(64000));
         Runtime::LlamaCpp.apply_context(
             &mut models[..1],
             &json!({"default_generation_settings":{"n_ctx":8192}}),
         );
-        assert_eq!(models[0].context_window, Some(8192));
+        assert_eq!(models[0].metadata.context_window, Some(8192));
         Runtime::LlamaCpp.apply_context(
             &mut models[..1],
             &json!({"default_generation_settings":{"n_ctx":0}}),
         );
-        assert_eq!(models[0].context_window, Some(8192));
+        assert_eq!(models[0].metadata.context_window, Some(8192));
     }
 
     async fn spawn_local_stub(routes: &'static [(&'static str, &'static str)]) -> String {
@@ -191,9 +196,9 @@ mod tests {
             .unwrap();
         assert_eq!(ollama_models.len(), 2);
         assert_eq!(ollama_models[0].id, "qwen3:4b");
-        assert_eq!(ollama_models[0].context_window, None);
+        assert_eq!(ollama_models[0].metadata.context_window, None);
         assert_eq!(ollama_models[1].id, "qwen3:8b");
-        assert_eq!(ollama_models[1].context_window, Some(65536));
+        assert_eq!(ollama_models[1].metadata.context_window, Some(65536));
 
         let llama_root = spawn_local_stub(&[
             (
@@ -212,6 +217,6 @@ mod tests {
             .unwrap();
         assert_eq!(llama_models.len(), 1);
         assert_eq!(llama_models[0].id, "local-chat.gguf");
-        assert_eq!(llama_models[0].context_window, Some(8192));
+        assert_eq!(llama_models[0].metadata.context_window, Some(8192));
     }
 }

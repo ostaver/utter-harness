@@ -362,7 +362,7 @@ fn settings_tab_meta(
             "icons/sparkles.svg",
             text.settings_tab_model(),
             text.settings_sub_model(),
-            "model reasoning effort temperature system prompt abliterated",
+            "model reasoning effort temperature system prompt",
         ),
         SettingsTab::Providers => (
             "icons/globe.svg",
@@ -381,6 +381,12 @@ fn settings_tab_meta(
             text.settings_tab_usage(),
             text.settings_sub_usage(),
             "usage quota heatmap tokens spend activity",
+        ),
+        SettingsTab::Performance => (
+            "icons/monitor.svg",
+            text.settings_tab_performance(),
+            text.settings_sub_performance(),
+            "performance metrics cpu ram memory gpu vram resource diagnostics",
         ),
         SettingsTab::Data => (
             "icons/database.svg",

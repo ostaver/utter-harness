@@ -11,6 +11,7 @@ use crate::theme::{
 use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack};
 use crate::ui::app::{UpdateState, UtterApp};
 use crate::ui::icons::Icon;
+use crate::ui::performance_metrics::PerformancePane;
 use crate::ui::text_input::TextInput;
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::tooltip::ControlHint;
@@ -35,6 +36,7 @@ pub enum SettingsTab {
     Providers,
     Harness,
     Usage,
+    Performance,
     Data,
 }
 
@@ -47,7 +49,7 @@ enum SettingsCategory {
 
 impl SettingsTab {
     /// All settings sections in left-sidebar display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
@@ -55,6 +57,7 @@ impl SettingsTab {
         Self::Providers,
         Self::Harness,
         Self::Usage,
+        Self::Performance,
         Self::Data,
     ];
 
@@ -71,6 +74,9 @@ impl SettingsTab {
             "harness" | "tools" | "tool" | "permissions" | "permission" | "mcp" | "folders"
             | "agent" => Some(Self::Harness),
             "usage" | "quota" | "activity" | "cost" => Some(Self::Usage),
+            "performance" | "performance & metrics" | "metrics" | "cpu" | "ram" | "gpu" => {
+                Some(Self::Performance)
+            }
             "data" | "reset" | "export" | "import" | "backup" => Some(Self::Data),
             _ => None,
         }
@@ -87,7 +93,7 @@ impl SettingsTab {
         match self {
             Self::General | Self::Appearance | Self::Shortcuts => SettingsCategory::Preferences,
             Self::Model | Self::Providers | Self::Harness | Self::Usage => SettingsCategory::Agent,
-            Self::Data => SettingsCategory::Workspace,
+            Self::Performance | Self::Data => SettingsCategory::Workspace,
         }
     }
 
@@ -100,6 +106,7 @@ impl SettingsTab {
             Self::Providers => "icons/globe.svg",
             Self::Harness => "icons/shield.svg",
             Self::Usage => "icons/chart.svg",
+            Self::Performance => "icons/monitor.svg",
             Self::Data => "icons/database.svg",
         }
     }
@@ -113,6 +120,7 @@ impl SettingsTab {
             Self::Providers => text.settings_tab_providers(),
             Self::Harness => text.settings_tab_harness(),
             Self::Usage => text.settings_tab_usage(),
+            Self::Performance => text.settings_tab_performance(),
             Self::Data => text.settings_tab_data(),
         }
     }
@@ -126,6 +134,7 @@ impl SettingsTab {
             Self::Providers => text.settings_sub_providers(),
             Self::Harness => text.settings_sub_harness(),
             Self::Usage => text.settings_sub_usage(),
+            Self::Performance => text.settings_sub_performance(),
             Self::Data => text.settings_sub_data(),
         }
     }
@@ -145,12 +154,13 @@ pub struct SettingsUiState {
     provider_body_opened_at: Option<Instant>,
     usage_bars_opened_at: Option<Instant>,
     nav_container_top: Rc<Cell<f32>>,
-    nav_rects: [NavRectCell; 8],
+    nav_rects: [NavRectCell; SettingsTab::ALL.len()],
     nav_pill_y: Option<MotionTrack>,
     nav_pill_h: Option<MotionTrack>,
     nav_pill_alpha: f32,
-    tab_active_p: [f32; 8],
-    tab_dim_p: [f32; 8],
+    tab_active_p: [f32; SettingsTab::ALL.len()],
+    tab_dim_p: [f32; SettingsTab::ALL.len()],
+    performance: Option<PerformancePane>,
     folders_dim_p: f32,
     search_mode_p: f32,
     search_clear_p: f32,
@@ -187,7 +197,7 @@ pub struct SettingsUiState {
 
 impl Default for SettingsUiState {
     fn default() -> Self {
-        let mut tab_active_p = [0.0; 8];
+        let mut tab_active_p = [0.0; SettingsTab::ALL.len()];
         tab_active_p[0] = 1.0;
         Self {
             active_tab: SettingsTab::default(),
@@ -205,7 +215,8 @@ impl Default for SettingsUiState {
             nav_pill_h: None,
             nav_pill_alpha: 1.0,
             tab_active_p,
-            tab_dim_p: [1.0; 8],
+            tab_dim_p: [1.0; SettingsTab::ALL.len()],
+            performance: None,
             folders_dim_p: 1.0,
             search_mode_p: 0.0,
             search_clear_p: 0.0,
@@ -266,7 +277,7 @@ impl SettingsUiState {
         for (i, v) in self.tab_active_p.iter_mut().enumerate() {
             *v = if i == active_idx { 1.0 } else { 0.0 };
         }
-        self.tab_dim_p = [1.0; 8];
+        self.tab_dim_p.fill(1.0);
         self.folders_dim_p = 1.0;
         self.search_mode_p = 0.0;
         self.search_clear_p = 0.0;
@@ -600,8 +611,18 @@ impl SettingsUiState {
         std::mem::replace(&mut self.confirm_reset, false)
     }
 
+    pub(super) fn sync_performance(&mut self, style: Option<(UtterTheme, Language)>, cx: &mut App) {
+        if let Some((theme, language)) = style {
+            self.performance
+                .get_or_insert_with(|| PerformancePane::new(theme, language, cx));
+        } else {
+            self.performance = None;
+        }
+    }
+
     /// Resets transient confirmation and animation state when Settings closes while preserving `active_tab`.
     pub fn on_close(&mut self) {
+        self.performance = None;
         self.confirm_reset = false;
         self.recording_quick_hotkey = false;
         self.quick_hotkey_record_hint = None;
@@ -879,13 +900,6 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             keywords: "temperature sampling randomness creativity slider",
         },
         SettingsSearchEntry {
-            id: "abliterated-mode",
-            tab: SettingsTab::Model,
-            title: text.abliterated(),
-            description: text.settings_abliterated_desc(),
-            keywords: "abliterated uncensored bolt lightning model",
-        },
-        SettingsSearchEntry {
             id: "system-prompt",
             tab: SettingsTab::Model,
             title: text.system_prompt(),
@@ -897,14 +911,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Providers,
             title: text.provider_connection(),
             description: text.settings_sub_providers(),
-            keywords: "provider chatgpt oauth sign in api key openai mistral openrouter ollama base url preset",
-        },
-        SettingsSearchEntry {
-            id: "abliterated-provider",
-            tab: SettingsTab::Providers,
-            title: text.settings_group_abliterated(),
-            description: text.label_abl_base_url(),
-            keywords: "abliterated key base url endpoint model",
+            keywords: "provider chatgpt oauth sign in api key openai mistral openrouter local ollama llama.cpp custom base url preset",
         },
         SettingsSearchEntry {
             id: "web-search",
@@ -961,6 +968,13 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             title: text.settings_tab_usage(),
             description: text.settings_sub_usage(),
             keywords: "usage tokens quota heatmap activity spend cost rolling 5h 7d",
+        },
+        SettingsSearchEntry {
+            id: "performance",
+            tab: SettingsTab::Performance,
+            title: text.settings_tab_performance(),
+            description: text.settings_sub_performance(),
+            keywords: "performance metrics cpu ram memory gpu vram resource diagnostics",
         },
         SettingsSearchEntry {
             id: "export-import",
@@ -1273,7 +1287,7 @@ pub(super) fn bar_fill_progress(
 fn settings_sidebar_width(language: Language, modal_width_px: f32) -> f32 {
     let compact = modal_width_px < 840.0;
     match (language, compact) {
-        (Language::English, true) => 200.0,
+        (Language::English, true) => 216.0,
         (Language::English, false) => 222.0,
         (Language::DevTerms, true) => 214.0,
         (Language::DevTerms, false) => 244.0,
@@ -1625,9 +1639,6 @@ impl UtterApp {
             ("input:sys_prompt", &self.system_prompt_input),
             ("input:api_url", &self.api_base_url_input),
             ("input:api_key", &self.api_key_input),
-            ("input:abl_url", &self.abl_base_url_input),
-            ("input:abl_key", &self.abl_key_input),
-            ("input:abl_model", &self.abl_model_input),
             ("input:searxng", &self.searxng_endpoint_input),
         ] {
             let focused = input.read(cx).focus_handle.is_focused(window);
@@ -2040,11 +2051,7 @@ impl UtterApp {
         let primary_key_reenter = self.effective_provider_mode() == ProviderMode::ApiKey
             && (!self.settings.api_key.is_empty() || !self.env.api_key.is_empty())
             && self.env.effective_api_key(&self.settings).is_empty();
-        let abl_key_reenter = (!self.settings.abl_api_key.is_empty()
-            || !self.env.abl_api_key.is_empty())
-            && self.env.effective_abl_key(&self.settings).is_empty();
-        let providers_attention =
-            self.settings.secrets_unavailable || primary_key_reenter || abl_key_reenter;
+        let providers_attention = self.settings.secrets_unavailable || primary_key_reenter;
 
         let search_trimmed = self.settings_search_query.trim().to_string();
         let searching = !search_trimmed.is_empty();
@@ -2093,15 +2100,15 @@ impl UtterApp {
                 SettingsTab::Appearance => self.render_settings_appearance_pane(theme, cx),
                 SettingsTab::Shortcuts => self.render_settings_shortcuts_pane(theme),
                 SettingsTab::Model => self.render_settings_model_pane(theme, window, cx),
-                SettingsTab::Providers => self.render_settings_providers_pane(
-                    theme,
-                    window,
-                    cx,
-                    primary_key_reenter,
-                    abl_key_reenter,
-                ),
+                SettingsTab::Providers => {
+                    self.render_settings_providers_pane(theme, window, cx, primary_key_reenter)
+                }
                 SettingsTab::Harness => self.render_harness_settings(window, cx),
                 SettingsTab::Usage => self.render_settings_usage_pane(theme, cx),
+                SettingsTab::Performance => self.settings_ui.performance.as_ref().map_or_else(
+                    || div().into_any_element(),
+                    |pane| pane.element(theme, text, cx),
+                ),
                 SettingsTab::Data => self.render_settings_data_pane(theme, cx),
             }
         };
@@ -2441,6 +2448,7 @@ impl UtterApp {
                     SettingsTab::Providers => "set:nav:providers",
                     SettingsTab::Harness => "set:nav:harness",
                     SettingsTab::Usage => "set:nav:usage",
+                    SettingsTab::Performance => "set:nav:performance",
                     SettingsTab::Data => "set:nav:data",
                 };
                 let id = match tab {
@@ -2451,6 +2459,7 @@ impl UtterApp {
                     SettingsTab::Providers => "settings-tab-providers",
                     SettingsTab::Harness => "settings-tab-harness",
                     SettingsTab::Usage => "settings-tab-usage",
+                    SettingsTab::Performance => "settings-tab-performance",
                     SettingsTab::Data => "settings-tab-data",
                 };
                 let status_dot = nav_tab_indicator(
@@ -4936,6 +4945,7 @@ impl UtterApp {
             .or_else(|| self.settings_ui.override_banner_label.clone());
         let ov_live = self.session_model_override.is_some();
 
+        let active_model = self.effective_model();
         let model_picker_block = div()
             .px_4()
             .py_3()
@@ -5028,6 +5038,38 @@ impl UtterApp {
                             this.show_toast(msg, None, cx);
                         }),
                     )),
+            )
+            .when_some(
+                self.models.iter().find(|m| m.id == active_model),
+                |el, model| {
+                    let meta = &model.metadata;
+                    let mut fields = Vec::new();
+                    if let Some(limit) = meta.context_window {
+                        fields.push(format!(
+                            "{}: {}",
+                            text.context_window(),
+                            crate::usage::format_compact_tokens(limit)
+                        ));
+                    }
+                    if let Some(limit) = meta.max_tokens {
+                        fields.push(format!(
+                            "{}: {}",
+                            text.model_output_limit(),
+                            crate::usage::format_compact_tokens(limit)
+                        ));
+                    }
+                    if let Some((input, output)) = meta.pricing.and_then(|p| p.base_rates()) {
+                        fields.push(format!("{}: {input} / {output}", text.model_rates()));
+                    }
+                    el.when(!fields.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(typography::CAPTION)
+                                .text_color(theme.muted)
+                                .child(fields.join("  ·  ")),
+                        )
+                    })
+                },
             )
             .when_some(
                 ov_label.and_then(|ov| {
@@ -5349,21 +5391,6 @@ impl UtterApp {
                     }),
             );
 
-        let abl_toggle_row = self.settings_toggle_row(
-            "settings-abliterated-toggle",
-            text.abliterated(),
-            Some(text.settings_abliterated_desc().into()),
-            self.settings.abliterated,
-            theme,
-            cx,
-            |this, on, cx| {
-                this.settings.abliterated = on;
-                this.cancel_prediction();
-                this.persist();
-                cx.notify();
-            },
-        );
-
         let sys_prompt_card = div()
             .px_4()
             .py_3()
@@ -5385,7 +5412,7 @@ impl UtterApp {
                     .child(text.changes_next_message()),
             );
 
-        let mut generation_rows = vec![
+        let generation_rows = vec![
             div()
                 .px_4()
                 .py_3()
@@ -5401,9 +5428,6 @@ impl UtterApp {
                 .into_any_element(),
             temp_row.into_any_element(),
         ];
-        if !local {
-            generation_rows.push(abl_toggle_row.into_any_element());
-        }
 
         div()
             .flex()
@@ -5512,6 +5536,7 @@ impl UtterApp {
             let hover_key = format!("local-model:{index}");
             let hp = self.hover_p(&hover_key, HOVER_CONTROL, cx);
             let context = model
+                .metadata
                 .context_window
                 .map(|n| text.local_context_tokens(&crate::usage::format_compact_tokens(n)))
                 .unwrap_or_else(|| text.local_context_pending().to_string());
@@ -5573,7 +5598,6 @@ impl UtterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         primary_key_reenter: bool,
-        abl_key_reenter: bool,
     ) -> AnyElement {
         let text = self.settings.language;
         let motion = self.settings.motion;
@@ -5871,6 +5895,8 @@ impl UtterApp {
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(typography::MD)
                                     .text_color(theme.muted)
                                     .child(text.chatgpt_not_signed_in()),
@@ -6090,39 +6116,6 @@ impl UtterApp {
                 .into_any_element()
         };
 
-        let f_abl_key = settings_text_field(
-            &self.abl_key_input,
-            &self.settings_ui,
-            "input:abl_key",
-            text.label_abl_key(),
-            theme,
-            caret,
-            interactive,
-            window,
-            cx,
-        );
-        let f_abl_url = settings_text_field(
-            &self.abl_base_url_input,
-            &self.settings_ui,
-            "input:abl_url",
-            text.label_abl_base_url(),
-            theme,
-            caret,
-            interactive,
-            window,
-            cx,
-        );
-        let f_abl_model = settings_text_field(
-            &self.abl_model_input,
-            &self.settings_ui,
-            "input:abl_model",
-            text.label_abl_model(),
-            theme,
-            caret,
-            interactive,
-            window,
-            cx,
-        );
         let f_searxng_url = settings_text_field(
             &self.searxng_endpoint_input,
             &self.settings_ui,
@@ -6272,36 +6265,6 @@ impl UtterApp {
             ))
             .child(settings_stagger_el(
                 1,
-                pane_at,
-                pane_dir,
-                motion,
-                settings_section_group(
-                    theme,
-                    text.settings_group_abliterated(),
-                    vec![
-                        div()
-                            .px_4()
-                            .py_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(f_abl_url)
-                            .child(f_abl_key)
-                            .when(abl_key_reenter, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(theme.danger)
-                                        .text_size(typography::SM)
-                                        .child(text.reenter_key()),
-                                )
-                            })
-                            .child(f_abl_model)
-                            .into_any_element(),
-                    ],
-                ),
-            ))
-            .child(settings_stagger_el(
-                2,
                 pane_at,
                 pane_dir,
                 motion,
@@ -6713,7 +6676,10 @@ impl UtterApp {
             ))
             .child(kpi_card(
                 text.settings_usage_est_cost(),
-                crate::usage::format_cost_compact(activity.estimated_cost_usd),
+                crate::usage::format_activity_cost(
+                    activity.estimated_cost_usd,
+                    activity.has_unpriced_usage,
+                ),
             ));
 
         div()
@@ -7481,6 +7447,7 @@ mod settings_ui {
                 SettingsTab::Providers,
                 SettingsTab::Harness,
                 SettingsTab::Usage,
+                SettingsTab::Performance,
                 SettingsTab::Data,
             ]
         );
@@ -7602,12 +7569,18 @@ mod settings_ui {
         );
         assert_eq!(SettingsTab::from_arg("tools"), Some(SettingsTab::Harness));
         assert_eq!(SettingsTab::from_arg("usage"), Some(SettingsTab::Usage));
+        assert_eq!(
+            SettingsTab::from_arg("metrics"),
+            Some(SettingsTab::Performance)
+        );
         assert_eq!(SettingsTab::from_arg("reset"), Some(SettingsTab::Data));
         assert_eq!(SettingsTab::from_arg("unknown"), None);
 
         assert_eq!(SettingsTab::General.step(-1), SettingsTab::Data);
         assert_eq!(SettingsTab::Data.step(1), SettingsTab::General);
         assert_eq!(SettingsTab::General.step(1), SettingsTab::Appearance);
+        assert_eq!(SettingsTab::Usage.step(1), SettingsTab::Performance);
+        assert_eq!(SettingsTab::Performance.step(1), SettingsTab::Data);
     }
 
     #[test]
@@ -7628,6 +7601,9 @@ mod settings_ui {
 
         let mcp = search_settings(Language::English, "MCP");
         assert!(mcp.iter().any(|e| e.tab == SettingsTab::Harness));
+
+        let gpu = search_settings(Language::English, "gpu memory");
+        assert_eq!(gpu.first().map(|e| e.tab), Some(SettingsTab::Performance));
 
         let none = search_settings(Language::English, "nonexistent-xyz-setting");
         assert!(none.is_empty());
@@ -7730,9 +7706,9 @@ mod settings_ui {
     fn nav_pill_retargets_and_settles_with_zero_idle_tracks() {
         let mut state = SettingsUiState::default();
         let t0 = Instant::now();
-        state.nav_rects[0].set(Some((10.0, 28.0)));
-        state.nav_rects[3].set(Some((110.0, 28.0)));
-        state.nav_rects[7].set(Some((250.0, 28.0)));
+        state.nav_rects[SettingsTab::General as usize].set(Some((10.0, 28.0)));
+        state.nav_rects[SettingsTab::Model as usize].set(Some((110.0, 28.0)));
+        state.nav_rects[SettingsTab::Performance as usize].set(Some((250.0, 28.0)));
 
         // None mode stays completely instant with no tracks started.
         state.select_tab_animated(SettingsTab::Model, t0, MotionMode::None);
@@ -7752,7 +7728,7 @@ mod settings_ui {
         );
         assert!(y_mid > 10.0 && y_mid < 110.0);
 
-        state.select_tab_animated(SettingsTab::Data, mid, MotionMode::Full);
+        state.select_tab_animated(SettingsTab::Performance, mid, MotionMode::Full);
         assert_eq!(state.pane_dir, 1.0);
         let y_retarget = state.nav_pill_y.unwrap().sample(
             mid,

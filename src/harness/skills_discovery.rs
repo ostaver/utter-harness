@@ -42,7 +42,13 @@ pub fn discover_skills(active_roots: &[PathBuf]) -> Vec<DiscoveredSkill> {
             ".claude/skills",
             ".omp/skills",
         ] {
-            search_dirs.push(("workspace".to_string(), root.join(rel)));
+            let dir = root.join(rel);
+            if let Ok(verified) = crate::harness::permission::verify_existing_path_within_roots(
+                &dir,
+                std::slice::from_ref(root),
+            ) {
+                search_dirs.push(("workspace".to_string(), verified));
+            }
         }
     }
 
@@ -95,7 +101,14 @@ pub fn discover_skills_in_roots(roots: &[(String, PathBuf)]) -> Vec<DiscoveredSk
                 break;
             }
             let skill_file = dir.join("SKILL.md");
-            if !skill_file.is_file() {
+            if !skill_file.is_file()
+                || (source == "workspace"
+                    && crate::harness::permission::verify_existing_path_within_roots(
+                        &skill_file,
+                        std::slice::from_ref(root),
+                    )
+                    .is_err())
+            {
                 continue;
             }
             let Some(dir_name) = dir.file_name().and_then(|s| s.to_str()) else {

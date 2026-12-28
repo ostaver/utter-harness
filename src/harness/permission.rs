@@ -806,6 +806,24 @@ impl PermissionEngine {
         }
     }
 
+    /// The picker stored a canonical directory, not an alias to follow on each
+    /// turn. If it disappears or now resolves elsewhere, authorize no workspace.
+    pub(crate) fn for_project(&self, root: &str) -> Self {
+        let path = Path::new(root);
+        let roots = dunce::canonicalize(path)
+            .ok()
+            .filter(|canonical| canonical == path && canonical.is_dir())
+            .into_iter()
+            .collect();
+        Self {
+            roots,
+            raw_roots: vec![root.to_owned()],
+            persistent: self.persistent.clone(),
+            session: self.session.clone(),
+            auto_approve: self.auto_approve,
+        }
+    }
+
     pub fn set_auto_approve(&mut self, auto_approve: bool) {
         self.auto_approve = auto_approve;
     }
@@ -1266,6 +1284,19 @@ impl PermissionEngine {
     /// Grants a scope after the user approved: session rules live in memory,
     /// `Always` rules are also written into the persistent set (caller persists).
     pub fn grant(&mut self, tool: &str, args: &serde_json::Value, scope: Scope) -> Option<Rule> {
+        let rule = self.grant_rule(tool, args, scope)?;
+        self.record_grant(rule.clone(), scope);
+        Some(rule)
+    }
+
+    /// Resolve in the approving chat's workspace, even when the rule will
+    /// live on a different engine (the shared settings/session rule store).
+    pub(crate) fn grant_rule(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        scope: Scope,
+    ) -> Option<Rule> {
         // Never persist a blanket `Always` allow rule for shell execution.
         if tool == "manage_suggestions" || (tool == "bash" && scope == Scope::Always) {
             return None;
@@ -1293,19 +1324,17 @@ impl PermissionEngine {
         if tool == "bash" {
             rule.shell_dir = Some(self.shell_dir(args)?);
         }
-        match scope {
-            Scope::Session => {
-                if !self.session.contains(&rule) {
-                    self.session.push(rule.clone());
-                }
-            }
-            Scope::Always => {
-                if !self.persistent.contains(&rule) {
-                    self.persistent.push(rule.clone());
-                }
-            }
-        }
         Some(rule)
+    }
+
+    pub(crate) fn record_grant(&mut self, rule: Rule, scope: Scope) {
+        let rules = match scope {
+            Scope::Session => &mut self.session,
+            Scope::Always => &mut self.persistent,
+        };
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
     }
 }
 
@@ -1322,6 +1351,79 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         PermissionEngine::new(vec![dir.clone()], vec![])
+    }
+
+    #[test]
+    fn project_replaces_global_roots_but_keeps_policy_and_exact_grants() {
+        let mut global = engine();
+        let other = engine();
+        let root = &other.roots()[0];
+        let raw = root.to_str().unwrap();
+        global.set_auto_approve(true);
+        global
+            .persistent
+            .push(Rule::new("read_file", "*/secret", Effect::Deny));
+        global.add_session_rule(Rule::new("edit", "*", Effect::Deny));
+        let project = global.for_project(raw);
+        assert_eq!(project.roots(), other.roots());
+        let mut list = json!({});
+        assert!(project.canonicalize_args("list_dir", &mut list));
+        assert_eq!(list["path"], raw);
+        assert_eq!(project.decide("list_dir", &list), Decision::Allow);
+        assert_eq!(
+            project.decide("list_dir", &json!({"path": global.roots()[0]})),
+            Decision::Deny
+        );
+        assert_eq!(
+            project.decide("read_file", &json!({"path":"secret"})),
+            Decision::Deny
+        );
+        assert_eq!(
+            project.decide("edit", &json!({"path":"file"})),
+            Decision::Deny
+        );
+
+        global.set_auto_approve(false);
+        for (tool, args, scope) in [
+            ("bash", json!({"command":"git status"}), Scope::Session),
+            ("read_file", json!({"path":"file"}), Scope::Always),
+        ] {
+            let rule = global
+                .for_project(raw)
+                .grant_rule(tool, &args, scope)
+                .unwrap();
+            global.record_grant(rule, scope);
+            assert_eq!(global.for_project(raw).decide(tool, &args), Decision::Allow);
+            assert_eq!(global.decide(tool, &args), Decision::Ask);
+        }
+        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir(&global.roots()[0]).unwrap();
+    }
+
+    #[test]
+    fn unavailable_project_never_falls_back_to_global_trust() {
+        let mut global = engine();
+        global.set_auto_approve(true);
+        let root = &global.roots()[0];
+        let path = root.join("project");
+        let raw = path.to_str().unwrap();
+        let offline = global.for_project(raw);
+        assert!(offline.roots().is_empty());
+        assert_eq!(offline.decide("list_dir", &json!({})), Decision::Deny);
+        assert_eq!(
+            offline.decide("bash", &json!({"command":"pwd"})),
+            Decision::Deny
+        );
+        std::fs::write(&path, b"not a directory").unwrap();
+        assert!(global.for_project(raw).roots().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root, &path).unwrap();
+            assert!(global.for_project(raw).roots().is_empty());
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

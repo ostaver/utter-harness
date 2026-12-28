@@ -24,6 +24,7 @@ pub(super) struct Starters {
 
 struct Request {
     engine: Option<PermissionEngine>,
+    project_root: Option<String>,
     language: Language,
     personalized: bool,
 }
@@ -97,8 +98,10 @@ impl UtterApp {
             self.chat_start_suggestions.release();
             return;
         }
-        let engine = (self.settings.harness_enabled && !self.permission_engine.roots().is_empty())
-            .then_some(&self.permission_engine);
+        let project_root = self.project_root(self.active_id.as_deref());
+        let engine = (self.settings.harness_enabled
+            && (project_root.is_some() || !self.permission_engine.roots().is_empty()))
+        .then_some(&self.permission_engine);
         let language = self.settings.language;
         let fresh = self.chat_start_suggestions.opened != Some(self.empty_opened_at);
         let personalized = self.settings.personalized_starters;
@@ -109,12 +112,14 @@ impl UtterApp {
                 .as_ref()
                 .is_some_and(|req| {
                     req.engine.as_ref() == engine
+                        && req.project_root.as_deref() == project_root
                         && req.language == language
                         && req.personalized == personalized
                 })
         {
             return;
         }
+        let project_root = project_root.map(str::to_owned);
         if fresh && self.chat_start_suggestions.opened.is_some() {
             self.chat_start_suggestions.page = self.chat_start_suggestions.page.wrapping_add(1);
         }
@@ -122,6 +127,7 @@ impl UtterApp {
         self.chat_start_suggestions.release();
         let key = Arc::new(Request {
             engine: engine.cloned(),
+            project_root,
             language,
             personalized,
         });
@@ -134,7 +140,16 @@ impl UtterApp {
             Vec::new()
         };
         let job = self.rt.spawn_blocking(move || {
-            let project = key.engine.as_ref().map(detect_project);
+            let project = key.engine.as_ref().and_then(|engine| {
+                let scoped;
+                let engine = if let Some(root) = &key.project_root {
+                    scoped = engine.for_project(root);
+                    &scoped
+                } else {
+                    engine
+                };
+                (!engine.roots().is_empty()).then(|| detect_project(engine))
+            });
             (
                 key,
                 crate::harness::suggestions::select(project, page, &topics),
@@ -171,31 +186,44 @@ impl UtterApp {
 
     pub(super) fn remember_workspace_chat(&mut self, id: &str, path: &Path) {
         let Some(root) = self
-            .permission_engine
-            .roots()
-            .iter()
+            .project_root(Some(id))
+            .map(Path::new)
+            .or_else(|| {
+                self.permission_engine
+                    .roots()
+                    .iter()
+                    .filter(|root| path.starts_with(root))
+                    .max_by_key(|root| root.as_os_str().len())
+                    .map(|root| root.as_path())
+            })
             .filter(|root| path.starts_with(root))
-            .max_by_key(|root| root.as_os_str().len())
         else {
             return;
         };
-        let recent = &mut self.settings.recent_workspace_chats;
+        let recent = &self.settings.recent_workspace_chats;
         if recent
             .first()
             .is_some_and(|(dir, chat)| dir == root && chat == id)
         {
             return;
         }
-        recent.retain(|(dir, _)| dir != root);
-        recent.insert(0, (root.clone(), id.to_owned()));
+        let root = root.to_path_buf();
+        let recent = &mut self.settings.recent_workspace_chats;
+        recent.retain(|(dir, _)| *dir != root);
+        recent.insert(0, (root, id.to_owned()));
         recent.truncate(RECENT_LIMIT);
         self.chat_start_suggestions.shortcuts = None;
     }
 
     pub(super) fn prune_workspace_shortcuts(&mut self) {
-        self.settings
-            .recent_workspace_chats
-            .retain(|(root, _)| self.permission_engine.roots().contains(root));
+        self.settings.recent_workspace_chats.retain(|(root, _)| {
+            self.permission_engine.roots().contains(root)
+                || self
+                    .settings
+                    .project_roots
+                    .values()
+                    .any(|path| Path::new(path) == root)
+        });
         self.chat_start_suggestions.shortcuts = None;
     }
 
@@ -309,9 +337,19 @@ impl UtterApp {
                 .max_by_key(|(_, chat)| chat.updated_at)
                 .map(|(idx, _)| idx);
             let workspaces = std::array::from_fn(|i| {
-                recent
-                    .get(i)
-                    .is_some_and(|(_, id)| chats.iter().any(|chat| chat.id == *id))
+                recent.get(i).is_some_and(|(path, id)| {
+                    chats.iter().any(|chat| {
+                        chat.id == *id
+                            && match chat
+                                .folder
+                                .as_ref()
+                                .and_then(|name| self.settings.project_roots.get(name))
+                            {
+                                Some(root) => Path::new(root) == path,
+                                None => self.permission_engine.roots().contains(path),
+                            }
+                    })
+                })
             });
             Shortcuts {
                 revision,
@@ -338,7 +376,6 @@ impl UtterApp {
                 .zip(available)
                 .filter_map(|((path, id), exists)| {
                     (exists
-                        && self.permission_engine.roots().contains(path)
                         && paused.is_none_or(|chat| chat.id != *id)
                         && self.active_id.as_ref() != Some(id))
                     .then_some((path, id))

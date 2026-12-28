@@ -30,6 +30,7 @@ When the reviewer finds a fixable gap, Utter gives the worker its feedback and c
 - `/goal pause` or the ordinary Stop button interrupts work. `/goal resume` uses the currently selected route, keeps usage and resets stall detection. Supply any missing information in chat before resuming. `/goal verify` reviews again without automatically starting work.
 - `/goal edit` loads the objective into an empty draft. `/goal edit <objective>` or `/goal set <objective>` starts over with fresh counters, keeping the limits and verifier. Use `set` for objectives starting with a reserved command. Editing earlier chat history clears the goal. `/goal off` stops and removes the goal, not the conversation.
 - While idle, `/goal budget 200k`, `/goal budget time 45m` and `/goal budget cost 2.50` set total token, active time and estimated USD limits. Defaults: 200,000 tokens, one hour, no dollar limit. Time accepts `s`, `m`, `h`; tokens accept `k`, `m`. Use `tokens off`, `time off` or `cost off` after `/goal budget` for individual limits. `/goal budget off` removes all three. Token and cost limits are checked after requests, not billing caps: a request can overshoot, pricing is approximate and missing usage is estimated. Interrupted requests may not report charges.
+- With a dollar limit, unpriced usage pauses the goal rather than counting as free. Check [estimated spend](BACKEND.md#provider-contract) and disable the dollar limit to continue with token and time budgets.
 - `/goal verifier <model-id>` selects another review model on the same provider endpoint; `/goal verifier off` restores the worker model. Planning, work and review can all incur charges.
 
 ## New chat suggestions
@@ -41,6 +42,8 @@ This tool accepts pack names, not filesystem paths. A matching Deny rule blocks 
 With **Chat Starters** and **Personalized starters** on, the agent can also propose a reusable custom idea after repeated requests of the same kind in the current chat. It uses the normal tool round and approval flow, not a background generation. The local category history isn't sent to the model. Approved custom entries remain until removed, even if personalization is turned off.
 
 ## Permission order
+
+A chat in a sidebar project uses only that project's selected directory for workspace instructions, workspace skills, file tools, shell working directories and restores. Relative paths start there. Selecting a project does not add its directory to **Trusted Folders**. If the directory is offline or redirects elsewhere, the chat has no active workspace; it never falls back to the global folders. Chats outside projects continue to use **Trusted Folders**. Permission rules, session grants and YOLO settings still apply across chats. A grant does not make a directory trusted.
 
 When agent tools are enabled, **YOLO auto-approval** is on by default. It allows tool calls without a matching rule, including complex, guarded or destructive shell commands. Turn it off in **Settings → Agent Harness** to review unmatched calls. Turning it on does not override explicit `Deny`/`Ask` rules, trust boundaries or restore consent.
 

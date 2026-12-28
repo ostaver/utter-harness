@@ -6,8 +6,7 @@ use crate::compaction::{
     format_transcript_for_compaction, strip_inline_thinking,
 };
 use crate::model_filter::{
-    EffortTier, effective_temperature, fallback_chatgpt_models, fallback_picker_models,
-    is_chat_capable_model, is_subq_savant_model, is_unsupported_effort_value,
+    EffortTier, effective_temperature, is_subq_savant_model, is_unsupported_effort_value,
     is_unsupported_reasoning_param, is_unsupported_temperature_param,
     is_unsupported_web_search_tool_param, mark_model_allowed_efforts,
     mark_model_effort_unsupported, mark_model_without_native_web_search,
@@ -163,21 +162,10 @@ pub async fn fetch_models(
     default_model: &str,
     protocol: ApiProtocol,
 ) -> Vec<ProviderModel> {
-    let fallback = |def: &str| -> Vec<ProviderModel> {
-        let ids = match protocol {
-            ApiProtocol::OpenAiResponses => fallback_chatgpt_models(def),
-            ApiProtocol::ChatCompletions => fallback_picker_models(def),
-        };
-        ids.into_iter()
-            .map(|id| ProviderModel {
-                id,
-                context_window: None,
-            })
-            .collect()
-    };
+    let fallback = || crate::catalog::fallback(base_url, protocol, default_model);
     let key = api_key.trim();
     if key.is_empty() && !allows_keyless_chat(base_url, protocol) {
-        return fallback(default_model);
+        return fallback();
     }
 
     let url = format!("{}/models", base_url.trim_end_matches('/'));
@@ -187,92 +175,19 @@ pub async fn fetch_models(
     }
     let resp = request.timeout(Duration::from_secs(10)).send().await;
 
-    let mut all_chat = Vec::new();
-    let mut all_chat_seen = HashSet::new();
     if let Ok(r) = resp
         && r.status().is_success()
         && let Ok(body) = read_body_capped(r).await
         && let Ok(val) = serde_json::from_slice::<Value>(&body)
+        && (val["models"].is_array() || val["data"].is_array())
     {
-        if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
-            // Sign in with ChatGPT returns `{ "models": [{ "slug", "visibility": "list", ... }] }`.
-            let mut listed = Vec::new();
-            let mut any_models = Vec::new();
-            let mut listed_seen = HashSet::new();
-            let mut any_seen = HashSet::new();
-            for entry in arr {
-                let Some(id) = entry
-                    .get("slug")
-                    .or_else(|| entry.get("id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                if !is_chat_capable_model(id) {
-                    continue;
-                }
-                let ctx = entry
-                    .get("context_window")
-                    .or_else(|| entry.get("max_context_length"))
-                    .or_else(|| entry.get("context_length"))
-                    .and_then(|v| v.as_u64());
-                let pm = ProviderModel {
-                    id: id.to_string(),
-                    context_window: ctx,
-                };
-                if entry.get("visibility").and_then(|v| v.as_str()) == Some("list")
-                    && listed_seen.insert(id.to_string())
-                {
-                    listed.push(pm.clone());
-                }
-                if any_seen.insert(id.to_string()) {
-                    any_models.push(pm);
-                }
-            }
-            all_chat = if !listed.is_empty() {
-                listed
-            } else {
-                any_models
-            };
-        } else if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-            for entry in arr {
-                let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let ctx = entry
-                    .get("max_context_length")
-                    .or_else(|| entry.get("context_length"))
-                    .or_else(|| entry.get("context_window"))
-                    .and_then(|v| v.as_u64());
-                let pm = ProviderModel {
-                    id: id.to_string(),
-                    context_window: ctx,
-                };
-                if is_chat_capable_model(id) && all_chat_seen.insert(id.to_string()) {
-                    all_chat.push(pm);
-                }
-            }
-        }
+        return crate::catalog::discovered(base_url, protocol, &val);
     }
+    fallback()
+}
 
-    let mut out = all_chat;
-
-    if out.is_empty() {
-        return fallback(default_model);
-    }
-
-    if !default_model.trim().is_empty() && !out.iter().any(|m| m.id == default_model) {
-        out.insert(
-            0,
-            ProviderModel {
-                id: default_model.to_string(),
-                context_window: None,
-            },
-        );
-    }
-    out
+fn reported_cost(val: &Value) -> Option<f64> {
+    crate::catalog::dollars(&val["cost_usd"]).or_else(|| crate::catalog::dollars(&val["cost"]))
 }
 
 fn parse_responses_usage(val: &Value) -> Option<Usage> {
@@ -282,7 +197,9 @@ fn parse_responses_usage(val: &Value) -> Option<Usage> {
     let completion_tokens = obj.get("output_tokens").and_then(|v| v.as_u64());
     let total_tokens = obj.get("total_tokens").and_then(|v| v.as_u64());
     let reasoning_tokens = val["output_tokens_details"]["reasoning_tokens"].as_u64();
-    if prompt_tokens.is_none()
+    let reported_cost_usd = reported_cost(val);
+    if reported_cost_usd.is_none()
+        && prompt_tokens.is_none()
         && cached_tokens.is_none()
         && completion_tokens.is_none()
         && total_tokens.is_none()
@@ -291,6 +208,12 @@ fn parse_responses_usage(val: &Value) -> Option<Usage> {
         return None;
     }
     Some(Usage {
+        reported_cost_usd,
+        pricing: None,
+        cache_write_tokens: val["prompt_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| val["input_tokens_details"]["cache_write_tokens"].as_u64())
+            .or_else(|| val["cache_creation_input_tokens"].as_u64()),
         prompt_tokens,
         cached_tokens,
         completion_tokens,
@@ -317,7 +240,9 @@ fn parse_usage(val: &Value) -> Option<Usage> {
         .get("completion_tokens_details")
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(|v| v.as_u64());
-    if prompt_tokens.is_none()
+    let reported_cost_usd = reported_cost(val);
+    if reported_cost_usd.is_none()
+        && prompt_tokens.is_none()
         && cached_tokens.is_none()
         && completion_tokens.is_none()
         && total_tokens.is_none()
@@ -326,6 +251,12 @@ fn parse_usage(val: &Value) -> Option<Usage> {
         return None;
     }
     Some(Usage {
+        reported_cost_usd,
+        pricing: None,
+        cache_write_tokens: val["prompt_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| val["input_tokens_details"]["cache_write_tokens"].as_u64())
+            .or_else(|| val["cache_creation_input_tokens"].as_u64()),
         prompt_tokens,
         cached_tokens,
         completion_tokens,
@@ -1873,6 +1804,10 @@ impl Completion<'_> {
             }));
         }
 
+        if params.model.trim().is_empty() {
+            return Err(StreamEvent::Error(Notice::ProviderModelMissing));
+        }
+
         // Start the generation deadline once, not again on each retry, read, or
         // SSE keepalive.
         tokio::select! {
@@ -2377,6 +2312,23 @@ mod responses_api_tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn usage_preserves_reported_cost_and_cache_creation() {
+        for u in [
+            parse_usage(
+                &json!({"cost":"0.003", "prompt_tokens_details":{"cache_write_tokens":40}}),
+            ),
+            parse_responses_usage(
+                &json!({"cost_usd":0.003,"input_tokens_details":{"cache_write_tokens":40}}),
+            ),
+        ] {
+            let usage = u.unwrap();
+            assert_eq!(usage.reported_cost_usd, Some(0.003));
+            assert_eq!(usage.cache_write_tokens, Some(40));
+        }
+        assert!(parse_usage(&json!({"cost":"NaN"})).is_none());
+    }
+
     async fn read_request(listener: &TcpListener) -> (tokio::net::TcpStream, String, Value) {
         let mut stream = BufReader::new(listener.accept().await.unwrap().0);
         let mut headers = String::new();
@@ -2610,7 +2562,7 @@ mod responses_api_tests {
         let models = fetch_task.await.unwrap();
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].id, "luna-6");
-        assert_eq!(models[0].context_window, Some(272_000));
+        assert_eq!(models[0].metadata.context_window, Some(272_000));
         assert_eq!(models[1].id, "gpt-5");
         assert_eq!(models[2].id, "o4-mini");
 

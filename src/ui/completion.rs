@@ -10,7 +10,6 @@ use crate::book::{
 use crate::models::{AgentPhase, Message, Role, SkillId};
 use crate::provider::Route;
 use crate::skills::compose_system_prompt;
-use crate::suggestions::{ResponseDetectionOptions, detect_response_suggestion};
 use chrono::Utc;
 use gpui::{Context, FollowMode};
 use std::sync::atomic::Ordering;
@@ -62,16 +61,14 @@ impl UtterApp {
         };
         let replace_id = overrides.replace_id;
 
-        let mut route = overrides
-            .route
-            .unwrap_or_else(|| self.resolve_route(overrides.abliterated));
+        let mut route = overrides.route.unwrap_or_else(|| self.resolve_route());
         let Route {
             model,
             api_key,
             base_url,
-            abliterated: use_abl,
             protocol,
             chatgpt_auth,
+            ..
         } = route.clone();
 
         let assistant_id = Uuid::new_v4().to_string();
@@ -90,7 +87,6 @@ impl UtterApp {
             usage: None,
             tokens_per_second: None,
             attachments: Vec::new(),
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -158,13 +154,12 @@ impl UtterApp {
 
         let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
-        let ctx_window = self
-            .models
-            .iter()
-            .find(|m| m.id == model)
-            .and_then(|m| m.context_window)
-            .filter(|&w| w > 0);
-        let reasoning_effort = self.effective_reasoning_effort();
+        let ctx_window = route.context_window;
+        let reasoning_effort = crate::catalog::effort(
+            route.reasoning,
+            &route.efforts,
+            self.effective_reasoning_effort(),
+        );
         let temperature = self.settings.temperature;
         let stream_include_usage = self.env.stream_include_usage;
         let timeout_ms = if book_mode {
@@ -198,7 +193,7 @@ impl UtterApp {
             self.tool_schemas_for_protocol(protocol)
         };
         let mcp_snapshot = self.mcp_manager.status_snapshot();
-        let active_roots = self.permission_engine.roots().to_vec();
+        let active_roots = self.chat_permissions(Some(&chat_id)).roots().to_vec();
         let local_harness_enabled = self.settings.harness_enabled;
         let session_manifest = crate::harness::SessionCapabilityManifest::from_runtime(
             harness_tools.as_deref(),
@@ -246,7 +241,6 @@ impl UtterApp {
                     .any(|t| crate::harness::on_demand::mentions_aside(t))
             {
                 let mcp_for_probe = mcp_snapshot.clone();
-                let roots_for_probe = active_roots.clone();
                 if let Ok(Some(extra)) = tokio::task::spawn_blocking(move || {
                     let refs: Vec<&str> = recent_user_texts.iter().map(String::as_str).collect();
                     crate::harness::on_demand::build_turn_dynamic_context(
@@ -254,7 +248,7 @@ impl UtterApp {
                         local_harness_enabled,
                         shell_available,
                         read_skill_available,
-                        &roots_for_probe,
+                        &active_roots,
                         &mcp_for_probe,
                     )
                 })
@@ -501,7 +495,8 @@ impl UtterApp {
                                         }
                                     }
                                 }
-                                StreamEvent::Usage(u) => {
+                                StreamEvent::Usage(mut u) => {
+                                    u.pricing = Some(route.pricing.into());
                                     if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
                                         msg.usage = Some(u);
                                     }
@@ -545,9 +540,6 @@ impl UtterApp {
                                     let approx_toks = (run.chars as f64) / 4.0;
                                     let replace_id = run.replace_id.clone();
 
-                                    let abl_avail = this.env.abliterated_enabled(&this.settings);
-                                    let abl_model =
-                                        this.env.effective_abl_model(&this.settings).to_string();
                                     let language = this.settings.language;
 
                                     // The client only emits calls for requests that offered tools.
@@ -591,6 +583,7 @@ impl UtterApp {
                                             msg.usage.as_ref(),
                                             input_rx.try_recv().unwrap_or_default(),
                                             output,
+                                            route.pricing,
                                         );
                                         budget_hit = goal.exhausted();
                                     }
@@ -617,14 +610,6 @@ impl UtterApp {
                                         success = false;
                                     } else if success {
                                         msg.tokens_per_second = Some(tps);
-                                        msg.suggestion = detect_response_suggestion(
-                                            &msg.content,
-                                            &ResponseDetectionOptions {
-                                                abliterated_available: abl_avail,
-                                                abliterated_active: use_abl,
-                                                abliterated_model: Some(&abl_model),
-                                            },
-                                        );
                                     }
                                     chat.updated_at = Utc::now().timestamp_millis();
                                     if !kick_tool_round {

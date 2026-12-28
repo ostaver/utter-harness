@@ -628,7 +628,11 @@ impl UtterApp {
             ))
             .child(metric(
                 text.settings_usage_est_cost(),
-                goal_cost(goal.cost_usd),
+                if goal.has_unpriced_usage {
+                    "—".into()
+                } else {
+                    goal_cost(goal.cost_usd)
+                },
                 goal.cost_limit.map(goal_cost),
             ))
             .child(metric(text.goal_rounds(), goal.rounds.to_string(), None));

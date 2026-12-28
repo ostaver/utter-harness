@@ -196,11 +196,7 @@ struct StoredSecrets {
     #[serde(default)]
     api_key: String,
     #[serde(default)]
-    abl_api_key: String,
-    #[serde(default)]
     api_origin: Option<String>,
-    #[serde(default)]
-    abl_origin: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "crate::chatgpt_auth::ChatGptAuth::is_empty"
@@ -226,9 +222,7 @@ impl From<&Settings> for StoredSecrets {
     fn from(settings: &Settings) -> Self {
         Self {
             api_key: settings.api_key.clone(),
-            abl_api_key: settings.abl_api_key.clone(),
             api_origin: settings.api_origin.clone(),
-            abl_origin: settings.abl_origin.clone(),
             chatgpt_auth: settings.chatgpt_auth.clone(),
         }
     }
@@ -236,28 +230,19 @@ impl From<&Settings> for StoredSecrets {
 
 impl StoredSecrets {
     fn is_empty(&self) -> bool {
-        self.api_key.is_empty() && self.abl_api_key.is_empty() && self.chatgpt_auth.is_empty()
+        self.api_key.is_empty() && self.chatgpt_auth.is_empty()
     }
 }
 
-fn legacy_origins(settings: &Settings) -> (String, String) {
-    let origin = |base: &str, default: &str| {
-        // An invalid stored URL must remain unbound. An empty origin cannot
-        // match any provider, whereas None means "infer on first migration".
-        crate::models::provider_origin(if base.trim().is_empty() {
-            default
-        } else {
-            base
-        })
-        .unwrap_or_default()
-    };
-    (
-        origin(&settings.api_base_url, crate::models::DEFAULT_API_BASE_URL),
-        origin(
-            &settings.abl_api_base_url,
-            crate::models::DEFAULT_ABL_API_BASE_URL,
-        ),
-    )
+fn legacy_api_origin(settings: &Settings) -> String {
+    // An invalid stored URL must remain unbound. An empty origin cannot
+    // match any provider, whereas None means "infer on first migration".
+    crate::models::provider_origin(if settings.api_base_url.trim().is_empty() {
+        crate::models::DEFAULT_API_BASE_URL
+    } else {
+        &settings.api_base_url
+    })
+    .unwrap_or_default()
 }
 
 // Manual Debug: secrets must stay redacted even if a future call site logs the
@@ -273,7 +258,6 @@ impl std::fmt::Debug for StoredSecrets {
         };
         f.debug_struct("StoredSecrets")
             .field("api_key", &redact(&self.api_key))
-            .field("abl_api_key", &redact(&self.abl_api_key))
             .field("chatgpt_auth", &self.chatgpt_auth)
             .finish()
     }
@@ -876,6 +860,7 @@ fn load_secrets(path: &Path) -> Result<Option<StoredSecrets>> {
     } else {
         value
     };
+    // Recognize legacy stores containing only the retired key, but never load it.
     anyhow::ensure!(
         ["apiKey", "ablApiKey", "chatgptAuth"]
             .iter()
@@ -1235,7 +1220,7 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
         }
         Ok(value) => Ok(value),
     };
-    let (api_origin, abl_origin) = legacy_origins(settings);
+    let api_origin = legacy_api_origin(settings);
     *access = if primary.is_err() || pending.is_err() {
         settings.secrets_unavailable = true;
         warnings.push(StorageWarning::CredentialsUnavailable);
@@ -1244,7 +1229,6 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
         let original = (!matches!(pending, Ok(Some(_)))).then(|| {
             Box::new(StoredSecrets {
                 api_origin: Some(api_origin.clone()),
-                abl_origin: Some(abl_origin.clone()),
                 ..StoredSecrets::from(&*settings)
             })
         });
@@ -1266,10 +1250,6 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
             settings.api_key = sec.api_key;
             settings.api_origin = sec.api_origin.or(settings.api_origin.take());
         }
-        if settings.abl_api_key.is_empty() {
-            settings.abl_api_key = sec.abl_api_key;
-            settings.abl_origin = sec.abl_origin.or(settings.abl_origin.take());
-        }
         if settings.chatgpt_auth.is_empty() && !sec.chatgpt_auth.is_empty() {
             settings.chatgpt_auth = sec.chatgpt_auth;
         }
@@ -1281,9 +1261,6 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
     }
     if !settings.api_key.is_empty() && settings.api_origin.is_none() {
         settings.api_origin = Some(api_origin);
-    }
-    if !settings.abl_api_key.is_empty() && settings.abl_origin.is_none() {
-        settings.abl_origin = Some(abl_origin);
     }
 
     let warning = (!warnings.is_empty()).then_some(StorageWarnings(warnings));
@@ -1489,20 +1466,17 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
         let mut finish_migration = false;
         match &mut next_access {
             SecretAccess::Unavailable(original) => {
-                if let Some(legacy) = original {
-                    let (api_origin, abl_origin) = legacy_origins(&state.settings);
-                    if !legacy.is_empty()
-                        || Some(api_origin) != legacy.api_origin
-                        || Some(abl_origin) != legacy.abl_origin
-                    {
-                        let path = pending_secrets_path();
-                        anyhow::ensure!(
-                            matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
-                            "cannot preserve legacy credentials"
-                        );
-                        transaction.write(&path, &encode_secrets(legacy)?)?;
-                        *original = None;
-                    }
+                if let Some(legacy) = original
+                    && (!legacy.is_empty()
+                        || Some(legacy_api_origin(&state.settings)) != legacy.api_origin)
+                {
+                    let path = pending_secrets_path();
+                    anyhow::ensure!(
+                        matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                        "cannot preserve legacy credentials"
+                    );
+                    transaction.write(&path, &encode_secrets(legacy)?)?;
+                    *original = None;
                 }
             }
             _ if !state.settings.secrets_unavailable => {
@@ -1544,7 +1518,6 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
         // 3. Write lightweight state.json without cloning conversations or storing secret keys.
         let mut light_settings = state.settings.clone();
         light_settings.api_key.clear();
-        light_settings.abl_api_key.clear();
         light_settings.chatgpt_auth.clear();
         let light_state = LightState {
             conversations: [],
@@ -1813,6 +1786,8 @@ fn parse_import_json(input: impl Read, limit: usize) -> Result<Vec<Conversation>
     }
     drop(ids);
     for chat in &mut chats {
+        // An imported label must never select a locally trusted project.
+        chat.folder = None;
         // Imported history cannot supply a resumable objective or enable legacy Goal Mode.
         chat.goal = None;
         if chat.skill == Some(crate::models::SkillId::Goal) {
@@ -2330,7 +2305,6 @@ mod tests {
         let mut bad = load_state();
         assert!(bad.settings.secrets_unavailable);
         bad.settings.api_key = "session-primary".into();
-        bad.settings.abl_api_key = "session-alternate".into();
         bad.settings.model = "new-preference".into();
         bad.sidebar_collapsed = true;
         save_state_now(&bad).unwrap();
@@ -2354,7 +2328,6 @@ mod tests {
         let mut unavailable = load_state();
         unavailable.settings.api_key = "session-only".into();
         unavailable.settings.api_base_url = "https://other.example/v1".into();
-        unavailable.settings.abl_api_base_url = "https://changed.example/v1".into();
         unavailable.settings.model = "edited".into();
         save_state_now(&unavailable).unwrap();
         assert_eq!(fs::read_to_string(secrets_path()).unwrap(), "{broken");
@@ -2381,22 +2354,16 @@ mod tests {
         assert_eq!(again.settings.api_key, "inline-original");
         save_state_now(&again).unwrap();
         assert_eq!(fs::read(pending_secrets_path()).unwrap(), pending);
-        fs::write(secrets_path(), r#"{"ablApiKey":"original-alternate"}"#).unwrap();
+        fs::write(secrets_path(), r#"{"apiKey":""}"#).unwrap();
         let restored = load_state();
         assert!(!restored.settings.secrets_unavailable);
         assert_eq!(restored.settings.model, "edited");
         assert_eq!(restored.settings.api_key, "inline-original");
-        assert_eq!(restored.settings.abl_api_key, "original-alternate");
         assert_eq!(
             restored.settings.api_origin.as_deref(),
             Some("https://original.example")
         );
-        assert_eq!(
-            restored.settings.abl_origin,
-            crate::models::provider_origin(crate::models::DEFAULT_ABL_API_BASE_URL)
-        );
         assert!(env.effective_api_key(&restored.settings).is_empty());
-        assert!(env.effective_abl_key(&restored.settings).is_empty());
         save_state_now(&restored).unwrap();
         assert!(!pending_secrets_path().exists());
         assert_eq!(load_state().settings.api_key, "inline-original");
@@ -2415,6 +2382,65 @@ mod tests {
         assert!(env.effective_api_key(&restored.settings).is_empty());
         save_state_now(&restored).unwrap();
         assert!(env.effective_api_key(&load_state().settings).is_empty());
+    }
+
+    #[test]
+    fn legacy_provider_credentials_restore_only_the_primary_route() {
+        const CHILD: &str = "UTTER_LEGACY_PROVIDER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("utter-test-{}", uuid::Uuid::new_v4()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::legacy_provider_credentials_restore_only_the_primary_route",
+                ])
+                .env_remove("API_KEY")
+                .env_remove("SUBQ_API_KEY")
+                .env("UTTER_STATE_DIR", &dir)
+                .env("UTTER_ENV_FILE", dir.join("missing.env"))
+                .env(CHILD, &dir)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let _lock = lock_profile(&data_dir()).unwrap();
+        fs::write(
+            state_path(),
+            r#"{"conversations":[],"activeId":null,"theme":"dark","sidebarCollapsed":false,
+                "settings":{"providerMode":"api-key","apiBaseUrl":"https://primary.example/v1",
+                            "model":"primary-model","abliterated":true,"ablModel":"old-model",
+                            "ablApiKey":"old-inline-key","ablApiBaseUrl":"https://old.example/v1"}}"#,
+        )
+        .unwrap();
+        let mixed = br#"{"apiKey":"primary-key","apiOrigin":"https://primary.example",
+                         "ablApiKey":"old-stored-key","ablOrigin":"https://old.example"}"#;
+        #[cfg(windows)]
+        let mixed = serde_json::to_vec(&ProtectedSecrets {
+            dpapi: dpapi(mixed, true).unwrap(),
+        })
+        .unwrap();
+        fs::write(secrets_path(), mixed).unwrap();
+        let env = crate::models::EnvConfig::load();
+        let (restored, warning) = load_state_with_warning();
+        assert!(warning.is_none());
+        let route = crate::provider::Route::resolve(&env, &restored.settings, &[], None);
+        assert_eq!(route.base_url, "https://primary.example/v1");
+        assert_eq!(route.model, "primary-model");
+        assert_eq!(route.api_key, "primary-key");
+
+        fs::write(
+            secrets_path(),
+            r#"{"ablApiKey":"old-stored-key","ablOrigin":"https://primary.example"}"#,
+        )
+        .unwrap();
+        let (restored, warning) = load_state_with_warning();
+        assert!(warning.is_none());
+        let route = crate::provider::Route::resolve(&env, &restored.settings, &[], None);
+        assert_eq!(route.base_url, "https://primary.example/v1");
+        assert!(route.api_key.is_empty());
     }
 
     #[test]
@@ -2486,7 +2512,6 @@ mod tests {
                     "--nocapture",
                 ])
                 .env_remove("API_KEY")
-                .env_remove("ABL_API_KEY")
                 .env_remove("SUBQ_API_KEY")
                 .env_remove("TAVILY_API_KEY")
                 .env("UTTER_STATE_DIR", &dir)
@@ -2668,7 +2693,6 @@ mod tests {
                     "--nocapture",
                 ])
                 .env_remove("API_KEY")
-                .env_remove("ABL_API_KEY")
                 .env_remove("SUBQ_API_KEY")
                 .env_remove("TAVILY_API_KEY")
                 .env("UTTER_STATE_DIR", &dir)
@@ -2714,7 +2738,7 @@ mod tests {
                     cached_tokens: Some(t / 2),
                     completion_tokens: Some(0),
                     total_tokens: Some(t),
-                    completion_tokens_details: None,
+                    ..Default::default()
                 }),
                 tokens_per_second: None,
                 attachments: attach
@@ -2732,7 +2756,6 @@ mod tests {
                         }]
                     })
                     .unwrap_or_default(),
-                suggestion: None,
                 tool_calls: None,
                 tool_call_id: None,
                 tool_info: None,
@@ -2924,7 +2947,6 @@ mod tests {
                     "--nocapture",
                 ])
                 .env_remove("API_KEY")
-                .env_remove("ABL_API_KEY")
                 .env_remove("SUBQ_API_KEY")
                 .env_remove("TAVILY_API_KEY")
                 .env("UTTER_STATE_DIR", &dir)
@@ -2986,7 +3008,6 @@ mod tests {
                     error: None,
                 },
             ],
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -3019,6 +3040,10 @@ mod tests {
             conversations: vec![active, closed_book],
             active_id: Some("active".into()),
             sidebar_folders: vec!["Research".into(), "Archive".into()],
+            settings: crate::models::Settings {
+                project_roots: [("Research".into(), "local-root".into())].into(),
+                ..Default::default()
+            },
             search_book_bodies: true,
             ..Default::default()
         };
@@ -3027,6 +3052,8 @@ mod tests {
         let (mut loaded, warning) = load_state_with_warning();
         assert!(warning.is_none(), "{warning:?}");
         assert_eq!(loaded.sidebar_folders, vec!["Research", "Archive"]);
+        assert_eq!(loaded.settings.project_roots["Research"], "local-root");
+        assert!(!loaded.settings.project_roots.contains_key("Archive"));
         assert!(loaded.search_book_bodies);
 
         let stub = loaded

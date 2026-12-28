@@ -17,11 +17,16 @@ impl UtterApp {
     ) -> impl IntoElement {
         let theme = self.theme();
         let text = self.settings.language;
-        let active_title = self
-            .active_chat()
+        let active = self.active_chat();
+        let title = active
             .filter(|c| !c.messages.is_empty())
-            .map(|c| c.title.clone())
-            .unwrap_or_default();
+            .map(|c| c.title.as_str());
+        let project = self.project_name(self.active_id.as_deref());
+        let active_title = match (project, title) {
+            (Some(name), Some(title)) => format!("{name}  /  {title}"),
+            (Some(name), None) => name.to_owned(),
+            (None, title) => title.unwrap_or_default().to_owned(),
+        };
         let model_badge = if self.effective_provider_mode() == crate::models::ProviderMode::Local {
             let model = self.effective_model();
             let label = if model.is_empty() {

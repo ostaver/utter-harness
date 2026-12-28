@@ -280,6 +280,10 @@ impl UtterApp {
     }
 
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.pending_project = match &self.sidebar_filter {
+            super::sidebar::SidebarFilter::Folder(name) => Some(name.clone()),
+            _ => None,
+        };
         self.tab_context_menu = None;
         self.reset_chat_motion();
         if self.active_id.is_some() {
@@ -541,7 +545,7 @@ impl UtterApp {
     pub fn open_tab_in_terminal(&mut self, cx: &mut Context<Self>) {
         self.tab_context_menu = None;
         let dir = self
-            .permission_engine
+            .chat_permissions(self.active_id.as_deref())
             .roots()
             .iter()
             .find(|p| p.is_dir())
@@ -601,6 +605,7 @@ impl UtterApp {
     /// Ctrl+W: closes the active tab (or the pending "New chat" pseudo-tab).
     pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         if self.new_tab_pending {
+            self.pending_project = None;
             self.clear_current_composer_draft(cx);
             self.tab_drafts.remove(&TabDraftKey::Pending);
             if self.open_tabs.is_empty() {

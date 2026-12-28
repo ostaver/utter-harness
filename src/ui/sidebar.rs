@@ -1,4 +1,3 @@
-use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::models::{Conversation, SkillId};
 use crate::theme::{
@@ -57,6 +56,7 @@ pub struct SidebarChatMenu {
 #[derive(Debug, Clone)]
 pub enum SidebarOrgPrompt {
     NewFolder {
+        root: String,
         assign_chat_id: Option<String>,
         opened_at: Instant,
     },
@@ -288,10 +288,10 @@ impl UtterApp {
                 SidebarRow::Header { .. } => false,
             })
             .unwrap_or(0);
-        let all_folders = all_sidebar_folders(&self.sidebar_folders, &self.chats);
         let all_tags = all_sidebar_tags(&self.chats);
-        let show_org_chips = !all_folders.is_empty() || !all_tags.is_empty();
         let has_active_filter = !matches!(self.sidebar_filter, SidebarFilter::All);
+        let show_filters =
+            has_active_filter || !all_tags.is_empty() || self.pending_project.is_some();
         let chat_scroll_handle = self.sidebar_search.base_handle();
         let chat_scroll_y: f32 = chat_scroll_handle.offset().y.into();
         let chat_max_scroll_y: f32 = f32::from(chat_scroll_handle.max_offset().y).max(0.0);
@@ -305,10 +305,20 @@ impl UtterApp {
         let status_label = self
             .active_generation()
             .map_or_else(|| text.status_ready(), |run| run.status.label(text));
-        let recent: SharedString = if text == Language::English {
-            text.recent().to_uppercase().into()
-        } else {
-            text.recent().into()
+        let keyboard_enabled = !self.has_blocking_modal() && !self.sidebar_collapsed;
+        let clear = gpui::rgba(0x00000000);
+        let action_row = |id: &'static str| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .when(keyboard_enabled, |el| el.tab_index(0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .h(px(38.0))
+                .gap_2p5()
+                .px_2p5()
+                .rounded(radius::MD)
         };
 
         div()
@@ -657,320 +667,301 @@ impl UtterApp {
                                 ),
                         )
                     })
-                    // Primary CTA: New chat + tactile Ctrl + K keycaps
                     .child({
-                        let hp_new_chat = self.hover_p("sb:new-chat", HOVER_CONTROL, cx);
-                        div().px_3().child(
-                            div()
-                                .id("new-chat-btn")
-                                .hint(text.new_chat_hint(), cx)
-                                .cursor_pointer()
-                                .flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .rounded(radius::MD)
-                                .px_4()
-                                .py_2p5()
-                                .text_size(typography::BODY)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.on_accent)
-                                .bg(hover_mix(theme.accent, theme.accent_hover, hp_new_chat))
-                                .when(theme.contrast, |el| {
-                                    el.border(px(1.5)).border_color(hover_mix(
-                                        theme.violet,
-                                        theme.accent,
-                                        hp_new_chat,
-                                    ))
-                                })
-                                .shadow(mix_shadows(
-                                    &theme.shadow_cta(),
-                                    &theme.shadow_cta_hover(),
-                                    hp_new_chat,
-                                ))
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.set_hover("sb:new-chat", *hovered, cx);
-                                }))
-                                .active(|s| s.shadow(theme.shadow_cta_active()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.new_chat(cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(Icon::New.render(
-                                            px(16.0),
-                                            theme.on_accent,
-                                            hp_new_chat,
+                        let new_hp = self.hover_p("sb:new-chat", HOVER_CONTROL, cx);
+                        let project_hp = self.hover_p("sb:new-folder", HOVER_CONTROL, cx);
+                        div()
+                            .mx_3()
+                            .pb_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .border_b(px(theme.border_width()))
+                            .border_color(theme.hairline())
+                            .child(
+                                action_row("new-chat-btn")
+                                    .hint(text.new_chat_hint(), cx)
+                                    .text_size(typography::BODY)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.on_accent)
+                                    .bg(hover_mix(theme.accent, theme.accent_hover, new_hp))
+                                    .when(theme.contrast, |el| {
+                                        el.border(px(1.5)).border_color(hover_mix(
+                                            theme.violet,
+                                            theme.accent,
+                                            new_hp,
                                         ))
-                                        .child(text.new_chat()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
-                                        .child(kbd_key("Ctrl", theme))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(typography::MICRO)
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(crate::theme::with_alpha(
-                                                    theme.on_accent,
-                                                    0.62,
-                                                ))
-                                                .child("+"),
-                                        )
-                                        .child(kbd_key("K", theme)),
-                                ),
-                        )
+                                    })
+                                    .shadow(mix_shadows(
+                                        &theme.shadow_cta(),
+                                        &theme.shadow_cta_hover(),
+                                        new_hp,
+                                    ))
+                                    .active(|s| s.shadow(theme.shadow_cta_active()))
+                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("sb:new-chat", *h, cx);
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_chat(cx);
+                                    }))
+                                    .child(Icon::New.render(px(16.0), theme.on_accent, new_hp))
+                                    .child(div().flex_1().truncate().child(text.new_chat()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(kbd_key(
+                                                if cfg!(target_os = "macos") {
+                                                    "⌘"
+                                                } else {
+                                                    "Ctrl"
+                                                },
+                                                theme,
+                                            ))
+                                            .when(!cfg!(target_os = "macos"), |el| {
+                                                el.child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(typography::MICRO)
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(with_alpha(
+                                                            theme.on_accent,
+                                                            0.62,
+                                                        ))
+                                                        .child("+"),
+                                                )
+                                            })
+                                            .child(kbd_key("K", theme)),
+                                    ),
+                            )
+                            .child(
+                                action_row("sidebar-new-folder-btn")
+                                    .hint(text.sidebar_project_hint(), cx)
+                                    .bg(hover_mix(clear, theme.surface_2, project_hp))
+                                    .when(theme.contrast, |el| {
+                                        el.border(px(1.5))
+                                            .border_color(hover_mix(clear, theme.line, project_hp))
+                                    })
+                                    .text_size(typography::MD)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("sb:new-folder", *h, cx);
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_project(None, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/folder-plus.svg")
+                                            .size(px(17.0))
+                                            .flex_shrink_0()
+                                            .text_color(hover_mix(
+                                                theme.muted,
+                                                theme.fg,
+                                                project_hp,
+                                            )),
+                                    )
+                                    .child(div().truncate().child(text.sidebar_new_folder())),
+                            )
                     })
-                    // Conversation list: virtualized, with pinned chats, folders, and tag filters.
+                    // The project names in the list double as filters. Keep All
+                    // outside the tag scroller so even a large tag set is escapable.
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_h_0()
-                            .mt_4()
-                            .when(!self.chats.is_empty() || show_org_chips, |el| {
-                                let hp_new_folder = self.hover_p("sb:new-folder", HOVER_ICON, cx);
-                                let has_org_sections =
-                                    show_org_chips || self.chats.iter().any(|c| c.pinned);
-                                let top_label: SharedString = if has_org_sections {
-                                    if text == Language::English {
-                                        text.sidebar_section_chats().to_uppercase().into()
-                                    } else {
-                                        text.sidebar_section_chats().into()
-                                    }
-                                } else {
-                                    recent
-                                };
-                                let header_label: SharedString = match &self.sidebar_filter {
-                                    SidebarFilter::All => top_label,
-                                    SidebarFilter::Folder(f) => f.clone().into(),
-                                    SidebarFilter::Tag(t) => format!("#{t}").into(),
-                                };
+                            .mt_2()
+                            .when(show_filters, |el| {
+                                let hp = self.hover_p("sb:flt:all", HOVER_CONTROL, cx);
+                                let pending = self.pending_project.is_some();
+                                let project = self
+                                    .pending_project
+                                    .as_ref()
+                                    .or(match &self.sidebar_filter {
+                                        SidebarFilter::Folder(name) => Some(name),
+                                        _ => None,
+                                    })
+                                    .cloned();
+                                let active = !has_active_filter && project.is_none();
                                 el.child(
                                     div()
-                                        .px_3()
-                                        .pb_1p5()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .gap_2()
+                                        .px_3()
+                                        .pb_1()
                                         .child(
                                             div()
+                                                .id("sb-filter-all")
+                                                .role(Role::Button)
+                                                .when(keyboard_enabled, |el| el.tab_index(0))
+                                                .cursor_pointer()
                                                 .px_2p5()
-                                                .truncate()
-                                                .font_family(FONT_MONO)
-                                                .text_size(typography::CAPTION)
+                                                .py_1()
+                                                .rounded(radius::SM)
+                                                .bg(if active {
+                                                    theme.surface_2
+                                                } else {
+                                                    hover_mix(clear, theme.surface_2, hp)
+                                                })
+                                                .text_size(typography::SM)
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if has_active_filter {
-                                                    theme.accent_ink
+                                                .text_color(if active {
+                                                    theme.fg
                                                 } else {
                                                     theme.muted
                                                 })
-                                                .child(header_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("sidebar-new-folder-btn")
-                                                .hint(text.sidebar_new_folder(), cx)
-                                                .cursor_pointer()
-                                                .flex()
-                                                .size(px(22.0))
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(radius::SM)
-                                                .bg(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.surface_2,
-                                                    hp_new_folder,
-                                                ))
                                                 .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                                                    this.set_hover("sb:new-folder", *h, cx);
+                                                    this.set_hover("sb:flt:all", *h, cx);
                                                 }))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.open_sidebar_org_prompt(
-                                                            SidebarOrgPrompt::NewFolder {
-                                                                assign_chat_id: None,
-                                                                opened_at: Instant::now(),
-                                                            },
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(
-                                                    svg()
-                                                        .path("icons/folder-plus.svg")
-                                                        .size(px(13.0))
-                                                        .text_color(hover_mix(
-                                                            theme.muted,
-                                                            theme.fg,
-                                                            hp_new_folder,
-                                                        )),
-                                                ),
-                                        ),
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_sidebar_filter(SidebarFilter::All, cx);
+                                                }))
+                                                .child(text.sidebar_all_chats()),
+                                        )
+                                        .when(project.is_none(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(typography::SM)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.muted)
+                                                    .child(text.sidebar_section_chats()),
+                                            )
+                                        })
+                                        .when_some(project, |el, name| {
+                                            let hp = self.hover_p("sb:project-new", HOVER_ICON, cx);
+                                            let path = self.settings.project_roots.get(&name);
+                                            el.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .pl_2()
+                                                    .pr_1()
+                                                    .rounded(radius::MD)
+                                                    .bg(if pending {
+                                                        theme.accent_soft
+                                                    } else {
+                                                        theme.surface_2
+                                                    })
+                                                    .text_color(if pending {
+                                                        theme.accent_ink
+                                                    } else {
+                                                        theme.fg
+                                                    })
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/folder.svg")
+                                                            .size(px(15.0))
+                                                            .text_color(if pending {
+                                                                theme.accent_ink
+                                                            } else {
+                                                                theme.muted
+                                                            })
+                                                            .flex_shrink_0(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("sb-filter-project")
+                                                            .hint_text(
+                                                                path.unwrap_or(&name).clone(),
+                                                                cx,
+                                                            )
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(typography::MD)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("sb-project-new")
+                                                            .role(Role::Button)
+                                                            .when(keyboard_enabled, |el| {
+                                                                el.tab_index(0)
+                                                            })
+                                                            .hint(text.new_chat(), cx)
+                                                            .cursor_pointer()
+                                                            .size(px(28.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded(radius::SM)
+                                                            .bg(hover_mix(clear, theme.surface, hp))
+                                                            .on_hover(cx.listener(
+                                                                |this, h: &bool, _, cx| {
+                                                                    this.set_hover(
+                                                                        "sb:project-new",
+                                                                        *h,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.start_project_chat(
+                                                                        name.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(Icon::New.render(
+                                                                px(16.0),
+                                                                theme.accent_ink,
+                                                                hp,
+                                                            )),
+                                                    ),
+                                            )
+                                        }),
                                 )
                             })
-                            .when(show_org_chips, |el| {
-                                let all_active = matches!(self.sidebar_filter, SidebarFilter::All);
-                                let hp_all = self.hover_p("sb:flt:all", HOVER_CONTROL, cx);
-                                let mut chips =
-                                    div().px_3().pb_2().flex().flex_wrap().gap_1().child(
-                                        div()
-                                            .id("sb-filter-all")
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py(px(2.5))
-                                            .rounded(radius::SM)
-                                            .border(px(1.0))
-                                            .border_color(if all_active {
-                                                theme.accent
-                                            } else {
-                                                theme.hairline()
-                                            })
-                                            .bg(if all_active {
-                                                theme.accent_soft
-                                            } else {
-                                                hover_mix(theme.surface, theme.surface_2, hp_all)
-                                            })
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if all_active {
-                                                theme.accent_ink
-                                            } else {
-                                                theme.muted
-                                            })
-                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                                                this.set_hover("sb:flt:all", *h, cx);
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.sidebar_filter = SidebarFilter::All;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(text.sidebar_all_chats()),
-                                    );
-                                for folder in &all_folders {
+                            .when(!all_tags.is_empty(), |el| {
+                                let mut tags = div()
+                                    .id("sb-tags")
+                                    .max_h(px(64.0))
+                                    .overflow_y_scroll()
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .mb_1()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1();
+                                for tag in all_tags {
                                     let active = matches!(
                                         &self.sidebar_filter,
-                                        SidebarFilter::Folder(f) if f.eq_ignore_ascii_case(folder)
-                                    );
-                                    let key = format!("sb:flt:f:{folder}");
-                                    let hp = self.hover_p(&key, HOVER_CONTROL, cx);
-                                    let f_click = folder.clone();
-                                    let chip_id = SharedString::from(format!("sb-flt-f-{folder}"));
-                                    chips = chips.child(
-                                        div()
-                                            .id(chip_id)
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .max_w(px(110.0))
-                                            .px_2()
-                                            .py(px(2.5))
-                                            .rounded(radius::SM)
-                                            .border(px(1.0))
-                                            .border_color(if active {
-                                                theme.accent
-                                            } else {
-                                                theme.hairline()
-                                            })
-                                            .bg(if active {
-                                                theme.accent_soft
-                                            } else {
-                                                hover_mix(theme.surface, theme.surface_2, hp)
-                                            })
-                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                                                this.set_hover(&key, *h, cx);
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.sidebar_filter = if active {
-                                                        SidebarFilter::All
-                                                    } else {
-                                                        SidebarFilter::Folder(f_click.clone())
-                                                    };
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                svg()
-                                                    .path("icons/folder.svg")
-                                                    .size(px(10.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(if active {
-                                                        theme.accent_ink
-                                                    } else {
-                                                        theme.muted
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if active {
-                                                        theme.accent_ink
-                                                    } else {
-                                                        theme.muted
-                                                    })
-                                                    .child(folder.clone()),
-                                            ),
-                                    );
-                                }
-                                for tag in &all_tags {
-                                    let active = matches!(
-                                        &self.sidebar_filter,
-                                        SidebarFilter::Tag(t) if t.eq_ignore_ascii_case(tag)
+                                        SidebarFilter::Tag(t) if t.eq_ignore_ascii_case(&tag)
                                     );
                                     let key = format!("sb:flt:t:{tag}");
                                     let hp = self.hover_p(&key, HOVER_CONTROL, cx);
-                                    let t_click = tag.clone();
-                                    let chip_id = SharedString::from(format!("sb-flt-t-{tag}"));
-                                    chips = chips.child(
+                                    let label = format!("#{tag}");
+                                    tags = tags.child(
                                         div()
-                                            .id(chip_id)
+                                            .id(SharedString::from(format!("sb-flt-t-{tag}")))
+                                            .role(Role::Button)
+                                            .when(keyboard_enabled, |el| el.tab_index(0))
                                             .cursor_pointer()
-                                            .max_w(px(100.0))
+                                            .max_w(px(120.0))
                                             .truncate()
-                                            .px_1p5()
-                                            .py(px(2.5))
+                                            .px_2()
+                                            .py_1()
                                             .rounded(radius::SM)
-                                            .border(px(1.0))
-                                            .border_color(if active {
-                                                theme.accent
-                                            } else {
-                                                theme.hairline()
-                                            })
                                             .bg(if active {
                                                 theme.accent_soft
                                             } else {
-                                                hover_mix(theme.surface, theme.surface_2, hp)
+                                                hover_mix(clear, theme.surface_2, hp)
                                             })
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
+                                            .text_size(typography::SM)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if active {
                                                 theme.accent_ink
@@ -980,23 +971,37 @@ impl UtterApp {
                                             .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                                                 this.set_hover(&key, *h, cx);
                                             }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.sidebar_filter = if active {
-                                                        SidebarFilter::All
-                                                    } else {
-                                                        SidebarFilter::Tag(t_click.clone())
-                                                    };
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(format!("#{tag}")),
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let filter = if active {
+                                                    SidebarFilter::All
+                                                } else {
+                                                    SidebarFilter::Tag(tag.clone())
+                                                };
+                                                this.set_sidebar_filter(filter, cx);
+                                            }))
+                                            .child(label),
                                     );
                                 }
-                                el.child(chips)
+                                el.child(tags)
                             })
+                            .when(
+                                !show_filters
+                                    && matches!(
+                                        self.sidebar_search.display_rows.first(),
+                                        Some(SidebarRow::Chat(_))
+                                    ),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .px_5()
+                                            .py_2()
+                                            .text_size(typography::SM)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted)
+                                            .child(text.recent()),
+                                    )
+                                },
+                            )
                             .when(row_count == 0, |el| {
                                 el.child(
                                     div().px_3().child(
@@ -1008,6 +1013,11 @@ impl UtterApp {
                                             .text_color(theme.muted)
                                             .child(if has_query {
                                                 text.no_matching_conversations()
+                                            } else if matches!(
+                                                self.sidebar_filter,
+                                                SidebarFilter::Folder(_)
+                                            ) {
+                                                text.sidebar_empty_project()
                                             } else if has_active_filter {
                                                 text.sidebar_empty_filter()
                                             } else {
@@ -1309,7 +1319,7 @@ impl UtterApp {
         let Some(entry) = self.sidebar_search.display_rows.get(row).cloned() else {
             return Empty.into_any_element();
         };
-        let slot = div().flex().flex_col().size_full().pb_1();
+        let slot = div().flex().flex_col().w_full().h(px(40.0)).pb_1();
         match entry {
             SidebarRow::Header {
                 kind,
@@ -1318,188 +1328,181 @@ impl UtterApp {
             } => {
                 let text = self.settings.language;
                 match kind {
-                    SidebarSectionKind::Pinned => {
-                        let label = if text == Language::English {
-                            text.sidebar_section_pinned().to_uppercase()
-                        } else {
-                            text.sidebar_section_pinned().to_owned()
-                        };
+                    SidebarSectionKind::Pinned | SidebarSectionKind::Recent => {
+                        let pinned = matches!(kind, SidebarSectionKind::Pinned);
                         slot.justify_end()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .px_2p5()
                                     .pb_1()
-                                    .child(
-                                        svg()
-                                            .path("icons/pin.svg")
-                                            .size(px(10.5))
-                                            .text_color(theme.accent_ink),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.muted)
-                                            .child(format!("{label} · {count}")),
-                                    ),
-                            )
-                            .into_any_element()
-                    }
-                    SidebarSectionKind::Recent => {
-                        let label = if text == Language::English {
-                            text.recent().to_uppercase()
-                        } else {
-                            text.recent().to_owned()
-                        };
-                        slot.justify_end()
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .pb_1()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(typography::SM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted)
-                                    .child(label),
+                                    .when(pinned, |el| {
+                                        el.child(
+                                            svg()
+                                                .path("icons/pin.svg")
+                                                .size(px(14.0))
+                                                .text_color(theme.muted),
+                                        )
+                                    })
+                                    .child(if pinned {
+                                        text.sidebar_section_pinned()
+                                    } else {
+                                        text.recent()
+                                    })
+                                    .when(pinned, |el| el.child(count.to_string())),
                             )
                             .into_any_element()
                     }
                     SidebarSectionKind::Folder(folder_name) => {
                         let key = format!("sb:fldr:{folder_name}");
+                        let add_key = format!("sb:fldr-new:{folder_name}");
                         let del_key = format!("sb:fldr-del:{folder_name}");
                         let hp = self.hover_p(&key, HOVER_CONTROL, cx);
+                        let add_hp = self.hover_p(&add_key, HOVER_ICON, cx);
                         let del_hp = self.hover_p(&del_key, HOVER_ICON, cx);
+                        let keyboard_enabled =
+                            !self.has_blocking_modal() && !self.sidebar_collapsed;
+                        let clear = gpui::rgba(0x00000000);
                         let f_toggle = folder_name.clone();
+                        let f_filter = folder_name.clone();
                         let f_del = folder_name.clone();
-                        let row_id = SharedString::from(format!("sb-folder-hdr-{folder_name}"));
-                        let del_id = SharedString::from(format!("sb-folder-del-{folder_name}"));
-                        slot.justify_end()
-                            .child(
-                                div()
-                                    .id(row_id)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(radius::SM)
-                                    .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp))
-                                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                                        this.set_hover(&key, *h, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
+                        let path = self.settings.project_roots.get(&folder_name);
+                        let button = |action: &str, hover, fill| {
+                            div()
+                                .id(SharedString::from(format!(
+                                    "sb-folder-{action}-{folder_name}"
+                                )))
+                                .role(Role::Button)
+                                .when(keyboard_enabled, |el| el.tab_index(0))
+                                .cursor_pointer()
+                                .flex()
+                                .size(px(26.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(radius::SM)
+                                .bg(hover_mix(clear, fill, hover))
+                        };
+                        let add = button("new", add_hp, theme.surface);
+                        slot.child(
+                            div()
+                                .id(SharedString::from(format!("sb-folder-hdr-{folder_name}")))
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .px_1()
+                                .rounded(radius::MD)
+                                .bg(hover_mix(clear, theme.surface_2, hp))
+                                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                    this.set_hover(&key, *h, cx);
+                                }))
+                                .child(
+                                    button("toggle", hp, clear)
+                                        .aria_label(folder_name.clone())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             let lower = f_toggle.to_lowercase();
                                             if !this.collapsed_folders.remove(&lower) {
                                                 this.collapsed_folders.insert(lower);
                                             }
                                             cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                svg()
-                                                    .path(if collapsed {
-                                                        "icons/chevron-right.svg"
-                                                    } else {
-                                                        "icons/chevron-down.svg"
-                                                    })
-                                                    .size(px(11.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(theme.muted),
-                                            )
-                                            .child(
-                                                svg()
-                                                    .path("icons/folder.svg")
-                                                    .size(px(12.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(hover_mix(
-                                                        theme.muted,
-                                                        theme.accent_ink,
-                                                        hp,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(hover_mix(
-                                                        theme.muted,
-                                                        theme.fg,
-                                                        hp,
-                                                    ))
-                                                    .child(folder_name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(10.0))
-                                                    .text_color(with_alpha(theme.muted, 0.78))
-                                                    .child(count.to_string()),
-                                            ),
-                                    )
-                                    .when(hp > 0.05, |el| {
-                                        el.child(
-                                            div()
-                                                .id(del_id)
-                                                .hint(text.sidebar_delete_folder(), cx)
-                                                .cursor_pointer()
-                                                .flex()
-                                                .size(px(20.0))
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if collapsed {
+                                                    "icons/chevron-right.svg"
+                                                } else {
+                                                    "icons/chevron-down.svg"
+                                                })
+                                                .size(px(14.0))
+                                                .text_color(hover_mix(theme.muted, theme.fg, hp)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("sb-filter-{folder_name}")))
+                                        .role(Role::Button)
+                                        .when(keyboard_enabled, |el| el.tab_index(0))
+                                        .hint_text(path.unwrap_or(&folder_name).clone(), cx)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_1()
+                                        .h_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_sidebar_filter(
+                                                SidebarFilter::Folder(f_filter.clone()),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/folder.svg")
+                                                .size(px(16.0))
                                                 .flex_shrink_0()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(radius::XS)
-                                                .bg(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.accent_soft,
-                                                    del_hp,
-                                                ))
-                                                .on_hover(cx.listener(
-                                                    move |this, h: &bool, _, cx| {
-                                                        this.set_hover(&del_key, *h, cx);
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.delete_sidebar_folder(&f_del, cx);
-                                                    }),
-                                                )
-                                                .child(
-                                                    svg()
-                                                        .path("icons/close.svg")
-                                                        .size(px(10.0))
-                                                        .text_color(hover_mix(
-                                                            theme.muted,
-                                                            theme.accent_ink,
-                                                            del_hp,
-                                                        )),
-                                                ),
+                                                .text_color(hover_mix(
+                                                    theme.muted,
+                                                    theme.accent_ink,
+                                                    hp,
+                                                )),
                                         )
-                                    }),
-                            )
-                            .into_any_element()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(typography::MD)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg)
+                                                .child(folder_name.clone()),
+                                        ),
+                                )
+                                .when(hp <= 0.05, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .text_size(typography::SM)
+                                            .text_color(theme.muted)
+                                            .child(count.to_string()),
+                                    )
+                                })
+                                .when(hp > 0.05, |el| {
+                                    el.child(
+                                        button("del", del_hp, theme.accent_soft)
+                                            .hint(text.sidebar_delete_folder(), cx)
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                                this.set_hover(&del_key, *h, cx);
+                                            }))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_sidebar_folder(&f_del, cx);
+                                            }))
+                                            .child(Icon::Close.render(
+                                                px(13.0),
+                                                hover_mix(theme.muted, theme.accent_ink, del_hp),
+                                                del_hp,
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    add.hint(text.new_chat(), cx)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                            this.set_hover(&add_key, *h, cx);
+                                        }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_project_chat(folder_name.clone(), cx);
+                                        }))
+                                        .child(Icon::New.render(
+                                            px(16.0),
+                                            hover_mix(theme.muted, theme.fg, add_hp),
+                                            add_hp,
+                                        )),
+                                ),
+                        )
+                        .into_any_element()
                     }
                 }
             }
@@ -1510,13 +1513,17 @@ impl UtterApp {
                 let id = chat.id.clone();
                 let title = chat.title.clone();
                 let is_pinned = chat.pinned;
+                let grouped = chat.folder.is_some()
+                    && !is_pinned
+                    && matches!(self.sidebar_filter, SidebarFilter::All)
+                    && !self.sidebar_filtered();
                 let is_forked = chat.forked_from.is_some();
                 let first_tag = chat.tags.first().cloned();
                 let extra_tags = chat.tags.len().saturating_sub(1);
                 let is_active = self.active_id.as_deref() == Some(id.as_str());
                 if self.renaming_chat_id.as_deref() == Some(id.as_str()) {
                     let rename_view = self.rename_input.update(cx, |ti, cx| {
-                        ti.render_styled(theme, window, cx, px(32.0), px(12.5), caret)
+                        ti.render_styled(theme, window, cx, px(32.0), typography::MD, caret)
                             .into_any_element()
                     });
                     return slot
@@ -1538,49 +1545,34 @@ impl UtterApp {
                 }
                 let id_select = id.clone();
                 let id_menu = id.clone();
-                let id_pin = id.clone();
-                let id_rename = id.clone();
-                let title_rename = title.clone();
-                let id_delete = id.clone();
-                let row_hover_key = format!("sb:chat:{}", id);
+                let row_hover_key = format!("sb:chat:{id}");
                 let row_hp = self.hover_p(&row_hover_key, HOVER_CARD, cx);
-                let pin_hover_key = format!("sb:pin:{}", id);
-                let pin_hp = self.hover_p(&pin_hover_key, HOVER_ICON, cx);
-                let rename_hover_key = format!("sb:rename:{}", id);
-                let rename_hp = self.hover_p(&rename_hover_key, HOVER_ICON, cx);
-                let del_hover_key = format!("sb:del:{}", id);
-                let del_hp = self.hover_p(&del_hover_key, HOVER_ICON, cx);
                 let row_id = SharedString::from(format!("chat-row-{id}"));
-                let pin_id = SharedString::from(format!("chat-pin-{id}"));
-                let rename_id = SharedString::from(format!("chat-rename-{id}"));
-                let del_id = SharedString::from(format!("chat-del-{id}"));
-                let show_actions = is_active || row_hp > 0.05;
-                let lang = self.settings.language;
+                let show_actions = row_hp > 0.05;
+                let title_rename = show_actions.then(|| title.clone());
                 slot.child(
                     div()
                         .id(row_id)
-                        .relative()
                         .cursor_pointer()
                         .flex()
+                        .flex_1()
                         .items_center()
                         .justify_between()
                         .gap_1()
-                        .rounded(radius::SM)
-                        .border(px(theme.border_width()))
-                        .border_color(if is_active {
-                            theme.border_strong()
-                        } else {
-                            hover_mix(gpui::rgba(0x00000000), theme.hairline(), row_hp)
-                        })
-                        .bg(hover_mix(
-                            if is_active {
-                                theme.surface
+                        .rounded(radius::MD)
+                        .when(theme.contrast, |el| {
+                            el.border(px(1.5)).border_color(if is_active {
+                                theme.border_strong()
                             } else {
-                                gpui::rgba(0x00000000)
-                            },
-                            theme.surface,
-                            row_hp,
-                        ))
+                                hover_mix(gpui::rgba(0x00000000), theme.hairline(), row_hp)
+                            })
+                        })
+                        .bg(if is_active {
+                            let (opacity, _) = self.chrome_selection_reveal();
+                            hover_mix(theme.surface, theme.surface_2, opacity)
+                        } else {
+                            hover_mix(gpui::rgba(0x00000000), theme.surface, row_hp)
+                        })
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             this.set_hover(&row_hover_key, *hovered, cx);
                         }))
@@ -1609,30 +1601,19 @@ impl UtterApp {
                                 cx.notify();
                             }),
                         )
-                        // The active marker paints inside the fixed-height virtual row.
-                        .when(is_active, |el| {
-                            let (opacity, rest) = self.chrome_selection_reveal();
-                            let inset = 6.0 + self.settings.motion.travel(3.0, 0.0) * rest;
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .left(px(4.0))
-                                    .top(px(inset))
-                                    .bottom(px(inset))
-                                    .w(px(3.0))
-                                    .rounded_full()
-                                    .bg(with_alpha(theme.accent, 0.62 + 0.38 * opacity)),
-                            )
-                        })
                         .child(
                             div()
                                 .flex()
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap(px(9.0))
-                                .pl(px(11.0))
-                                .py(px(8.0))
+                                .gap_2p5()
+                                .pl(if grouped {
+                                    spacing::SECTION
+                                } else {
+                                    spacing::MD_PLUS
+                                })
+                                .pr_1()
                                 .child(if is_forked {
                                     svg()
                                         .path("icons/git-branch.svg")
@@ -1660,13 +1641,17 @@ impl UtterApp {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(13.0))
+                                        .text_size(typography::MD)
                                         .font_weight(if is_active {
                                             FontWeight::SEMIBOLD
                                         } else {
                                             FontWeight::MEDIUM
                                         })
-                                        .text_color(if is_active { theme.fg } else { theme.muted })
+                                        .text_color(if is_active {
+                                            theme.fg
+                                        } else {
+                                            hover_mix(theme.muted, theme.fg, row_hp)
+                                        })
                                         .child(title),
                                 )
                                 .when(!show_actions, |el| {
@@ -1682,19 +1667,27 @@ impl UtterApp {
                                                 .max_w(px(74.0))
                                                 .truncate()
                                                 .mr_1p5()
-                                                .px_1p5()
-                                                .py(px(1.5))
-                                                .rounded(radius::XS)
-                                                .bg(theme.surface_2)
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
+                                                .text_size(typography::CAPTION)
                                                 .text_color(theme.muted)
                                                 .child(label),
                                         )
                                     })
                                 }),
                         )
-                        .when(show_actions, |el| {
+                        .when_some(title_rename, |el, title_rename| {
+                            let lang = self.settings.language;
+                            let id_pin = id.clone();
+                            let id_rename = id.clone();
+                            let pin_hover_key = format!("sb:pin:{id}");
+                            let pin_hp = self.hover_p(&pin_hover_key, HOVER_ICON, cx);
+                            let rename_hover_key = format!("sb:rename:{id}");
+                            let rename_hp = self.hover_p(&rename_hover_key, HOVER_ICON, cx);
+                            let del_hover_key = format!("sb:del:{id}");
+                            let del_hp = self.hover_p(&del_hover_key, HOVER_ICON, cx);
+                            let pin_id = SharedString::from(format!("chat-pin-{id}"));
+                            let rename_id = SharedString::from(format!("chat-rename-{id}"));
+                            let del_id = SharedString::from(format!("chat-del-{id}"));
+                            let id_delete = id;
                             el.child(
                                 div()
                                     .flex()
@@ -1702,11 +1695,7 @@ impl UtterApp {
                                     .gap_0p5()
                                     .pr_1()
                                     .flex_shrink_0()
-                                    .opacity(if is_active {
-                                        0.85 + 0.15 * row_hp
-                                    } else {
-                                        row_hp
-                                    })
+                                    .opacity(row_hp)
                                     .child(
                                         div()
                                             .id(pin_id)
@@ -1859,58 +1848,124 @@ impl UtterApp {
         }
     }
 
-    /// Creates a new sidebar folder (deduplicated) and optionally assigns `assign_chat_id`.
-    pub fn create_sidebar_folder(
-        &mut self,
-        raw_name: &str,
-        assign_chat_id: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let name: String = raw_name.trim().chars().take(40).collect();
-        if name.is_empty() {
-            return;
+    pub(super) fn project_name(&self, chat_id: Option<&str>) -> Option<&str> {
+        match chat_id {
+            Some(id) => self.chats.iter().find(|c| c.id == id)?.folder.as_deref(),
+            None => self.pending_project.as_deref(),
         }
-        let canonical = if let Some(existing) = self
-            .sidebar_folders
-            .iter()
-            .find(|f| f.eq_ignore_ascii_case(&name))
-        {
-            existing.clone()
-        } else {
-            self.sidebar_folders.push(name.clone());
-            name
+    }
+
+    pub(super) fn project_root(&self, chat_id: Option<&str>) -> Option<&str> {
+        self.settings
+            .project_roots
+            .get(self.project_name(chat_id)?)
+            .map(String::as_str)
+    }
+
+    fn set_sidebar_filter(&mut self, filter: SidebarFilter, cx: &mut Context<Self>) {
+        self.pending_project = match &filter {
+            SidebarFilter::Folder(name) if self.active_id.is_none() => Some(name.clone()),
+            _ => None,
         };
-        if let Some(cid) = assign_chat_id
-            && let Some(c) = self.chat_mut(cid)
-        {
-            c.folder = Some(canonical.clone());
-        }
-        self.collapsed_folders.remove(&canonical.to_lowercase());
-        self.persist();
-        let msg = self.settings.language.toast_folder_created(&canonical);
-        self.show_toast(msg, None, cx);
+        self.sidebar_filter = filter;
         cx.notify();
     }
 
-    /// Removes a sidebar folder and returns its chats to Recent without deleting them.
+    fn start_project_chat(&mut self, name: String, cx: &mut Context<Self>) {
+        self.collapsed_folders.remove(&name.to_lowercase());
+        self.search_query.clear();
+        self.search_input.update(cx, |ti, cx| ti.clear(cx));
+        self.sidebar_filter = SidebarFilter::Folder(name);
+        self.new_chat(cx);
+    }
+
+    fn pick_project(&mut self, assign_chat_id: Option<String>, cx: &mut Context<Self>) {
+        self.sidebar_chat_menu = None;
+        let text = self.settings.language;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = rfd::AsyncFileDialog::new()
+                .set_title(text.sidebar_project_hint())
+                .pick_folder()
+                .await
+            else {
+                return;
+            };
+            let root = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = dunce::canonicalize(handle.path()).ok()?;
+                    path.is_dir()
+                        .then_some(path)?
+                        .into_os_string()
+                        .into_string()
+                        .ok()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                let Some(root) = root else {
+                    this.show_toast(text.sidebar_project_invalid(), None, cx);
+                    return;
+                };
+                if let Some((name, _)) = this
+                    .settings
+                    .project_roots
+                    .iter()
+                    .find(|(_, path)| **path == root)
+                {
+                    let name = name.clone();
+                    if let Some(id) = assign_chat_id {
+                        this.set_chat_folder(&id, Some(name), cx);
+                    } else {
+                        this.start_project_chat(name, cx);
+                    }
+                    return;
+                }
+                this.open_sidebar_org_prompt(
+                    SidebarOrgPrompt::NewFolder {
+                        root,
+                        assign_chat_id,
+                        opened_at: Instant::now(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Removes a sidebar project and returns its chats to Recent without deleting them.
     pub fn delete_sidebar_folder(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.sidebar_folders
-            .retain(|f| !f.eq_ignore_ascii_case(name));
-        let affected: Vec<String> = self
+        let belongs = |chat: &Conversation| {
+            chat.folder
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(name))
+        };
+        if self
             .chats
             .iter()
-            .filter(|c| {
-                c.folder
-                    .as_deref()
-                    .is_some_and(|cf| cf.eq_ignore_ascii_case(name))
-            })
-            .map(|c| c.id.clone())
-            .collect();
-        for cid in affected {
-            if let Some(c) = self.chat_mut(&cid) {
-                c.folder = None;
+            .any(|chat| belongs(chat) && self.is_generating(&chat.id))
+        {
+            self.show_toast(self.settings.language.sidebar_project_busy(), None, cx);
+            return;
+        }
+        self.sidebar_folders
+            .retain(|f| !f.eq_ignore_ascii_case(name));
+        self.settings.project_roots.remove(name);
+        self.prune_workspace_shortcuts();
+        if self.pending_project.as_deref() == Some(name) {
+            self.pending_project = None;
+        }
+        // The ordered writer merges metadata-only edits into unloaded chats.
+        for chat in &mut self.chats {
+            if belongs(chat) {
+                Arc::make_mut(chat).folder = None;
             }
         }
+        self.chats_rev += 1;
         if matches!(&self.sidebar_filter, SidebarFilter::Folder(f) if f.eq_ignore_ascii_case(name))
         {
             self.sidebar_filter = SidebarFilter::All;
@@ -1928,8 +1983,13 @@ impl UtterApp {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(c) = self.chat_mut(chat_id) {
-            c.folder = folder;
+        if self.is_generating(chat_id) {
+            self.show_toast(self.settings.language.sidebar_project_busy(), None, cx);
+            return;
+        }
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            Arc::make_mut(c).folder = folder;
+            self.chats_rev += 1;
         }
         self.persist();
         cx.notify();
@@ -1948,8 +2008,12 @@ impl UtterApp {
         self.tab_context_menu = None;
         let text = self.settings.language;
         let (placeholder, initial) = match &prompt {
-            SidebarOrgPrompt::NewFolder { .. } => {
-                (text.sidebar_new_folder_placeholder(), String::new())
+            SidebarOrgPrompt::NewFolder { root, .. } => {
+                let name = std::path::Path::new(root)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(root);
+                (text.sidebar_new_folder_placeholder(), name.to_owned())
             }
             SidebarOrgPrompt::EditTags { chat_id, .. } => {
                 let existing = self
@@ -1972,14 +2036,49 @@ impl UtterApp {
     }
 
     pub fn commit_sidebar_org_prompt(&mut self, value: String, cx: &mut Context<Self>) {
+        if let Some(SidebarOrgPrompt::NewFolder { assign_chat_id, .. }) = &self.sidebar_org_prompt {
+            let key = value.trim().to_lowercase();
+            if key.is_empty()
+                || all_sidebar_folders(&self.sidebar_folders, &self.chats)
+                    .iter()
+                    .any(|name| name.to_lowercase() == key)
+            {
+                self.show_toast(
+                    self.settings.language.sidebar_project_name_taken(),
+                    None,
+                    cx,
+                );
+                return;
+            }
+            if assign_chat_id
+                .as_deref()
+                .is_some_and(|id| self.is_generating(id))
+            {
+                self.show_toast(self.settings.language.sidebar_project_busy(), None, cx);
+                return;
+            }
+        }
         let Some(prompt) = self.sidebar_org_prompt.take() else {
             return;
         };
         self.pending_sidebar_org_focus = false;
         self.pending_composer_focus = true;
         match prompt {
-            SidebarOrgPrompt::NewFolder { assign_chat_id, .. } => {
-                self.create_sidebar_folder(&value, assign_chat_id.as_deref(), cx);
+            SidebarOrgPrompt::NewFolder {
+                root,
+                assign_chat_id,
+                ..
+            } => {
+                let name = value.trim().to_owned();
+                self.sidebar_folders.push(name.clone());
+                self.settings.project_roots.insert(name.clone(), root);
+                let msg = self.settings.language.toast_folder_created(&name);
+                if let Some(id) = assign_chat_id {
+                    self.set_chat_folder(&id, Some(name), cx);
+                } else {
+                    self.start_project_chat(name, cx);
+                }
+                self.show_toast(msg, None, cx);
             }
             SidebarOrgPrompt::EditTags { chat_id, .. } => {
                 let tags = normalize_tags(&value);
@@ -2313,13 +2412,7 @@ impl UtterApp {
                 false,
                 hp_new_f,
                 Box::new(move |this, _, cx| {
-                    this.open_sidebar_org_prompt(
-                        SidebarOrgPrompt::NewFolder {
-                            assign_chat_id: Some(cid_new_f.clone()),
-                            opened_at: Instant::now(),
-                        },
-                        cx,
-                    );
+                    this.pick_project(Some(cid_new_f.clone()), cx);
                 }),
                 cx,
             ))
@@ -2406,9 +2499,11 @@ impl UtterApp {
         let travel = mode.travel(10.0, 4.0);
 
         let (title, hint, existing_tags) = match &prompt {
-            SidebarOrgPrompt::NewFolder { .. } => {
-                (text.sidebar_new_folder().to_owned(), None, Vec::new())
-            }
+            SidebarOrgPrompt::NewFolder { .. } => (
+                text.sidebar_new_folder().to_owned(),
+                Some(text.sidebar_project_access()),
+                Vec::new(),
+            ),
             SidebarOrgPrompt::EditTags { chat_id, .. } => {
                 let chat_title = self
                     .chats
@@ -2475,13 +2570,39 @@ impl UtterApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(typography::TITLE)
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.fg)
                             .child(title),
                     )
+                    .map(|el| match &prompt {
+                        SidebarOrgPrompt::NewFolder { root, .. } => el
+                            .child(
+                                div()
+                                    .id("project-path")
+                                    .hint_text(root.clone(), cx)
+                                    .truncate()
+                                    .text_size(typography::MD)
+                                    .text_color(theme.fg)
+                                    .child(root.clone()),
+                            )
+                            .when(!self.settings.harness_enabled, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(typography::SM)
+                                        .text_color(theme.accent_ink)
+                                        .child(text.sidebar_project_disabled()),
+                                )
+                            }),
+                        _ => el,
+                    })
                     .when_some(hint, |el, h| {
-                        el.child(div().text_size(px(12.0)).text_color(theme.muted).child(h))
+                        el.child(
+                            div()
+                                .text_size(typography::SM)
+                                .text_color(theme.muted)
+                                .child(h),
+                        )
                     })
                     .child(
                         div()
@@ -2592,7 +2713,7 @@ impl UtterApp {
                                 div()
                                     .id("sborg-save")
                                     .cursor_pointer()
-                                    .px_3p5()
+                                    .px_3()
                                     .py_1p5()
                                     .rounded(radius::MD)
                                     .bg(hover_mix(theme.accent, theme.accent_hover, hp_save))
@@ -2610,7 +2731,13 @@ impl UtterApp {
                                             this.commit_sidebar_org_prompt(val, cx);
                                         }),
                                     )
-                                    .child(text.save()),
+                                    .child(
+                                        if matches!(prompt, SidebarOrgPrompt::NewFolder { .. }) {
+                                            text.sidebar_project_trust()
+                                        } else {
+                                            text.save()
+                                        },
+                                    ),
                             ),
                     ),
             )
@@ -3036,7 +3163,7 @@ impl ChatQuery {
     }
 }
 
-fn kbd_key(label: &str, theme: crate::theme::UtterTheme) -> Div {
+fn kbd_key(label: &'static str, theme: UtterTheme) -> Div {
     div()
         .flex()
         .items_center()
@@ -3047,15 +3174,15 @@ fn kbd_key(label: &str, theme: crate::theme::UtterTheme) -> Div {
         .rounded(radius::XS)
         .when(theme.contrast, |el| {
             el.border_1()
-                .border_color(crate::theme::with_alpha(theme.on_accent, 0.34))
+                .border_color(with_alpha(theme.on_accent, 0.34))
         })
-        .bg(crate::theme::with_alpha(theme.on_accent, 0.14))
+        .bg(with_alpha(theme.on_accent, 0.14))
         .shadow(theme.shadow_kbd_key())
         .font_family(FONT_MONO)
         .text_size(typography::MICRO)
         .font_weight(FontWeight::BOLD)
         .text_color(theme.on_accent)
-        .child(label.to_string())
+        .child(label)
 }
 
 #[cfg(test)]

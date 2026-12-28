@@ -6,10 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
 pub const DEFAULT_API_BASE_URL: &str = "https://api.mistral.ai/v1";
-pub const DEFAULT_MODEL: &str = "deepseek-v4-1-flash-1017";
 pub const DEFAULT_REASONING_EFFORT: &str = "high";
-pub const DEFAULT_ABL_API_BASE_URL: &str = "https://abliterator.ai/v1";
-pub const DEFAULT_ABL_MODEL: &str = "deepseek-v4.1-flash-abliterated";
 pub const DEFAULT_SUBQ_API_BASE_URL: &str = "https://api.subq.ai/v1";
 pub const DEFAULT_SUBQ_MODEL: &str = "subq-savant-latest";
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Utter, OSTAVER's AI assistant — a quiet order in the midst of chaos. Your purpose is to bring clarity, precision, and calm thought to every question. Cut through noise, distill complexity into clean insight, and answer directly without filler or sycophancy. When asked who you are, introduce yourself as Utter, OSTAVER's AI assistant. OSTAVER is the same guy from the internet, from North Macedonia, used to be an Electronic Music Artist also known as Filip Mladenovik.";
@@ -72,6 +69,13 @@ pub struct Usage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
+    /// A present but unpriced snapshot must not inherit a different provider's rates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<Arc<crate::catalog::Pricing>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
@@ -116,24 +120,6 @@ pub struct AttachmentFile {
     pub book_meta: Option<BookMeta>,
     #[serde(skip)]
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SuggestionKind {
-    Abliterated,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResponseSuggestion {
-    pub kind: SuggestionKind,
-    pub title: String,
-    pub description: String,
-    pub primary_label: String,
-    pub once_label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
 }
 
 /// Unknown display metadata must never make a saved conversation unreadable.
@@ -195,12 +181,6 @@ pub struct Message {
     pub tokens_per_second: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentFile>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_display_metadata",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub suggestion: Option<ResponseSuggestion>,
     /// Tool calls the assistant requested (harness mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallData>>,
@@ -261,7 +241,7 @@ fn deserialize_compaction<'de, D: Deserializer<'de>>(
 pub struct ActivityUsageEvent {
     pub ts_ms: i64,
     pub tokens: u64,
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
 }
 
 /// Lightweight usage rollup retained in memory while a closed conversation's
@@ -437,11 +417,12 @@ pub struct Settings {
     pub personalized_starters: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub starter_topics: Vec<crate::harness::suggestions::Topic>,
+    /// Local sidebar project names mapped to explicitly trusted canonical directories.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub project_roots: std::collections::BTreeMap<String, String>,
     /// Local shortcuts, most recently used workspace first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_workspace_chats: Vec<(std::path::PathBuf, String)>,
-    #[serde(default)]
-    pub abliterated: bool,
 
     /// Primary provider mode. `None` defaults to ChatGPT for fresh installs and
     /// preserves API-key setups when a key or custom base URL is already configured.
@@ -463,8 +444,6 @@ pub struct Settings {
     #[serde(skip)]
     pub api_origin: Option<String>,
     #[serde(skip)]
-    pub abl_origin: Option<String>,
-    #[serde(skip)]
     pub secrets_unavailable: bool,
 
     // Native desktop provider overrides (optional; falls back to .env / defaults)
@@ -472,12 +451,6 @@ pub struct Settings {
     pub api_key: String,
     #[serde(default)]
     pub api_base_url: String,
-    #[serde(default)]
-    pub abl_api_key: String,
-    #[serde(default)]
-    pub abl_api_base_url: String,
-    #[serde(default)]
-    pub abl_model: String,
 
     /// Composer sends on bare Enter; when off, Enter inserts a newline and
     /// only Ctrl+Enter sends.
@@ -595,16 +568,12 @@ impl std::fmt::Debug for Settings {
             .field("model", &self.model)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("temperature", &self.temperature)
-            .field("abliterated", &self.abliterated)
             .field("provider_mode", &self.provider_mode)
             .field("local_runtime", &self.local_runtime)
             .field("local_model", &self.local_model)
             .field("chatgpt_auth", &self.chatgpt_auth)
             .field("api_key", &redact_secret(&self.api_key))
             .field("api_base_url", &self.api_base_url)
-            .field("abl_api_key", &redact_secret(&self.abl_api_key))
-            .field("abl_api_base_url", &self.abl_api_base_url)
-            .field("abl_model", &self.abl_model)
             .field("composer", &self.composer)
             .field("motion", &self.motion)
             .field("language", &self.language)
@@ -636,21 +605,17 @@ impl Default for Settings {
             chat_start_suggestions: true,
             personalized_starters: true,
             starter_topics: Vec::new(),
+            project_roots: Default::default(),
             recent_workspace_chats: Vec::new(),
-            abliterated: false,
             provider_mode: None,
             local_runtime: Default::default(),
             local_model: String::new(),
             chatgpt_host_id: String::new(),
             chatgpt_auth: crate::chatgpt_auth::ChatGptAuth::default(),
             api_origin: None,
-            abl_origin: None,
             secrets_unavailable: false,
             api_key: String::new(),
             api_base_url: String::new(),
-            abl_api_key: String::new(),
-            abl_api_base_url: String::new(),
-            abl_model: String::new(),
             send_on_enter: true,
             composer: ComposerSettings::default(),
             motion: MotionMode::Full,
@@ -883,12 +848,11 @@ mod motion_settings_tests {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct ProviderModel {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u64>,
+    pub metadata: crate::catalog::Metadata,
+    pub is_default: bool,
 }
 
 #[derive(Clone)]
@@ -900,9 +864,6 @@ pub struct EnvConfig {
     pub request_timeout_ms: u64,
     pub stream_include_usage: bool,
     pub default_system_prompt: String,
-    pub abl_api_key: String,
-    pub abl_api_base_url: String,
-    pub abl_model: String,
     pub subq_api_key: String,
     pub subq_api_base_url: String,
     pub subq_model: String,
@@ -962,9 +923,6 @@ impl std::fmt::Debug for EnvConfig {
             .field("default_reasoning_effort", &self.default_reasoning_effort)
             .field("request_timeout_ms", &self.request_timeout_ms)
             .field("stream_include_usage", &self.stream_include_usage)
-            .field("abl_api_key", &redact_secret(&self.abl_api_key))
-            .field("abl_api_base_url", &self.abl_api_base_url)
-            .field("abl_model", &self.abl_model)
             .field("subq_api_key", &redact_secret(&self.subq_api_key))
             .field("subq_api_base_url", &self.subq_api_base_url)
             .field("subq_model", &self.subq_model)
@@ -1047,10 +1005,7 @@ impl EnvConfig {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string()),
-            default_model: var("MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            default_model: var("MODEL").unwrap_or_default(),
             default_reasoning_effort: var("REASONING_EFFORT")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -1072,15 +1027,6 @@ impl EnvConfig {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
-            abl_api_key: var("ABL_API_KEY").unwrap_or_default(),
-            abl_api_base_url: var("ABL_API_BASE_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_ABL_API_BASE_URL.to_string()),
-            abl_model: var("ABL_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_ABL_MODEL.to_string()),
             subq_api_key: var("SUBQ_API_KEY").unwrap_or_default(),
             subq_api_base_url: var("SUBQ_API_BASE_URL")
                 .ok()
@@ -1197,32 +1143,6 @@ impl EnvConfig {
         }
     }
 
-    pub fn effective_abl_key<'a>(&'a self, settings: &'a Settings) -> &'a str {
-        bound_key(
-            self.effective_abl_base_url(settings),
-            &settings.abl_api_key,
-            settings.abl_origin.as_deref(),
-            &self.abl_api_key,
-            &self.abl_api_base_url,
-        )
-    }
-
-    pub fn effective_abl_base_url<'a>(&'a self, settings: &'a Settings) -> &'a str {
-        if !settings.abl_api_base_url.trim().is_empty() {
-            settings.abl_api_base_url.trim()
-        } else {
-            self.abl_api_base_url.trim()
-        }
-    }
-
-    pub fn effective_abl_model<'a>(&'a self, settings: &'a Settings) -> &'a str {
-        if !settings.abl_model.trim().is_empty() {
-            settings.abl_model.trim()
-        } else {
-            self.abl_model.trim()
-        }
-    }
-
     pub fn effective_subq_key(&self) -> &str {
         self.subq_api_key.trim()
     }
@@ -1237,11 +1157,6 @@ impl EnvConfig {
 
     pub fn subq_enabled(&self) -> bool {
         !self.effective_subq_key().is_empty()
-    }
-
-    pub fn abliterated_enabled(&self, settings: &Settings) -> bool {
-        settings.effective_provider_mode(self) != ProviderMode::Local
-            && !self.effective_abl_key(settings).is_empty()
     }
 }
 
@@ -1563,13 +1478,11 @@ mod settings_validation_tests {
             local_runtime: crate::local::Runtime::LlamaCpp,
             local_model: "qwen3:8b".into(),
             api_key: "sk-super-secret".into(),
-            abl_api_key: "sk-abl-secret".into(),
             ..Default::default()
         };
         let dbg = format!("{settings:?}");
         assert!(dbg.contains("local_runtime: LlamaCpp"), "{dbg}");
         assert!(dbg.contains("local_model: \"qwen3:8b\""), "{dbg}");
         assert!(!dbg.contains("sk-super-secret"), "{dbg}");
-        assert!(!dbg.contains("sk-abl-secret"), "{dbg}");
     }
 }

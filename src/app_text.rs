@@ -1,6 +1,6 @@
 //! English copy and its stable DevTerms message keys.
 
-use crate::models::{AgentPhase, ResponseSuggestion, SuggestionKind};
+use crate::models::AgentPhase;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fmt};
 
@@ -45,14 +45,6 @@ macro_rules! labels {
             $(pub fn $name(self) -> &'static str { term!(self, $key, $english) })*
         }
     };
-}
-
-#[derive(Debug, Clone)]
-pub struct FormattedResponseSuggestion {
-    pub title: String,
-    pub description: String,
-    pub primary_label: String,
-    pub once_label: String,
 }
 
 labels! {
@@ -139,10 +131,14 @@ labels! {
     status_stopped => "status.stopped", "Stopped";
     status_generating => "status.generating", "Generating…";
     provider_key_missing => "provider.key_missing", "Set the provider API key in Settings or in .env.";
+    provider_model_missing => "provider.model_missing", "No chat model available. Refresh Models in Settings or set MODEL in .env.";
+    model_output_limit => "model.output_limit", "Max output";
+    model_rates => "model.rates", "USD per 1M tokens (input / output)";
+    model_no_selection => "model.no_selection", "No model selected";
     chatgpt_sign_in_required => "chatgpt.sign_in_required", "Sign in with ChatGPT or switch to an API key in Settings → Providers.";
     chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT plan usage limit reached. Try again later, adjust your app limit in ChatGPT settings, or switch to an API key.";
     chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for plan sharing, or permission was revoked. Re-sign in or switch to an API key in Settings → Providers.";
-    chatgpt_mode => "provider.mode.chatgpt", "ChatGPT";
+    chatgpt_mode => "provider.mode.chatgpt", "ChatGPT plan";
     local_mode => "provider.mode.local", "Local";
     local_description => "provider.local.description", "Use models on this computer without an API key.";
     local_checking => "provider.local.checking", "Looking for local models…";
@@ -256,6 +252,7 @@ labels! {
     settings_tab_harness => "tab.harness", "Permissions & Tools";
     settings_tab_providers => "tab.providers", "Providers";
     settings_tab_usage => "tab.usage", "Usage";
+    settings_tab_performance => "tab.performance", "Performance & Metrics";
     settings_tab_data => "tab.data", "Data & Reset";
     settings_reset_confirm => "settings.reset_confirm", "Confirm reset";
     settings_reset_cancel => "settings.reset_cancel", "Cancel";
@@ -270,7 +267,6 @@ labels! {
     empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
     message_placeholder => "composer.placeholder", "Message Utter…";
     deep_think => "deep.think", "Deep Think";
-    abliterated => "abliterated", "Abliterated";
     attach_tooltip => "attach.tooltip", "Attach PDF, EPUB, DOCX, PPTX, images, Markdown, or text";
     commands_tooltip => "commands.tooltip", "Slash commands & skills (/)";
     editing_banner => "editing.banner", "Editing message — sending will replace it and later replies.";
@@ -287,8 +283,6 @@ labels! {
     work_reasoning => "work.reasoning", "Model reasoning";
     done_thinking => "thinking.done", "Done thinking";
     no_response => "no.response", "No response received from the model.";
-    dismiss => "dismiss", "Dismiss";
-    abliterated_eyebrow => "abliterated.eyebrow", "Abliterated model";
     slash_menu_title => "slash.menu_title", "Commands & Skills";
     slash_kind_skill => "slash.kind_skill", "Skill";
     slash_kind_action => "slash.kind_action", "Action";
@@ -443,9 +437,6 @@ labels! {
     note_safety_backup_failed => "note.safety_backup_failed", "(safety backup failed; restore proceeded without one)";
     label_api_key => "label.api_key", "API Key";
     label_api_base_url => "label.api_base_url", "API Base URL";
-    label_abl_key => "label.abl_key", "Abliterated API Key";
-    label_abl_base_url => "label.abl_base_url", "Abliterated Base URL";
-    label_abl_model => "label.abl_model", "Abliterated Model";
     label_web_search_backend => "label.web_search_backend", "Web Search Backend";
     web_search_auto => "web.search.auto", "Auto";
     label_searxng_url => "label.searxng_url", "SearXNG Endpoint (optional)";
@@ -456,7 +447,6 @@ labels! {
     find_placeholder => "find.placeholder", "Find in conversation…";
     rename_placeholder => "chat.rename.placeholder", "Chat title…";
     api_key_placeholder => "api.key_placeholder", "sk-… (or set API_KEY in .env)";
-    abl_key_placeholder => "abl.key_placeholder", "Abliterated API key (optional)";
     root_label => "root.label", "(root)";
     settings_motion => "settings.motion", "Motion";
     motion_full => "motion.full", "Full";
@@ -478,10 +468,22 @@ labels! {
     settings_sub_appearance => "settings.sub.appearance", "Personalize Utter’s palette, surface contrast edges, and motion intensity.";
     settings_sub_shortcuts => "settings.sub.shortcuts", "Navigate tabs, search conversations, and drive the composer from your keyboard.";
     settings_sub_model => "settings.sub.model", "Choose your default model, reasoning depth, temperature, and system instructions.";
-    settings_sub_providers => "settings.sub.providers", "Choose ChatGPT, a local model, or an API provider and configure web search.";
+    settings_sub_providers => "settings.sub.providers", "Choose how Utter connects to models and configure web search.";
     settings_sub_harness => "settings.sub.harness", "Manage local agent tools, trusted folders, execution limits, permission rules, and MCP servers.";
     settings_sub_usage => "settings.sub.usage", "Monitor workspace token activity, estimated spend, and provider quota windows.";
+    settings_sub_performance => "settings.sub.performance", "Live resource usage for the Utter process.";
     settings_sub_data => "settings.sub.data", "Back up conversations, import archives, or restore settings to defaults.";
+    performance_cpu => "performance.cpu", "CPU usage";
+    performance_cpu_desc => "performance.cpu.desc", "Share of total logical CPU capacity";
+    performance_ram => "performance.ram", "RAM";
+    performance_ram_desc => "performance.ram.desc", "Resident memory, including shared pages";
+    performance_gpu => "performance.gpu", "GPU usage";
+    performance_gpu_desc => "performance.gpu.desc", "Utter’s busiest engine across all GPUs";
+    performance_gpu_dedicated => "performance.gpu.dedicated", "Dedicated GPU memory";
+    performance_gpu_shared => "performance.gpu.shared", "Shared GPU memory";
+    performance_sampling => "performance.sampling", "Sampling…";
+    performance_unavailable => "performance.unavailable", "Unavailable";
+    performance_scope => "performance.scope", "Updates about once a second while this tab is visible. Excludes shell tools and model servers running in other processes or on other machines.";
     settings_group_interface => "settings.group.interface", "Interface";
     settings_group_input => "settings.group.input", "Input Box";
     settings_group_application => "settings.group.application", "Application";
@@ -489,8 +491,7 @@ labels! {
     settings_group_palette => "settings.group.palette", "Theme Palette";
     settings_group_default_model => "settings.group.default_model", "Default Model";
     settings_group_generation => "settings.group.generation", "Generation & Reasoning";
-    settings_group_primary_provider => "settings.group.primary_provider", "Primary Connection";
-    settings_group_abliterated => "settings.group.abliterated", "Abliterated Provider";
+    settings_group_primary_provider => "settings.group.primary_provider", "Model Connection";
     settings_group_web_search => "settings.group.web_search", "Web Search";
     settings_group_limits => "settings.group.limits", "Execution Limits";
     settings_group_conversations => "settings.group.conversations", "Conversations";
@@ -543,7 +544,6 @@ labels! {
     settings_contrast_desc => "settings.contrast.desc", "Strengthen borders, dividers, control separation, and secondary text contrast.";
     settings_reasoning_desc => "settings.reasoning.desc", "Controls how deeply reasoning models think before replying.";
     settings_temperature_desc => "settings.temperature.desc", "Higher values increase variety. Double-click the slider to reset to 0.7.";
-    settings_abliterated_desc => "settings.abliterated.desc", "Route completions through the configured abliterated model.";
     settings_session_override_reset => "settings.session_override.reset", "Clear override";
     provider_chatgpt_desc => "provider.chatgpt.desc", "Use your ChatGPT Plus or Pro plan directly with browser sign-in.";
     provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, or a compatible endpoint.";
@@ -611,17 +611,25 @@ labels! {
     sidebar_section_pinned => "sidebar.section.pinned", "Pinned";
     sidebar_section_chats => "sidebar.section.chats", "Chats";
     sidebar_all_chats => "sidebar.filter.all", "All";
-    sidebar_new_folder => "sidebar.new_folder", "New folder";
-    sidebar_new_folder_placeholder => "sidebar.new_folder.placeholder", "Folder name…";
-    sidebar_remove_from_folder => "sidebar.remove_from_folder", "Remove from folder";
-    sidebar_delete_folder => "sidebar.delete_folder", "Delete folder";
+    sidebar_new_folder => "sidebar.new_project", "New project";
+    sidebar_new_folder_placeholder => "sidebar.new_project.placeholder", "Project name…";
+    sidebar_remove_from_folder => "sidebar.remove_from_project", "Remove from project";
+    sidebar_delete_folder => "sidebar.remove_project", "Remove project and keep chats";
+    sidebar_project_hint => "sidebar.project_hint", "Choose a folder for project chats";
+    sidebar_project_access => "sidebar.project_access", "With Agent Harness enabled, chats in this project can read and change files, run commands and send project instructions to the provider. Your approval rules apply.";
+    sidebar_project_disabled => "sidebar.project_disabled", "Agent Harness is off. Enable it in Settings to use project files and instructions.";
+    sidebar_project_trust => "sidebar.project_trust", "Trust folder";
+    sidebar_project_invalid => "sidebar.project_invalid", "Choose an accessible folder.";
+    sidebar_project_name_taken => "sidebar.project_name_taken", "Choose a unique project name.";
+    sidebar_project_busy => "sidebar.project_busy", "Stop the active reply before changing its project.";
     sidebar_edit_tags => "sidebar.edit_tags", "Edit tags…";
     sidebar_tags_placeholder => "sidebar.tags.placeholder", "rust, design, urgent…";
     sidebar_tags_hint => "sidebar.tags.hint", "Separate tags with commas. Click a tag below to toggle it.";
-    sidebar_move_to_folder => "sidebar.move_to_folder", "Folder";
+    sidebar_move_to_folder => "sidebar.move_to_project", "Project";
     sidebar_search_books_on => "sidebar.search_books.on", "Searching inside /book documents (click to turn off)";
     sidebar_search_books_off => "sidebar.search_books.off", "Also search inside /book document bodies";
     sidebar_empty_filter => "sidebar.empty_filter", "No conversations in this filter.";
+    sidebar_empty_project => "sidebar.empty_project", "No chats in this project yet.";
     save => "action.save", "Save";
 }
 
@@ -690,7 +698,7 @@ impl Language {
         phrase!(
             self,
             "toast.folder_created",
-            "Created folder “{name}”.",
+            "Created project “{name}”.",
             name
         )
     }
@@ -699,7 +707,7 @@ impl Language {
         phrase!(
             self,
             "toast.folder_deleted",
-            "Removed folder “{name}”. Chats were kept in Recent.",
+            "Removed project “{name}”. Chats and files were kept.",
             name
         )
     }
@@ -1238,27 +1246,6 @@ impl Language {
         }
     }
 
-    pub fn format_response_suggestion(
-        self,
-        suggestion: &ResponseSuggestion,
-        abliterated_model: Option<&str>,
-    ) -> FormattedResponseSuggestion {
-        match suggestion.kind {
-            SuggestionKind::Abliterated => {
-                let model = abliterated_model.map(str::trim).filter(|s| !s.is_empty());
-                FormattedResponseSuggestion {
-                title: term!(self, "suggestion.abliterated.title", "Try the abliterated model?").into(),
-                description: match model {
-                    Some(model) => phrase!(self, "suggestion.abliterated.model", "This response looks like a standard refusal. Switch to {model} and retry your prompt.", model),
-                    None => term!(self, "suggestion.abliterated.description", "This response looks like a standard refusal. Switch to Abliterated mode and retry your prompt.").into(),
-                },
-                primary_label: term!(self, "suggestion.abliterated.switch", "Switch to Abliterated & Retry").into(),
-                once_label: term!(self, "suggestion.abliterated.once", "Try once").into(),
-            }
-            }
-        }
-    }
-
     pub fn book_banner_status(self, title: &str, pages: usize, full_context: bool) -> String {
         if full_context {
             phrase!(
@@ -1365,7 +1352,7 @@ impl Language {
             ),
             3 => (
                 term!(self, "intro.provider.chip", "Provider"),
-                term!(self, "intro.provider.title", "Connect your model"),
+                term!(self, "intro.provider.title", "Providers"),
                 term!(
                     self,
                     "intro.provider.body",
@@ -1384,7 +1371,7 @@ impl Language {
         }
     }
 
-    pub fn intro_tools(self) -> [(&'static str, &'static str, &'static str); 6] {
+    pub fn intro_tools(self) -> [(&'static str, &'static str, &'static str); 5] {
         [
             (
                 "icons/atom.svg",
@@ -1406,11 +1393,6 @@ impl Language {
                 "icons/paperclip.svg",
                 term!(self, "intro.tool.attach", "Attach files"),
                 term!(self, "intro.tool.attach.detail", "Drop anywhere"),
-            ),
-            (
-                "icons/bolt.svg",
-                self.abliterated(),
-                term!(self, "intro.tool.abliterated.detail", "Uncensored Agent"),
             ),
         ]
     }
@@ -1730,7 +1712,11 @@ impl Language {
     }
 
     pub fn server_default(self, model: &str) -> String {
-        phrase!(self, "server.default", "{model} (server default)", model)
+        if model.is_empty() {
+            self.model_no_selection().into()
+        } else {
+            phrase!(self, "server.default", "{model} (automatic)", model)
+        }
     }
 
     pub fn book_index_meta(self, pages: usize, chars: usize) -> String {
@@ -1943,6 +1929,7 @@ pub enum Notice {
     ConnectionTimeout,
     ProviderRequestFailed,
     ProviderKeyMissing,
+    ProviderModelMissing,
     ChatGptSignInRequired,
     ChatGptPlanLimit,
     ChatGptNotEligible,
@@ -1971,6 +1958,7 @@ impl Notice {
             Self::ConnectionTimeout => language.connection_timeout(),
             Self::ProviderRequestFailed => language.provider_request_failed(),
             Self::ProviderKeyMissing => language.provider_key_missing(),
+            Self::ProviderModelMissing => language.provider_model_missing(),
             Self::ChatGptSignInRequired => language.chatgpt_sign_in_required(),
             Self::ChatGptPlanLimit => language.chatgpt_plan_limit(),
             Self::ChatGptNotEligible => language.chatgpt_not_eligible(),

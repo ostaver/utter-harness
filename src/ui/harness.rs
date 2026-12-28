@@ -25,6 +25,16 @@ use uuid::Uuid;
 const APPROVAL_TIMEOUT_S: f32 = 45.0;
 
 impl UtterApp {
+    pub(super) fn chat_permissions(
+        &self,
+        chat_id: Option<&str>,
+    ) -> std::borrow::Cow<'_, PermissionEngine> {
+        match self.project_root(chat_id) {
+            Some(root) => std::borrow::Cow::Owned(self.permission_engine.for_project(root)),
+            None => std::borrow::Cow::Borrowed(&self.permission_engine),
+        }
+    }
+
     // ===== Settings sync =====
 
     /// Rebuilds the engine from `Settings` while preserving session grants.
@@ -265,11 +275,10 @@ impl UtterApp {
             self.show_toast(self.settings.language.restore_busy(), None, cx);
             return;
         };
-        let roots = self.permission_engine.roots().to_vec();
-        let rules = self.permission_engine.all_rules().cloned().collect();
+        let chat_id = self.pending_restore.as_ref().unwrap().chat_id();
+        let engine = self.chat_permissions(Some(chat_id)).into_owned();
         let worker = self.rt.spawn_blocking(move || {
             let _guard = guard;
-            let engine = PermissionEngine::new(roots, rules);
             restore_backup_file(&engine, &target, &backup, expected, consent)
         });
         cx.notify();
@@ -680,6 +689,7 @@ impl UtterApp {
                             if !this.is_current(&chat_id, &cancel) {
                                 return None;
                             }
+                            let engine = this.chat_permissions(Some(&chat_id));
                             let mut ready: Vec<(String, String, Value)> =
                                 Vec::with_capacity(parsed_batch.len());
                             for (c, raw) in calls[idx..par_end].iter().zip(parsed_batch.iter()) {
@@ -689,18 +699,15 @@ impl UtterApp {
                                     return Some(Err(()));
                                 }
                                 let mut canonical = raw.clone();
-                                if !this.permission_engine.canonicalize_args(&c.name, &mut canonical)
-                                    || !this
-                                        .permission_engine
-                                        .has_required_primary_arg(&c.name, &canonical)
-                                    || this.permission_engine.decide(&c.name, &canonical)
-                                        != Decision::Allow
+                                if !engine.canonicalize_args(&c.name, &mut canonical)
+                                    || !engine.has_required_primary_arg(&c.name, &canonical)
+                                    || engine.decide(&c.name, &canonical) != Decision::Allow
                                 {
                                     return Some(Err(()));
                                 }
                                 ready.push((c.id.clone(), c.name.clone(), canonical));
                             }
-                            let roots = this.permission_engine.roots().to_vec();
+                            let roots = engine.roots().to_vec();
                             let web_cfg = this.env.build_web_runtime_config(&this.settings);
                             let mut jobs: Vec<(String, String, Value)> =
                                 Vec::with_capacity(ready.len());
@@ -723,7 +730,6 @@ impl UtterApp {
                                         usage: None,
                                         tokens_per_second: None,
                                         attachments: Vec::new(),
-                                        suggestion: None,
                                         tool_calls: None,
                                         tool_call_id: Some(call_id),
                                         tool_info: Some(ToolInfo {
@@ -884,26 +890,27 @@ impl UtterApp {
                 // Decide + canonicalize under one update, then summarize canonical args.
                 let prep = this.update(cx, |this, cx| {
                     let mut args = parsed.clone();
+                    let engine = this.chat_permissions(Some(&chat_id));
                     let capability_enabled = this.tool_enabled_by_settings(&call.name);
                     let in_root = if !tool_exists || json_invalid || !capability_enabled {
                         false
                     } else {
-                        this.permission_engine.canonicalize_args(&call.name, &mut args)
+                        engine.canonicalize_args(&call.name, &mut args)
                     };
                     let has_primary = tool_exists
                         && !json_invalid
                         && capability_enabled
                         && in_root
-                        && this.permission_engine.has_required_primary_arg(&call.name, &args);
+                        && engine.has_required_primary_arg(&call.name, &args);
                     let decision = if !tool_exists || json_invalid || !capability_enabled || !in_root {
                         Decision::Deny
                     } else {
-                        this.permission_engine.decide(&call.name, &args)
+                        engine.decide(&call.name, &args)
                     };
                     let can_allow_session = decision == Decision::Ask
-                        && this.permission_engine.can_grant(&call.name, &args, Scope::Session);
+                        && engine.can_grant(&call.name, &args, Scope::Session);
                     let can_allow_always = decision == Decision::Ask
-                        && this.permission_engine.can_grant(&call.name, &args, Scope::Always);
+                        && engine.can_grant(&call.name, &args, Scope::Always);
                     let deny_reason = if !tool_exists {
                         Some(format!("unknown tool: {}", call.name))
                     } else if !capability_enabled {
@@ -928,7 +935,7 @@ impl UtterApp {
                         None
                     };
                     let card_summary = summarize_args(&call.name, &args);
-                    let engine_roots = this.permission_engine.roots().to_vec();
+                    let engine_roots = engine.roots().to_vec();
                     let lang = this.settings.language;
 
                     // Append the running card.
@@ -949,7 +956,6 @@ impl UtterApp {
                             usage: None,
                             tokens_per_second: None,
                             attachments: Vec::new(),
-                            suggestion: None,
                             tool_calls: None,
                             tool_call_id: Some(call.id.clone()),
                             tool_info: Some(ToolInfo {
@@ -1100,15 +1106,16 @@ impl UtterApp {
                         // decision have been revalidated after the modal closes.
                         let revalidated_args = this
                             .update(cx, |this, _| {
-                                let mut fresh = args.clone();
-                                let roots = this.permission_engine.roots().to_vec();
+                                let mut fresh = parsed;
+                                let engine = this.chat_permissions(Some(&chat_id));
                                 let web_cfg = this.env.build_web_runtime_config(&this.settings);
                                 let unchanged = this.tool_enabled_by_settings(&call.name)
                                     && this.is_current(&chat_id, &cancel)
                                     && !cancel.load(Ordering::Relaxed)
-                                    && this.permission_engine.canonicalize_args(&call.name, &mut fresh)
+                                    && engine.roots() == engine_roots.as_slice()
+                                    && engine.canonicalize_args(&call.name, &mut fresh)
                                     && fresh == args
-                                    && this.permission_engine.decide(&call.name, &fresh) == decision;
+                                    && engine.decide(&call.name, &fresh) == decision;
                                 let scope = match outcome {
                                     ApprovalOutcome::AllowSession => Some(Scope::Session),
                                     ApprovalOutcome::AllowAlways => Some(Scope::Always),
@@ -1116,17 +1123,25 @@ impl UtterApp {
                                 };
                                 if unchanged && decision == Decision::Ask
                                     && let Some(scope) = scope
-                                    && this.permission_engine.grant(&call.name, &args, scope).is_some()
-                                    && scope == Scope::Always
                                 {
-                                    this.sync_harness_settings_from_engine();
+                                    let granted = match engine {
+                                        std::borrow::Cow::Borrowed(_) => this.permission_engine
+                                            .grant(&call.name, &fresh, scope).is_some(),
+                                        std::borrow::Cow::Owned(project) => project
+                                            .grant_rule(&call.name, &fresh, scope)
+                                            .map(|rule| this.permission_engine.record_grant(rule, scope))
+                                            .is_some(),
+                                    };
+                                    if granted && scope == Scope::Always {
+                                        this.sync_harness_settings_from_engine();
+                                    }
                                 }
-                                (unchanged, fresh, roots, web_cfg)
+                                (unchanged, fresh, engine_roots, web_cfg)
                             })
-                            .unwrap_or((
+                            .unwrap_or_else(|_| (
                                 false,
                                 args.clone(),
-                                engine_roots.clone(),
+                                Vec::new(),
                                 crate::harness::web::WebRuntimeConfig::default(),
                             ));
                         if !revalidated_args.0 {
@@ -2979,7 +2994,6 @@ pub(super) fn append_cancelled_tool_results(
             usage: None,
             tokens_per_second: None,
             attachments: Vec::new(),
-            suggestion: None,
             tool_calls: None,
             // Keep the original ID byte-for-byte for UI card pairing; the
             // trimmed form is used only for dedupe and wire normalization.
