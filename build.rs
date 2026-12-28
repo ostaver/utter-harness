@@ -6,6 +6,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // winresource copies the package version into FileVersion/ProductVersion.
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=UTTER_OFFICIAL_BUILD");
+    if std::env::var("UTTER_OFFICIAL_BUILD").as_deref() == Ok("1")
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        println!("cargo:rustc-env=UTTER_OFFICIAL_BUILD=1");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/system/icon.ico");

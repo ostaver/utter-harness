@@ -63,6 +63,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal
 
       - name: Build release binary
+        env:
+          UTTER_OFFICIAL_BUILD: "1"
         run: cargo +stable build --release --locked
 
       - name: Package .zip and checksums
@@ -118,6 +120,7 @@ jobs:
       - name: Build universal release binaries
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
+          UTTER_OFFICIAL_BUILD: "1"
         run: |
           cargo +stable build --release --locked --target aarch64-apple-darwin
           cargo +stable build --release --locked --target x86_64-apple-darwin
@@ -173,6 +176,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal
 
       - name: Build release binary
+        env:
+          UTTER_OFFICIAL_BUILD: "1"
         run: cargo +stable build --release --locked
 
       - name: Package .tar.gz and checksums

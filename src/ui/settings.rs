@@ -9,7 +9,7 @@ use crate::theme::{
     mix_shadows, radius, reveal, scale_shadows, spacing, typography, with_alpha,
 };
 use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack};
-use crate::ui::app::UtterApp;
+use crate::ui::app::{UpdateState, UtterApp};
 use crate::ui::icons::Icon;
 use crate::ui::text_input::TextInput;
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
@@ -826,8 +826,8 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             id: "version",
             tab: SettingsTab::General,
             title: text.settings_app_version(),
-            description: text.settings_shortcut_desc(),
-            keywords: "version about build release utter harness",
+            description: text.settings_updates_desc(),
+            keywords: "version update updates upgrade check latest release about build utter harness",
         },
         SettingsSearchEntry {
             id: "theme",
@@ -1663,7 +1663,11 @@ impl UtterApp {
             || ui.provider_body_opened_at.is_some()
             || ui.usage_bars_opened_at.is_some()
             || !ui.value_pulses.is_empty()
-            || (self.usage_checking && ui.active_tab == SettingsTab::Usage);
+            || (self.usage_checking && ui.active_tab == SettingsTab::Usage)
+            || (matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Verifying | UpdateState::Installing
+            ) && ui.active_tab == SettingsTab::General);
 
         running || tracks_running
     }
@@ -3666,31 +3670,431 @@ impl UtterApp {
                 settings_section_group(
                     theme,
                     text.settings_group_application(),
-                    vec![
-                        settings_row_layout(
-                            theme,
-                            text.settings_shortcut_label(),
-                            Some(text.settings_shortcut_desc().into()),
-                            shortcut_cap(text.settings_shortcut_hint(), theme).into_any_element(),
-                        )
-                        .into_any_element(),
-                        settings_row_layout(
-                            theme,
-                            text.settings_app_version(),
-                            None,
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::MD)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted)
-                                .child(APP_VERSION)
-                                .into_any_element(),
-                        )
-                        .into_any_element(),
-                    ],
+                    self.render_settings_application_rows(theme, cx),
                 ),
             ))
             .into_any_element()
+    }
+
+    fn render_settings_application_rows(
+        &mut self,
+        theme: UtterTheme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let text = self.settings.language;
+        let motion = self.settings.motion;
+        let update_state = self.update_state.clone();
+
+        let hp_check = self.hover_p("set:update-check", HOVER_CONTROL, cx);
+        let hp_cancel = self.hover_p("set:update-cancel", HOVER_CONTROL, cx);
+        let hp_install = self.hover_p("set:update-install", HOVER_CONTROL, cx);
+        let hp_notes = self.hover_p("set:update-notes", HOVER_CONTROL, cx);
+        let hp_releases = self.hover_p("set:update-open-releases", HOVER_CONTROL, cx);
+
+        let pulse_alpha = if motion.animated() {
+            0.55 + 0.35
+                * (self.decor_clock.now_s(Instant::now()) * PI * 1.4)
+                    .sin()
+                    .abs()
+        } else {
+            0.78
+        };
+
+        let (status_desc, status_is_error): (SharedString, bool) = match &update_state {
+            UpdateState::Idle | UpdateState::Available { .. } => {
+                (text.settings_updates_desc().into(), false)
+            }
+            UpdateState::Checking => (text.update_checking().into(), false),
+            UpdateState::UpToDate => (text.update_up_to_date().into(), false),
+            UpdateState::Downloading {
+                downloaded, total, ..
+            } => {
+                let label = match total.filter(|&t| t > 0) {
+                    Some(t) => {
+                        let pct = ((*downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u8;
+                        text.update_downloading_pct(pct)
+                    }
+                    None => {
+                        let mb = format!("{:.1}", *downloaded as f64 / (1024.0 * 1024.0));
+                        text.update_downloading_mb(&mb)
+                    }
+                };
+                (label.into(), false)
+            }
+            UpdateState::Verifying => (text.update_verifying().into(), false),
+            UpdateState::Installing => (text.update_installing().into(), false),
+            UpdateState::Error { message, .. } => (message.clone().into(), true),
+        };
+
+        let right_action: AnyElement = match &update_state {
+            UpdateState::Checking => div()
+                .px_3()
+                .py_1p5()
+                .rounded(radius::MD)
+                .border(px(theme.border_width()))
+                .border_color(theme.hairline())
+                .bg(theme.control_track_bg())
+                .text_size(typography::SM)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(with_alpha(theme.muted, pulse_alpha))
+                .whitespace_nowrap()
+                .child(text.update_checking())
+                .into_any_element(),
+            UpdateState::Downloading { .. } => settings_action_btn(
+                "set:update-cancel",
+                text.cancel(),
+                hp_cancel,
+                false,
+                theme,
+                cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("set:update-cancel", *hovered, cx)
+                }),
+                cx.listener(|this, _, _, cx| {
+                    if !this.settings_open {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.cancel_app_update(cx);
+                }),
+            )
+            .into_any_element(),
+            UpdateState::Verifying | UpdateState::Installing => {
+                let label = if matches!(update_state, UpdateState::Verifying) {
+                    text.update_verifying()
+                } else {
+                    text.update_installing()
+                };
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(radius::MD)
+                    .border(px(theme.border_width()))
+                    .border_color(theme.hairline())
+                    .bg(theme.control_track_bg())
+                    .text_size(typography::SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(with_alpha(theme.accent_ink, pulse_alpha))
+                    .whitespace_nowrap()
+                    .child(label)
+                    .into_any_element()
+            }
+            UpdateState::Idle
+            | UpdateState::UpToDate
+            | UpdateState::Available { .. }
+            | UpdateState::Error { .. } => settings_action_btn(
+                "set:update-check",
+                text.update_check_btn(),
+                hp_check,
+                false,
+                theme,
+                cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("set:update-check", *hovered, cx)
+                }),
+                cx.listener(|this, _, _, cx| {
+                    if !this.settings_open {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.pending_settings_focus = true;
+                    this.check_for_app_updates(cx);
+                }),
+            )
+            .into_any_element(),
+        };
+
+        let version_row = div()
+            .px_4()
+            .py_2p5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(typography::MD)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .child(text.settings_app_version()),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(radius::XS)
+                                    .border(px(theme.border_width()))
+                                    .border_color(theme.hairline())
+                                    .bg(theme.control_track_bg())
+                                    .font_family(FONT_MONO)
+                                    .text_size(typography::CAPTION)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted)
+                                    .child(format!("v{APP_VERSION}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(typography::SM)
+                            .line_height(typography::LEADING_SNUG)
+                            .text_color(if status_is_error {
+                                theme.danger
+                            } else {
+                                theme.muted
+                            })
+                            .child(status_desc),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(right_action))
+            .into_any_element();
+
+        let mut rows: Vec<AnyElement> = vec![
+            settings_row_layout(
+                theme,
+                text.settings_shortcut_label(),
+                Some(text.settings_shortcut_desc().into()),
+                shortcut_cap(text.settings_shortcut_hint(), theme).into_any_element(),
+            )
+            .into_any_element(),
+            version_row,
+        ];
+
+        match &update_state {
+            UpdateState::Available {
+                release,
+                install_support,
+            }
+            | UpdateState::Error {
+                release: Some((release, install_support)),
+                ..
+            } => {
+                let can_auto_install = matches!(
+                    install_support,
+                    crate::updater::InstallSupport::Supported(_)
+                ) && release.assets.is_some();
+
+                let detail_text: SharedString = if can_auto_install {
+                    if let Some(excerpt) = &release.notes_excerpt {
+                        excerpt.clone().into()
+                    } else if let Some(assets) = &release.assets
+                        && assets.archive_size > 0
+                    {
+                        format!(
+                            "{} · {:.1} MB",
+                            release.tag_name,
+                            assets.archive_size as f64 / (1024.0 * 1024.0)
+                        )
+                        .into()
+                    } else {
+                        release.tag_name.clone().into()
+                    }
+                } else {
+                    match install_support {
+                        crate::updater::InstallSupport::DevBuild => {
+                            text.update_dev_build_hint().into()
+                        }
+                        crate::updater::InstallSupport::ReadOnly => {
+                            text.update_read_only_hint().into()
+                        }
+                        _ => text.update_no_asset_hint().into(),
+                    }
+                };
+
+                let release_url = release.html_url.clone();
+                let actions = if can_auto_install {
+                    let notes_url = release_url.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(settings_action_btn(
+                            "set:update-notes",
+                            text.update_release_notes(),
+                            hp_notes,
+                            false,
+                            theme,
+                            cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("set:update-notes", *hovered, cx)
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.settings_open {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                crate::theme::open_external_url(&notes_url, cx);
+                            }),
+                        ))
+                        .child(settings_action_btn(
+                            "set:update-install",
+                            text.update_install_btn(),
+                            hp_install,
+                            true,
+                            theme,
+                            cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("set:update-install", *hovered, cx)
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                if !this.settings_open {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.start_app_update_install(cx);
+                            }),
+                        ))
+                        .into_any_element()
+                } else {
+                    settings_action_btn(
+                        "set:update-install",
+                        text.update_download_manually(),
+                        hp_install,
+                        true,
+                        theme,
+                        cx.listener(|this, hovered: &bool, _, cx| {
+                            this.set_hover("set:update-install", *hovered, cx)
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.settings_open {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            crate::theme::open_external_url(&release_url, cx);
+                        }),
+                    )
+                    .into_any_element()
+                };
+
+                rows.push(
+                    settings_row_layout(
+                        theme,
+                        text.update_available_title(&release.version),
+                        Some(detail_text),
+                        actions,
+                    )
+                    .into_any_element(),
+                );
+            }
+            UpdateState::Downloading {
+                downloaded, total, ..
+            } => {
+                let fraction = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (*downloaded as f32 / t as f32).clamp(0.02, 1.0))
+                    .unwrap_or(0.35);
+                let readout = match total.filter(|&t| t > 0) {
+                    Some(t) => format!(
+                        "{:.1} MB / {:.1} MB",
+                        *downloaded as f64 / (1024.0 * 1024.0),
+                        t as f64 / (1024.0 * 1024.0)
+                    ),
+                    None => format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0)),
+                };
+                rows.push(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.hairline())
+                                .bg(theme.control_track_bg())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fraction))
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(typography::CAPTION)
+                                .text_color(theme.muted)
+                                .child(readout),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UpdateState::Verifying | UpdateState::Installing => {
+                rows.push(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.hairline())
+                                .bg(theme.control_track_bg())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w_full()
+                                        .rounded_full()
+                                        .bg(with_alpha(theme.accent, pulse_alpha)),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UpdateState::Error { release: None, .. } => {
+                rows.push(
+                    settings_row_layout(
+                        theme,
+                        text.update_open_releases(),
+                        Some(crate::updater::RELEASES_PAGE_URL.into()),
+                        settings_action_btn(
+                            "set:update-open-releases",
+                            text.update_open_releases(),
+                            hp_releases,
+                            false,
+                            theme,
+                            cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("set:update-open-releases", *hovered, cx)
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                if !this.settings_open {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                crate::theme::open_external_url(
+                                    crate::updater::RELEASES_PAGE_URL,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .into_any_element(),
+                    )
+                    .into_any_element(),
+                );
+            }
+            UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate => {}
+        }
+
+        rows
     }
 
     fn render_settings_appearance_pane(

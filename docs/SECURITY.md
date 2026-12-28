@@ -12,6 +12,8 @@ Use HTTPS for remote providers. [Settings keys](../src/models.rs) are bound to s
 
 [Goals](HARNESS.md#goals) can send additional requests without further prompts, including a planning request and separate reviews of the objective, criteria, recent answers, tool results and diff excerpts. A custom verifier uses the same provider endpoint. Goal state and evidence are saved in plaintext with the chat and included in JSON exports. Imports discard goal controls. Stop or pause before switching away if you do not want work to continue.
 
+**App updates** ([updater.rs](../src/updater.rs)) run only when you click **Check for updates** or **Update & restart** in **Settings → General**. Update requests never send provider keys or OAuth tokens, allow only HTTPS GitHub release hosts (`api.github.com`, `github.com`, `*.githubusercontent.com`, verified on every redirect hop), cap response sizes, and verify the downloaded archive against the release’s companion `*-SHA256SUMS.txt` before extracting or replacing the installed binary or macOS `.app` bundle. Replaced binaries relaunch only after state flushes complete and `profile.lock` is released.
+
 ## Treat content as untrusted
 
 - Documents, imported chats, model replies and tool output can contain misleading instructions. Review links and code. Attached images travel out-of-band in structured `ModelMessage.images` rather than in-band prompt tags, so text content cannot spoof or strip image payloads. Code-block [Preview](../src/ui/markdown.rs) opens temporary HTML or SVG files in the system handler, not a sandbox; they may run scripts or contact external sites. Conversation Markdown preview from the tab context menu escapes raw HTML, neutralizes unsafe link schemes, and adds a restrictive CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data:`). Launching **Reveal in file explorer** or **Open in terminal** from the tab context menu scrubs `STRIPPED_CHILD_ENV_VARS` from the child process environment.
@@ -43,6 +45,7 @@ Matching IDs keep the local conversation when it is newer or equal; conflicts re
 | `mcp.json` | Optional stdio MCP server configuration (`mcpServers`); server `env` values are redacted in `Debug` and excluded from chat exports and session context |
 | `.env` | Optional plaintext configuration |
 | `backups/` | Pre-import JSON snapshots and raw file contents from tool edits and overwrites |
+| `updates/` | Ephemeral staging folder used while verifying a downloaded release archive |
 | `profile.lock` | Exclusive OS lock held through `save_state_now`, `storage::shutdown_writer()` and bounds-writer join |
 
 Windows protects saved keys with user-scoped DPAPI. Unix writes plaintext credentials with mode `0600`. Keep keys out of new state files and debug output. Legacy state and recovery copies may contain plaintext keys.
