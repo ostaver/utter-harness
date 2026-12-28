@@ -4445,7 +4445,15 @@ impl UtterApp {
             .find(|(val, _)| *val == self.settings.model)
             .map(|(_, lbl)| lbl.clone())
             .unwrap_or_else(|| {
-                if self.settings.model.is_empty() {
+                if local {
+                    self.local_status().map(str::to_string).unwrap_or_else(|| {
+                        if self.settings.model.is_empty() {
+                            self.settings.local_runtime.label().to_string()
+                        } else {
+                            self.settings.model.clone()
+                        }
+                    })
+                } else if self.settings.model.is_empty() {
                     text.server_default(&default_model)
                 } else {
                     self.settings.model.clone()
@@ -4680,6 +4688,18 @@ impl UtterApp {
                         .gap_0p5()
                         .when(menu_live, |el| {
                             el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        })
+                        .when(model_choices.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .text_size(typography::SM)
+                                    .text_color(theme.muted)
+                                    .child(
+                                        self.local_status().unwrap_or_else(|| text.local_empty()),
+                                    ),
+                            )
                         })
                         .children(model_choices.into_iter().enumerate().map(
                             |(i, (val, label))| {
@@ -4946,6 +4966,26 @@ impl UtterApp {
                     .child(text.changes_next_message()),
             );
 
+        let mut generation_rows = vec![
+            div()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(setting_row_copy(
+                    theme,
+                    text.reasoning_effort(),
+                    Some(text.settings_reasoning_desc().into()),
+                ))
+                .child(reasoning_control)
+                .into_any_element(),
+            temp_row.into_any_element(),
+        ];
+        if !local {
+            generation_rows.push(abl_toggle_row.into_any_element());
+        }
+
         div()
             .flex()
             .flex_col()
@@ -4966,29 +5006,7 @@ impl UtterApp {
                 pane_at,
                 pane_dir,
                 motion,
-                settings_section_group(
-                    theme,
-                    text.settings_group_generation(),
-                    vec![
-                        div()
-                            .px_4()
-                            .py_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(setting_row_copy(
-                                theme,
-                                text.reasoning_effort(),
-                                Some(text.settings_reasoning_desc().into()),
-                            ))
-                            .child(reasoning_control)
-                            .into_any_element(),
-                        temp_row.into_any_element(),
-                        div()
-                            .when(!local, |row| row.child(abl_toggle_row))
-                            .into_any_element(),
-                    ],
-                ),
+                settings_section_group(theme, text.settings_group_generation(), generation_rows),
             ))
             .child(settings_stagger_el(
                 2,
@@ -5026,6 +5044,7 @@ impl UtterApp {
                     if this.settings.local_runtime != choice {
                         this.settings.local_runtime = choice;
                         this.settings.model.clear();
+                        this.settings.local_model.clear();
                         this.session_model_override = None;
                         this.cancel_prediction();
                         this.persist();
@@ -5071,13 +5090,17 @@ impl UtterApp {
         for (index, model) in self.models.iter().enumerate() {
             let selected = self.settings.model == model.id;
             let name = model.id.clone();
+            let hover_key = format!("local-model:{index}");
+            let hp = self.hover_p(&hover_key, HOVER_CONTROL, cx);
             let context = model
                 .context_window
-                .map(|n| format!("{} · {n} {}", text.context_window(), text.tokens_unit()))
+                .map(|n| text.local_context_tokens(&crate::usage::format_compact_tokens(n)))
                 .unwrap_or_else(|| text.local_context_pending().to_string());
             list = list.child(
                 div()
                     .id(("local-model", index))
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
                     .flex_none()
                     .flex()
                     .justify_between()
@@ -5090,25 +5113,35 @@ impl UtterApp {
                     .bg(if selected {
                         theme.accent_soft
                     } else {
-                        theme.surface
+                        hover_mix(theme.surface, theme.surface_2, hp)
                     })
                     .text_color(if selected { theme.accent_ink } else { theme.fg })
-                    .hover(|el| el.bg(theme.surface_2))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(&hover_key, *hovered, cx);
+                    }))
                     .child(div().min_w_0().truncate().child(name.clone()))
-                    .child(div().flex_none().child(context))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(typography::CAPTION)
+                            .text_color(if selected {
+                                theme.accent_ink
+                            } else {
+                                theme.muted
+                            })
+                            .child(context),
+                    )
                     .when(selected, |el| el.child("✓"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.settings.model = name.clone();
-                            this.settings.local_model = name.clone();
-                            this.session_model_override = None;
-                            this.cancel_prediction();
-                            this.persist();
-                            cx.notify();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.settings.model = name.clone();
+                        this.settings.local_model = name.clone();
+                        this.session_model_override = None;
+                        this.cancel_prediction();
+                        this.persist();
+                        cx.notify();
+                    })),
             );
         }
         panel = panel.child(list);

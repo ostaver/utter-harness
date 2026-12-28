@@ -282,7 +282,7 @@ impl UtterApp {
         self.active_chat_mut().unwrap().prediction_usage.push(entry);
         let (cancel, signal) = oneshot::channel();
         self.predictive_typing_suggestions.0 = Some((source, State::Pending(cancel)));
-        let client = self.http.clone();
+        let client = self.http_for_url(&route.base_url);
         let task = self.rt.spawn(async move {
             let result = run_ephemeral_turn(
                 client,

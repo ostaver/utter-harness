@@ -597,6 +597,8 @@ impl std::fmt::Debug for Settings {
             .field("temperature", &self.temperature)
             .field("abliterated", &self.abliterated)
             .field("provider_mode", &self.provider_mode)
+            .field("local_runtime", &self.local_runtime)
+            .field("local_model", &self.local_model)
             .field("chatgpt_auth", &self.chatgpt_auth)
             .field("api_key", &redact_secret(&self.api_key))
             .field("api_base_url", &self.api_base_url)
@@ -1553,5 +1555,21 @@ mod settings_validation_tests {
         )
         .unwrap();
         assert!(legacy.pinned_tabs.is_empty());
+    }
+
+    #[test]
+    fn settings_debug_includes_local_fields_and_redacts_keys() {
+        let settings = Settings {
+            local_runtime: crate::local::Runtime::LlamaCpp,
+            local_model: "qwen3:8b".into(),
+            api_key: "sk-super-secret".into(),
+            abl_api_key: "sk-abl-secret".into(),
+            ..Default::default()
+        };
+        let dbg = format!("{settings:?}");
+        assert!(dbg.contains("local_runtime: LlamaCpp"), "{dbg}");
+        assert!(dbg.contains("local_model: \"qwen3:8b\""), "{dbg}");
+        assert!(!dbg.contains("sk-super-secret"), "{dbg}");
+        assert!(!dbg.contains("sk-abl-secret"), "{dbg}");
     }
 }

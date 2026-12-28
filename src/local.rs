@@ -30,8 +30,7 @@ impl Runtime {
         }
     }
 
-    async fn get(self, client: &Client, path: &str) -> Result<Value> {
-        let root = self.base_url().trim_end_matches("/v1");
+    async fn get_from(self, client: &Client, root: &str, path: &str) -> Result<Value> {
         let response = client
             .get(format!("{root}{path}"))
             .timeout(Duration::from_secs(4))
@@ -42,11 +41,16 @@ impl Runtime {
     }
 
     pub async fn discover(self, client: &Client) -> Result<Vec<ProviderModel>> {
+        self.discover_from(client, self.base_url().trim_end_matches("/v1"))
+            .await
+    }
+
+    async fn discover_from(self, client: &Client, root: &str) -> Result<Vec<ProviderModel>> {
         let (path, field, id) = match self {
             Self::Ollama => ("/api/tags", "models", "name"),
             Self::LlamaCpp => ("/v1/models", "data", "id"),
         };
-        let catalog = self.get(client, path).await?;
+        let catalog = self.get_from(client, root, path).await?;
         let entries = catalog[field]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("Missing model list"))?;
@@ -58,22 +62,27 @@ impl Runtime {
             if crate::model_filter::is_chat_capable_model(name) {
                 models.push(ProviderModel {
                     id: name.into(),
-                    context_window: entry["context_length"].as_u64(),
+                    context_window: entry["context_length"].as_u64().filter(|&n| n > 0),
                 });
             }
         }
         if !models.is_empty() {
-            self.update_context(client, &mut models).await;
+            self.update_context_from(client, root, &mut models).await;
         }
         Ok(models)
     }
 
     pub async fn update_context(self, client: &Client, models: &mut [ProviderModel]) {
+        self.update_context_from(client, self.base_url().trim_end_matches("/v1"), models)
+            .await;
+    }
+
+    async fn update_context_from(self, client: &Client, root: &str, models: &mut [ProviderModel]) {
         let path = match self {
             Self::Ollama => "/api/ps",
             Self::LlamaCpp => "/props",
         };
-        if let Ok(status) = self.get(client, path).await {
+        if let Ok(status) = self.get_from(client, root, path).await {
             self.apply_context(models, &status);
         }
     }
@@ -114,10 +123,95 @@ mod tests {
         assert_eq!(models[1].context_window, Some(64000));
         Runtime::Ollama.apply_context(&mut models, &json!({"models":[]}));
         assert_eq!(models[1].context_window, Some(64000));
+        Runtime::Ollama.apply_context(
+            &mut models,
+            &json!({"models":[{"name":"qwen3.5:9b","context_length":0}]}),
+        );
+        assert_eq!(models[1].context_window, Some(64000));
         Runtime::LlamaCpp.apply_context(
             &mut models[..1],
             &json!({"default_generation_settings":{"n_ctx":8192}}),
         );
         assert_eq!(models[0].context_window, Some(8192));
+        Runtime::LlamaCpp.apply_context(
+            &mut models[..1],
+            &json!({"default_generation_settings":{"n_ctx":0}}),
+        );
+        assert_eq!(models[0].context_window, Some(8192));
+    }
+
+    async fn spawn_local_stub(routes: &'static [(&'static str, &'static str)]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..routes.len() {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map_or("{}", |(_, b)| *b);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn discover_filters_zero_context_and_non_chat_models() {
+        let client = crate::api::build_local_http_client();
+        let ollama_root = spawn_local_stub(&[
+            (
+                "/api/tags",
+                r#"{"models":[{"name":"nomic-embed-text:latest","context_length":2048},{"name":"qwen3:4b","context_length":0},{"name":"qwen3:8b","context_length":32768}]}"#,
+            ),
+            (
+                "/api/ps",
+                r#"{"models":[{"name":"qwen3:8b","context_length":65536}]}"#,
+            ),
+        ])
+        .await;
+        let ollama_models = Runtime::Ollama
+            .discover_from(&client, &ollama_root)
+            .await
+            .unwrap();
+        assert_eq!(ollama_models.len(), 2);
+        assert_eq!(ollama_models[0].id, "qwen3:4b");
+        assert_eq!(ollama_models[0].context_window, None);
+        assert_eq!(ollama_models[1].id, "qwen3:8b");
+        assert_eq!(ollama_models[1].context_window, Some(65536));
+
+        let llama_root = spawn_local_stub(&[
+            (
+                "/v1/models",
+                r#"{"data":[{"id":"nomic-embed-text","context_length":2048},{"id":"local-chat.gguf","context_length":0}]}"#,
+            ),
+            (
+                "/props",
+                r#"{"default_generation_settings":{"n_ctx":8192}}"#,
+            ),
+        ])
+        .await;
+        let llama_models = Runtime::LlamaCpp
+            .discover_from(&client, &llama_root)
+            .await
+            .unwrap();
+        assert_eq!(llama_models.len(), 1);
+        assert_eq!(llama_models[0].id, "local-chat.gguf");
+        assert_eq!(llama_models[0].context_window, Some(8192));
     }
 }

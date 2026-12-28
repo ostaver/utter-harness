@@ -37,8 +37,13 @@ impl Route {
         }
         let mode = settings.effective_provider_mode(env);
         if mode == ProviderMode::Local {
+            let model = if !settings.model.trim().is_empty() {
+                settings.model.trim()
+            } else {
+                settings.local_model.trim()
+            };
             return Self {
-                model: settings.model.trim().into(),
+                model: model.into(),
                 base_url: settings.local_runtime.base_url().into(),
                 api_key: String::new(),
                 abliterated: false,
@@ -158,6 +163,20 @@ mod tests {
             settings.effective_provider_mode(&env),
             ProviderMode::ChatGpt
         );
+    }
+
+    #[test]
+    fn local_route_falls_back_to_local_model_when_model_is_empty() {
+        let env = EnvConfig::load();
+        let mut settings = Settings {
+            provider_mode: Some(ProviderMode::Local),
+            local_model: "qwen3.5:9b".into(),
+            ..Default::default()
+        };
+        assert_eq!(Route::resolve(&env, &settings, None).model, "qwen3.5:9b");
+
+        settings.model = "override:4b".into();
+        assert_eq!(Route::resolve(&env, &settings, None).model, "override:4b");
     }
 
     #[test]

@@ -367,7 +367,7 @@ fn settings_tab_meta(
             "icons/globe.svg",
             text.settings_tab_providers(),
             text.settings_sub_providers(),
-            "providers api key chatgpt oauth web search searxng",
+            "providers api key chatgpt oauth local ollama llama web search searxng",
         ),
         SettingsTab::Harness => (
             "icons/shield.svg",

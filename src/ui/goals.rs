@@ -160,6 +160,9 @@ impl UtterApp {
                     return;
                 }
                 let planning = goal.criteria.is_empty();
+                if !self.guard_local_inference(cx) {
+                    return;
+                }
                 let chat = self.active_chat_mut().unwrap();
                 let id = chat.id.clone();
                 chat.skill = Some(SkillId::Goal);
@@ -298,7 +301,7 @@ impl UtterApp {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let (size_tx, size_rx) = tokio::sync::oneshot::channel();
         let cancel = token.clone();
-        let client = self.http.clone();
+        let client = self.http_for_url(&route.base_url);
         self.rt.spawn(async move {
             let Ok(packet) =
                 tokio::task::spawn_blocking(move || review::packet(&snapshot, pass)).await

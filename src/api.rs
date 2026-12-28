@@ -139,6 +139,13 @@ pub fn build_http_client() -> reqwest::Client {
         .expect("build HTTP client with redirects disabled")
 }
 
+pub fn build_local_http_client() -> reqwest::Client {
+    http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("build local HTTP client without proxy")
+}
+
 async fn wait_for_cancel(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(50)).await;

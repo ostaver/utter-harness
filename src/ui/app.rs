@@ -1,4 +1,4 @@
-use crate::api::{build_http_client, fetch_models, run_compaction};
+use crate::api::{build_http_client, build_local_http_client, fetch_models, run_compaction};
 use crate::app_text::Language;
 use crate::assets::FONT_SANS;
 use crate::attachments::{
@@ -578,6 +578,7 @@ pub struct UtterApp {
     runtime: Option<Runtime>,
     pub(crate) shutdown_reporter: crate::shutdown::ShutdownReporter,
     pub http: reqwest::Client,
+    pub(super) local_http: reqwest::Client,
     pub env: EnvConfig,
 
     // Persisted state
@@ -930,6 +931,7 @@ impl UtterApp {
             .expect("tokio runtime");
         let rt = runtime.handle().clone();
         let http = build_http_client();
+        let local_http = build_local_http_client();
         let env = EnvConfig::load();
         let (persisted, load_warnings) = load_state_with_warning();
         let language = persisted.settings.language;
@@ -1578,6 +1580,7 @@ impl UtterApp {
             runtime: Some(runtime),
             shutdown_reporter,
             http,
+            local_http,
             env,
             chats,
             chats_rev: 0,
@@ -2369,6 +2372,12 @@ impl UtterApp {
             && parse_slash_command(prompt).is_some()
         {
             return Some(text.quick_overlay_draft());
+        }
+        if parse_slash_command(prompt)
+            .is_none_or(|p| slash_command_requires_inference(p.id, &p.args))
+            && let Some(status) = self.local_status()
+        {
+            return Some(status);
         }
         None
     }
@@ -3619,6 +3628,14 @@ impl UtterApp {
         }
     }
 
+    pub(super) fn http_for_url(&self, base_url: &str) -> reqwest::Client {
+        if crate::models::is_loopback_provider(base_url) {
+            self.local_http.clone()
+        } else {
+            self.http.clone()
+        }
+    }
+
     pub(super) fn local_status(&self) -> Option<&'static str> {
         use crate::local::Runtime;
         let text = self.settings.language;
@@ -3646,14 +3663,16 @@ impl UtterApp {
         }
         let revision = self.model_refresh;
         let runtime = self.settings.local_runtime;
-        let client = self.http.clone();
+        let client = self.local_http.clone();
+        let rt = self.rt.clone();
         let mut models = self.models.clone();
-        let task = self.rt.spawn(async move {
-            runtime.update_context(&client, &mut models).await;
-            models
-        });
         cx.spawn(async move |this, cx| {
-            if let Ok(models) = task.await {
+            let (tx, rx) = flume::bounded(1);
+            rt.spawn(async move {
+                runtime.update_context(&client, &mut models).await;
+                let _ = tx.send(models);
+            });
+            if let Ok(models) = rx.recv_async().await {
                 let _ = this.update(cx, |this, cx| {
                     if this.model_refresh == revision {
                         this.models = models;
@@ -3668,11 +3687,11 @@ impl UtterApp {
     pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
         self.model_refresh = self.model_refresh.wrapping_add(1);
         let refresh = self.model_refresh;
-        let client = self.http.clone();
         let mode = self.effective_provider_mode();
         let (base_url, api_key, default_model, protocol, chatgpt_auth) = match mode {
             crate::models::ProviderMode::Local => {
                 let runtime = self.settings.local_runtime;
+                let client = self.local_http.clone();
                 self.local_loading = true;
                 self.local_offline = false;
                 self.models.clear();
@@ -3722,6 +3741,7 @@ impl UtterApp {
                 None,
             ),
         };
+        let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
 
         cx.spawn(async move |this, cx| {
@@ -3886,10 +3906,28 @@ impl UtterApp {
         let abl_base = self.settings.abl_api_base_url.clone();
         let abl_model = self.settings.abl_model.clone();
         let provider_mode = self.settings.provider_mode;
+        let local_runtime = self.settings.local_runtime;
+        let local_model = self.settings.local_model.clone();
+        let local_active = self.effective_provider_mode() == crate::models::ProviderMode::Local;
+        let restored_model = if local_active {
+            if !local_model.trim().is_empty() {
+                local_model.clone()
+            } else {
+                self.models
+                    .first()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default()
+            }
+        } else {
+            String::new()
+        };
         let chatgpt_host_id = self.settings.chatgpt_host_id.clone();
         let chatgpt_auth = self.settings.chatgpt_auth.clone();
         self.settings = Settings {
+            model: restored_model,
             provider_mode,
+            local_runtime,
+            local_model,
             chatgpt_host_id,
             chatgpt_auth,
             api_origin: self.settings.api_origin.clone(),
@@ -4745,6 +4783,9 @@ impl UtterApp {
             self.show_toast(msg, None, cx);
             return;
         }
+        if !self.guard_local_inference(cx) {
+            return;
+        }
 
         let Route {
             model,
@@ -4754,7 +4795,7 @@ impl UtterApp {
             chatgpt_auth,
             ..
         } = Route::resolve(&self.env, &self.settings, None);
-        let client = self.http.clone();
+        let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
         let chat_id = chat.id.clone();
 
@@ -4881,11 +4922,15 @@ impl UtterApp {
         !self.has_blocking_modal() && self.composer_session.can_submit(self.streaming())
     }
 
-    fn guard_submit(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn guard_local_inference(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(status) = self.local_status() {
             self.show_toast(status, None, cx);
             return false;
         }
+        true
+    }
+
+    fn guard_submit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.can_submit() {
             return true;
         }
@@ -4917,6 +4962,7 @@ impl UtterApp {
     ) {
         if !(id == SlashCommandId::Goal && self.can_submit_goal_control(cx)
             || self.guard_submit(cx))
+            || (slash_command_requires_inference(id, args) && !self.guard_local_inference(cx))
             || (id == SlashCommandId::Book && !args.trim().is_empty() && !self.draft_fits(true, cx))
             || (id == SlashCommandId::Goal
                 && super::goals::starts_goal(args)
@@ -4962,6 +5008,9 @@ impl UtterApp {
         } else {
             trimmed.to_string()
         };
+        if !self.guard_local_inference(cx) {
+            return;
+        }
 
         if self.settings.motion.expressive() {
             self.star_border.trigger_pulse();
@@ -4999,6 +5048,9 @@ impl UtterApp {
         overrides: CompletionOverrides,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.guard_local_inference(cx) {
+            return false;
+        }
         let Some(mut attachments) = self.take_submission_files(cx) else {
             return false;
         };
@@ -5136,6 +5188,9 @@ impl UtterApp {
         if self.streaming() {
             return;
         }
+        if !self.guard_local_inference(cx) {
+            return;
+        }
         let Some(chat) = self.active_chat() else {
             return;
         };
@@ -5149,6 +5204,9 @@ impl UtterApp {
 
     pub(super) fn continue_answer(&mut self, cx: &mut Context<Self>) {
         if self.streaming() {
+            return;
+        }
+        if !self.guard_local_inference(cx) {
             return;
         }
         // Continue adds a turn but does not submit or invalidate the next draft.
@@ -5278,6 +5336,9 @@ impl UtterApp {
         cx: &mut Context<Self>,
     ) {
         if !self.guard_submit(cx) {
+            return;
+        }
+        if !self.guard_local_inference(cx) {
             return;
         }
         self.close_suggestion_modal(cx);
@@ -5970,6 +6031,19 @@ impl UtterApp {
             }
             GlobalShortcut::None => {}
         }
+    }
+}
+
+pub(super) fn slash_command_requires_inference(id: SlashCommandId, args: &str) -> bool {
+    let trimmed = args.trim();
+    match id {
+        SlashCommandId::Compact => true,
+        SlashCommandId::Book => !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off"),
+        SlashCommandId::Goal => {
+            super::goals::starts_goal(trimmed)
+                || matches!(trimmed.to_ascii_lowercase().as_str(), "resume" | "verify")
+        }
+        _ => false,
     }
 }
 
@@ -6955,5 +7029,55 @@ mod attachment_batch {
         ));
         assert_eq!(ids(&staged), ["prior", "finished"]);
         assert!(session.can_submit(false));
+    }
+
+    #[test]
+    fn slash_command_inference_requirement_matches_behavior() {
+        use crate::commands::SlashCommandId;
+        assert!(super::slash_command_requires_inference(
+            SlashCommandId::Compact,
+            ""
+        ));
+        assert!(!super::slash_command_requires_inference(
+            SlashCommandId::Book,
+            ""
+        ));
+        assert!(!super::slash_command_requires_inference(
+            SlashCommandId::Book,
+            "off"
+        ));
+        assert!(super::slash_command_requires_inference(
+            SlashCommandId::Book,
+            "summarize"
+        ));
+        for non_inf in ["", "show", "pause", "off", "budget 10", "verifier off"] {
+            assert!(
+                !super::slash_command_requires_inference(SlashCommandId::Goal, non_inf),
+                "unexpected inference requirement for /goal {non_inf}"
+            );
+        }
+        for inf in ["resume", "verify", "ship feature"] {
+            assert!(
+                super::slash_command_requires_inference(SlashCommandId::Goal, inf),
+                "expected inference requirement for /goal {inf}"
+            );
+        }
+        for cmd in [
+            SlashCommandId::Switch,
+            SlashCommandId::Effort,
+            SlashCommandId::Usage,
+            SlashCommandId::New,
+            SlashCommandId::Export,
+            SlashCommandId::Theme,
+            SlashCommandId::Rename,
+            SlashCommandId::Fork,
+            SlashCommandId::Stats,
+            SlashCommandId::Settings,
+        ] {
+            assert!(
+                !super::slash_command_requires_inference(cmd, ""),
+                "unexpected inference requirement for {cmd:?}"
+            );
+        }
     }
 }

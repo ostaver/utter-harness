@@ -735,6 +735,15 @@ impl Language {
         )
     }
 
+    pub fn local_context_tokens(self, tokens: &str) -> String {
+        phrase!(
+            self,
+            "provider.local.context_tokens",
+            "Context window · {tokens} tokens",
+            tokens
+        )
+    }
+
     pub fn settings_session_override_note(self, model: &str) -> String {
         phrase!(
             self,
@@ -1951,5 +1960,16 @@ mod tests {
     fn custom_starter_keys_distinguish_packs() {
         let label = |pack| Language::DevTerms.starter_label(pack, "review", "Review".into());
         assert_ne!(label("custom"), label("development"));
+    }
+
+    #[test]
+    fn local_context_tokens_key_preserves_formatted_value() {
+        assert_eq!(
+            Language::English.local_context_tokens("64.0k"),
+            "Context window · 64.0k tokens"
+        );
+        let dev = Language::DevTerms.local_context_tokens("64.0k");
+        assert!(dev.contains("provider.local.context_tokens"), "{dev}");
+        assert!(dev.contains("64.0k"), "{dev}");
     }
 }

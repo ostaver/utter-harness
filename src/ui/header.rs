@@ -61,7 +61,6 @@ impl UtterApp {
             .unwrap_or_default();
         let hp_fork_parent = self.hover_p("hdr:fork-parent", HOVER_CONTROL, cx);
         let hp_fork_child = self.hover_p("hdr:fork-child", HOVER_CONTROL, cx);
-        let model_badge = self.effective_model().to_owned();
         let collapsed_p = 1.0 - self.sidebar_anim;
         let motion = self.settings.motion;
         let hp_expand = self.hover_p("hdr:expand", HOVER_ICON, cx);
@@ -535,7 +534,15 @@ impl UtterApp {
         let text = self.settings.language;
         let breakdown = self.context_breakdown();
         let limit = breakdown.limit;
-        let model = self.effective_model().to_owned();
+        let model = {
+            let m = self.effective_model();
+            if m.is_empty() && self.effective_provider_mode() == crate::models::ProviderMode::Local
+            {
+                self.settings.local_runtime.label().to_owned()
+            } else {
+                m.to_owned()
+            }
+        };
         let fmt = crate::usage::format_compact_tokens;
 
         let pct = limit
@@ -943,7 +950,13 @@ impl UtterApp {
                 text.session_override_badge()
             )
         } else {
-            self.effective_model().to_owned()
+            let m = self.effective_model();
+            if m.is_empty() && self.effective_provider_mode() == crate::models::ProviderMode::Local
+            {
+                self.settings.local_runtime.label().to_owned()
+            } else {
+                m.to_owned()
+            }
         };
         let ctx_win = self.effective_context_window();
         let used_tokens = self.estimate_chat_tokens();

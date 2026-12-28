@@ -156,7 +156,7 @@ impl UtterApp {
         }
         cx.notify();
 
-        let client = self.http.clone();
+        let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
         let ctx_window = self
             .models
