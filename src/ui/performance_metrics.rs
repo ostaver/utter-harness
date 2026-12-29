@@ -125,7 +125,11 @@ impl Render for MetricsView {
                     .child(metric(
                         theme,
                         text.performance_ram(),
-                        text.performance_ram_desc(),
+                        if cfg!(windows) {
+                            text.performance_ram_private_desc()
+                        } else {
+                            text.performance_ram_desc()
+                        },
                         ram,
                     ))
                     .child(divider(theme))

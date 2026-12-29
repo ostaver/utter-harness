@@ -4,7 +4,10 @@ use std::ptr::null_mut;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Performance::*;
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes,
 };
@@ -36,6 +39,44 @@ pub(super) fn process_cpu_time() -> Option<Duration> {
 }
 
 pub(super) fn resident_bytes() -> Option<u64> {
+    // Prefer PrivateWorkingSetSize (matches Task Manager's Memory column,
+    // excluding shared OS DLLs). Supported on Windows 10 22H2+ / Windows 11.
+    let ex2_size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: ex2_size,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle is valid and `ex2` is laid out with `cb` set to its exact size.
+    // GetProcessMemoryInfo accepts PROCESS_MEMORY_COUNTERS_EX2* cast to PROCESS_MEMORY_COUNTERS*.
+    if unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut ex2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
+            ex2_size,
+        )
+    } != 0
+    {
+        return Some(ex2.PrivateWorkingSetSize as u64);
+    }
+
+    // Fallback on older Windows 10 builds: private committed bytes.
+    let ex_size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut ex = PROCESS_MEMORY_COUNTERS_EX {
+        cb: ex_size,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle is valid and `ex` is laid out with `cb` set to its exact size.
+    if unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut ex as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            ex_size,
+        )
+    } != 0
+    {
+        return Some(ex.PrivateUsage as u64);
+    }
+
     let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     let mut memory = PROCESS_MEMORY_COUNTERS {
         cb: size,

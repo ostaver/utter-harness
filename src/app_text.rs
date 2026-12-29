@@ -484,6 +484,7 @@ labels! {
     performance_cpu_desc => "performance.cpu.desc", "Share of total logical CPU capacity";
     performance_ram => "performance.ram", "RAM";
     performance_ram_desc => "performance.ram.desc", "Resident memory, including shared pages";
+    performance_ram_private_desc => "performance.ram.desc.private", "Private working set, matching Task Manager";
     performance_gpu => "performance.gpu", "GPU usage";
     performance_gpu_desc => "performance.gpu.desc", "Utter’s busiest engine across all GPUs";
     performance_gpu_dedicated => "performance.gpu.dedicated", "Dedicated GPU memory";

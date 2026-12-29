@@ -198,4 +198,30 @@ mod tests {
         assert_eq!(observe(Some(1)), None);
         assert_eq!(observe(Some(2)), Some(25.0));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resident_bytes_reports_private_working_set() {
+        let private_ws = resident_bytes().expect("resident_bytes should succeed on Windows");
+        assert!(private_ws > 0);
+        let size =
+            size_of::<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut total = windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS {
+            cb: size,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            windows_sys::Win32::System::ProcessStatus::GetProcessMemoryInfo(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                &mut total,
+                size,
+            )
+        };
+        assert_ne!(ok, 0);
+        assert!(
+            private_ws <= total.WorkingSetSize as u64,
+            "private working set ({private_ws}) should not exceed total working set ({})",
+            total.WorkingSetSize
+        );
+    }
 }
