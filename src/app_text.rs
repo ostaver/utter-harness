@@ -1224,6 +1224,19 @@ impl Language {
         )
     }
 
+    pub fn toast_skill_staged(self, name: &str) -> String {
+        phrase!(
+            self,
+            "toast.skill_staged",
+            "Skill added to next message: {name}",
+            name
+        )
+    }
+
+    pub fn remove_skill_tooltip(self, name: &str) -> String {
+        phrase!(self, "composer.remove_skill", "Remove skill {name}", name)
+    }
+
     pub fn toast_import_backup_failed(self, reason: &str) -> String {
         phrase!(
             self,

@@ -194,6 +194,7 @@ pub struct CompletionOverrides {
     pub disable_tools: bool,
     pub target_chat_id: Option<String>,
     pub replace_id: Option<String>,
+    pub forced_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
 }
 
 struct StashedDraft {
@@ -214,11 +215,15 @@ pub(super) struct TabDraft {
     pub(super) input: super::text_input::TextBuffer,
     pub(super) files: Vec<AttachmentFile>,
     pub(super) skill: Option<SkillId>,
+    pub(super) local_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
 }
 
 impl TabDraft {
     fn is_empty(&self) -> bool {
-        self.input.value.is_empty() && self.files.is_empty() && self.skill.is_none()
+        self.input.value.is_empty()
+            && self.files.is_empty()
+            && self.skill.is_none()
+            && self.local_skills.is_empty()
     }
 }
 
@@ -234,11 +239,13 @@ impl TabDraftStore {
         input: super::text_input::TextBuffer,
         files: Vec<AttachmentFile>,
         skill: Option<SkillId>,
+        local_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
     ) {
         let draft = TabDraft {
             input,
             files,
             skill,
+            local_skills,
         };
         if draft.is_empty() {
             self.drafts.remove(&key);
@@ -760,6 +767,9 @@ pub struct UtterApp {
     composer_session: ComposerSession,
     pub(super) tab_drafts: TabDraftStore,
     pub pending_skill: Option<SkillId>,
+    pub(super) pending_local_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
+    pub(super) discovered_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
+    discovered_skills_gen: u64,
     /// Session-only model override set via `/switch` (never persisted to Settings).
     pub session_model_override: Option<String>,
     pub editing_message_id: Option<String>,
@@ -1109,7 +1119,14 @@ impl UtterApp {
             }
             match event {
                 TextInputEvent::Change(val) => {
-                    this.slash_palette.update_query(val, this.settings.motion);
+                    if val.trim_start().starts_with('/') && !this.slash_palette.is_open() {
+                        this.refresh_discovered_skills(cx);
+                    }
+                    this.slash_palette.update_query(
+                        val,
+                        &this.discovered_skills,
+                        this.settings.motion,
+                    );
                     cx.notify();
                 }
                 TextInputEvent::ArrowUp if this.slash_palette.is_open() => {
@@ -1121,8 +1138,15 @@ impl UtterApp {
                     cx.notify();
                 }
                 TextInputEvent::Tab if this.slash_palette.is_open() => {
-                    if let Some(cmd) = this.slash_palette.selected() {
-                        let trig = format!("{} ", cmd.trigger);
+                    if let Some(sel) = this.slash_palette.selected_item() {
+                        let trig = match sel {
+                            super::composer::SlashSelection::Command(cmd) => {
+                                format!("{} ", cmd.trigger)
+                            }
+                            super::composer::SlashSelection::LocalSkill(skill) => {
+                                format!("/skill:{} ", skill.name)
+                            }
+                        };
                         this.composer_input
                             .update(cx, |ti, cx| ti.set_value(trig, cx));
                         this.close_slash_palette();
@@ -1131,8 +1155,15 @@ impl UtterApp {
                     cx.notify();
                 }
                 TextInputEvent::Submit(_) => {
-                    if let Some(cmd) = this.slash_palette.selected() {
-                        this.submit_slash_command(cmd.id, "", cx);
+                    if let Some(sel) = this.slash_palette.selected_item() {
+                        match sel {
+                            super::composer::SlashSelection::Command(cmd) => {
+                                this.submit_slash_command(cmd.id, "", cx);
+                            }
+                            super::composer::SlashSelection::LocalSkill(skill) => {
+                                this.stage_local_skill(skill, cx);
+                            }
+                        }
                         return;
                     }
                     this.send_current_input(cx);
@@ -1672,6 +1703,9 @@ impl UtterApp {
             composer_session: ComposerSession::default(),
             tab_drafts: TabDraftStore::default(),
             pending_skill: None,
+            pending_local_skills: Vec::new(),
+            discovered_skills: Vec::new(),
+            discovered_skills_gen: 0,
             session_model_override: None,
             editing_message_id: None,
             search_open: false,
@@ -1764,6 +1798,7 @@ impl UtterApp {
         app.restore_prediction();
         app.sync_quick_overlay_hotkey();
         app.refresh_models(cx);
+        app.refresh_discovered_skills(cx);
         if crate::updater::IS_OFFICIAL_BUILD
             && std::env::var_os("UTTER_DISABLE_CATALOG_UPDATES").is_none()
         {
@@ -4937,13 +4972,101 @@ impl UtterApp {
         }
     }
 
+    pub(super) fn refresh_discovered_skills(&mut self, cx: &mut Context<Self>) {
+        self.discovered_skills_gen = self.discovered_skills_gen.wrapping_add(1);
+        let skills_gen = self.discovered_skills_gen;
+        let roots = self
+            .chat_permissions(self.active_id.as_deref())
+            .roots()
+            .to_vec();
+        let task = self
+            .rt
+            .spawn_blocking(move || crate::harness::skills_discovery::discover_skills(&roots));
+        cx.spawn(async move |this, cx| {
+            let Ok(skills) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.discovered_skills_gen != skills_gen {
+                    return;
+                }
+                this.discovered_skills = skills;
+                let val = this.composer_input.read(cx).value.clone();
+                if val.trim_start().starts_with('/') {
+                    this.slash_palette.update_query(
+                        &val,
+                        &this.discovered_skills,
+                        this.settings.motion,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn stage_local_skill(
+        &mut self,
+        skill: crate::harness::skills_discovery::DiscoveredSkill,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_slash_palette();
+        if self.editing_message_id.is_none() {
+            self.composer_input.update(cx, |ti, cx| ti.clear(cx));
+        }
+        let name = skill.name.clone();
+        if !self
+            .pending_local_skills
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&name))
+        {
+            if self.pending_local_skills.len() >= 4 {
+                self.pending_local_skills.remove(0);
+            }
+            self.pending_local_skills.push(skill);
+        }
+        let msg = self.settings.language.toast_skill_staged(&name);
+        self.show_toast(msg, None, cx);
+        self.pending_composer_focus = true;
+        cx.notify();
+    }
+
     pub fn send_current_input(&mut self, cx: &mut Context<Self>) {
         if !self.can_submit_goal_control(cx) && !self.guard_submit(cx) {
             return;
         }
-        let trimmed = self.composer_input.read(cx).value.trim();
-        if let Some(parsed) = parse_slash_command(trimmed) {
+        let trimmed = self.composer_input.read(cx).value.trim().to_string();
+        if let Some(parsed) = parse_slash_command(&trimmed) {
             self.submit_slash_command(parsed.id, &parsed.args, cx);
+            return;
+        }
+        if let Some((skill, args)) = crate::harness::skills_discovery::parse_slash_skill_invocation(
+            &trimmed,
+            &self.discovered_skills,
+        ) {
+            let skill = skill.clone();
+            if args.is_empty() {
+                self.stage_local_skill(skill, cx);
+                return;
+            }
+            if !self.guard_local_inference(cx) {
+                return;
+            }
+            let mut forced_skills = std::mem::take(&mut self.pending_local_skills);
+            if !forced_skills
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&skill.name))
+            {
+                forced_skills.push(skill);
+            }
+            self.close_slash_palette();
+            let overrides = CompletionOverrides {
+                forced_skills,
+                ..CompletionOverrides::default()
+            };
+            if self.submit_prompt(args, overrides, cx) {
+                self.composer_input.update(cx, |ti, cx| ti.clear(cx));
+            }
             return;
         }
 
@@ -4990,7 +5113,12 @@ impl UtterApp {
             return;
         }
 
-        if self.submit_prompt(prompt, CompletionOverrides::default(), cx) {
+        let forced_skills = std::mem::take(&mut self.pending_local_skills);
+        let overrides = CompletionOverrides {
+            forced_skills,
+            ..CompletionOverrides::default()
+        };
+        if self.submit_prompt(prompt, overrides, cx) {
             self.composer_input.update(cx, |ti, cx| ti.clear(cx));
         }
     }
@@ -5205,7 +5333,8 @@ impl UtterApp {
         });
         let files = std::mem::take(&mut self.pending_attachments);
         let skill = self.pending_skill.take();
-        self.tab_drafts.save(key, input, files, skill);
+        let local_skills = std::mem::take(&mut self.pending_local_skills);
+        self.tab_drafts.save(key, input, files, skill, local_skills);
         self.close_slash_palette();
     }
 
@@ -5219,10 +5348,12 @@ impl UtterApp {
             });
             self.pending_attachments = draft.files;
             self.pending_skill = draft.skill;
+            self.pending_local_skills = draft.local_skills;
         } else {
             self.composer_input.update(cx, |ti, cx| ti.clear(cx));
             self.pending_attachments.clear();
             self.pending_skill = None;
+            self.pending_local_skills.clear();
         }
     }
 
@@ -5233,6 +5364,7 @@ impl UtterApp {
         self.composer_input.update(cx, |ti, cx| ti.clear(cx));
         self.pending_attachments.clear();
         self.pending_skill = None;
+        self.pending_local_skills.clear();
         self.close_slash_palette();
     }
 
@@ -7050,13 +7182,26 @@ mod draft_tests {
         let mut buf_pending = TextBuffer::new(true);
         buf_pending.set_value("draft for new chat");
 
-        store.save(TabDraftKey::Chat("a".into()), buf_a, vec![file_a], None);
-        store.save(TabDraftKey::Chat("b".into()), buf_b, Vec::new(), None);
+        store.save(
+            TabDraftKey::Chat("a".into()),
+            buf_a,
+            vec![file_a],
+            None,
+            Vec::new(),
+        );
+        store.save(
+            TabDraftKey::Chat("b".into()),
+            buf_b,
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
         store.save(
             TabDraftKey::Pending,
             buf_pending,
             Vec::new(),
             Some(SkillId::Book),
+            Vec::new(),
         );
 
         assert!(store.has_draft(&TabDraftKey::Chat("a".into())));
@@ -7070,6 +7215,7 @@ mod draft_tests {
             TextBuffer::new(true),
             Vec::new(),
             None,
+            Vec::new(),
         );
         assert!(!store.has_draft(&TabDraftKey::Chat("b".into())));
         assert!(store.take(&TabDraftKey::Chat("b".into())).is_none());
@@ -7091,7 +7237,13 @@ mod draft_tests {
         // Removing a deleted chat drops only that chat's draft.
         let mut buf_d = TextBuffer::new(true);
         buf_d.set_value("temp");
-        store.save(TabDraftKey::Chat("d".into()), buf_d, Vec::new(), None);
+        store.save(
+            TabDraftKey::Chat("d".into()),
+            buf_d,
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
         store.remove(&TabDraftKey::Chat("d".into()));
         assert!(!store.has_draft(&TabDraftKey::Chat("d".into())));
     }

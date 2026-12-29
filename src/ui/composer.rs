@@ -4,6 +4,7 @@ use crate::commands::{
     SLASH_COMMANDS, SlashCommandDef, SlashCommandId, SlashCommandKind, match_slash_menu,
 };
 use crate::goal::Status as GoalStatus;
+use crate::harness::skills_discovery::{DiscoveredSkill, match_slash_skills};
 use crate::models::MotionMode;
 use crate::theme::{
     UtterTheme, ease_crossfade, ease_glide, ease_spring, hover_mix, mix_shadows, radius, reveal,
@@ -46,11 +47,18 @@ const ALL_SLASH_ROWS: u64 = (1 << SLASH_COUNT) - 1;
 const DEFAULT_SLASH_ROW_HEIGHT: Pixels = px(58.0);
 const _: () = assert!(SLASH_COUNT > 0 && SLASH_COUNT < 64);
 
-/// `matches` alone owns interaction. Closing and filtered-out rows only paint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SlashSelection {
+    Command(SlashCommandDef),
+    LocalSkill(DiscoveredSkill),
+}
+
+/// `matches` and `skill_matches` own interaction. Closing and filtered-out rows only paint.
 #[derive(Default)]
 pub(super) struct SlashPalette {
     matches: u64,
     closing: u64,
+    skill_matches: Vec<DiscoveredSkill>,
     selected: usize,
     panel: Option<(MotionTrack, MotionCue)>,
     cascade: Option<(Instant, u64)>,
@@ -74,46 +82,90 @@ fn slash_match_mask(query: &str) -> u64 {
 
 impl SlashPalette {
     pub(super) fn is_open(&self) -> bool {
-        self.matches != 0
+        self.matches != 0 || !self.skill_matches.is_empty()
     }
 
     fn is_visible(&self) -> bool {
         self.is_open() || self.closing != 0
     }
 
+    #[cfg(test)]
     pub(super) fn selected(&self) -> Option<SlashCommandDef> {
-        self.is_open().then(|| SLASH_COMMANDS[self.selected])
+        (self.matches != 0 && self.selected < SLASH_COUNT).then(|| SLASH_COMMANDS[self.selected])
     }
 
-    pub(super) fn update_query(&mut self, value: &str, mode: MotionMode) {
-        self.set_matches(slash_match_mask(value), mode, Instant::now());
-    }
-
-    fn toggle(&mut self, value: &str, mode: MotionMode) -> bool {
-        let next = if self.is_open() {
-            0
+    pub(super) fn selected_item(&self) -> Option<SlashSelection> {
+        if !self.is_open() {
+            return None;
+        }
+        if self.selected < SLASH_COUNT {
+            (self.matches & (1 << self.selected) != 0)
+                .then(|| SlashSelection::Command(SLASH_COMMANDS[self.selected]))
         } else {
-            match slash_match_mask(value) {
-                0 => ALL_SLASH_ROWS,
-                found => found,
+            self.skill_matches
+                .get(self.selected - SLASH_COUNT)
+                .cloned()
+                .map(SlashSelection::LocalSkill)
+        }
+    }
+
+    pub(super) fn update_query(
+        &mut self,
+        value: &str,
+        skills: &[DiscoveredSkill],
+        mode: MotionMode,
+    ) {
+        self.set_matches_with_skills(
+            slash_match_mask(value),
+            match_slash_skills(skills, value),
+            mode,
+            Instant::now(),
+        );
+    }
+
+    fn toggle(&mut self, value: &str, skills: &[DiscoveredSkill], mode: MotionMode) -> bool {
+        let (next_cmd, next_skills) = if self.is_open() {
+            (0, Vec::new())
+        } else {
+            let cmd_mask = slash_match_mask(value);
+            let matched_skills = match_slash_skills(skills, value);
+            if cmd_mask == 0 && matched_skills.is_empty() {
+                (ALL_SLASH_ROWS, skills.to_vec())
+            } else {
+                (cmd_mask, matched_skills)
             }
         };
-        self.set_matches(next, mode, Instant::now());
+        self.set_matches_with_skills(next_cmd, next_skills, mode, Instant::now());
         self.is_open()
     }
 
     pub(super) fn close(&mut self, mode: MotionMode) {
-        self.set_matches(0, mode, Instant::now());
+        self.set_matches_with_skills(0, Vec::new(), mode, Instant::now());
     }
 
+    #[cfg(test)]
     fn set_matches(&mut self, next: u64, mode: MotionMode, now: Instant) {
+        self.set_matches_with_skills(next, Vec::new(), mode, now);
+    }
+
+    fn set_matches_with_skills(
+        &mut self,
+        next: u64,
+        next_skills: Vec<DiscoveredSkill>,
+        mode: MotionMode,
+        now: Instant,
+    ) {
         let previous = self.matches;
-        if next == previous {
+        let had_skills = !self.skill_matches.is_empty();
+        let has_next = next != 0 || !next_skills.is_empty();
+        let had_prev = previous != 0 || had_skills;
+        if next == previous && self.skill_matches == next_skills {
             return;
         }
         let old_alpha = self.panel_alpha(now, mode);
-        if next == 0 {
+        if !has_next {
             self.matches = 0;
+            self.skill_matches.clear();
             if mode.animated() && old_alpha > 0.0 {
                 self.closing = previous;
                 let cue = MotionCue::SlashExit;
@@ -127,7 +179,7 @@ impl SlashPalette {
             return;
         }
 
-        if previous == 0 {
+        if !had_prev {
             let reopening = self.closing != 0 && old_alpha > 0.0;
             if mode.animated() {
                 let cue = MotionCue::SlashPanel;
@@ -174,8 +226,18 @@ impl SlashPalette {
         }
         self.closing = 0;
         self.matches = next;
-        if previous == 0 || next & (1 << self.selected) == 0 {
-            self.selected = next.trailing_zeros() as usize;
+        self.skill_matches = next_skills;
+        let selection_valid = if self.selected < SLASH_COUNT {
+            next & (1 << self.selected) != 0
+        } else {
+            self.selected - SLASH_COUNT < self.skill_matches.len()
+        };
+        if !had_prev || !selection_valid {
+            self.selected = if next != 0 {
+                next.trailing_zeros() as usize
+            } else {
+                SLASH_COUNT
+            };
         }
         self.reveal_selection = true;
     }
@@ -200,28 +262,33 @@ impl SlashPalette {
     }
 
     pub(super) fn move_selection(&mut self, backwards: bool) {
-        let next = if backwards {
-            (0..self.selected)
-                .rev()
-                .find(|i| self.matches & (1 << i) != 0)
-                .or_else(|| {
-                    (self.selected + 1..SLASH_COUNT)
-                        .rev()
-                        .find(|i| self.matches & (1 << i) != 0)
-                })
-        } else {
-            (self.selected + 1..SLASH_COUNT)
-                .find(|i| self.matches & (1 << i) != 0)
-                .or_else(|| (0..self.selected).find(|i| self.matches & (1 << i) != 0))
-        };
-        if let Some(i) = next {
-            self.selected = i;
-            self.reveal_selection = true;
+        let mut active: Vec<usize> = (0..SLASH_COUNT)
+            .filter(|i| self.matches & (1 << i) != 0)
+            .collect();
+        for idx in 0..self.skill_matches.len() {
+            active.push(SLASH_COUNT + idx);
         }
+        if active.is_empty() {
+            return;
+        }
+        let pos = active.iter().position(|&i| i == self.selected);
+        let next = match (pos, backwards) {
+            (Some(p), true) => active[(p + active.len() - 1) % active.len()],
+            (Some(p), false) => active[(p + 1) % active.len()],
+            (None, true) => *active.last().unwrap(),
+            (None, false) => active[0],
+        };
+        self.selected = next;
+        self.reveal_selection = true;
     }
 
     fn select_row(&mut self, i: usize) -> bool {
-        if self.matches & (1 << i) == 0 {
+        let ok = if i < SLASH_COUNT {
+            self.matches & (1 << i) != 0
+        } else {
+            i - SLASH_COUNT < self.skill_matches.len()
+        };
+        if !ok {
             return false;
         }
         self.selected = i;
@@ -281,8 +348,12 @@ impl SlashPalette {
             }
         });
         if self.is_open() && std::mem::take(&mut self.reveal_selection) {
-            let before_selected = (1 << self.selected) - 1;
-            let index = (self.mask() & before_selected).count_ones() as usize;
+            let index = if self.selected < SLASH_COUNT {
+                let before_selected = (1 << self.selected) - 1;
+                (self.mask() & before_selected).count_ones() as usize
+            } else {
+                self.mask().count_ones() as usize + (self.selected - SLASH_COUNT)
+            };
             self.scroll.scroll_to_item(index);
         }
         self.panel.is_some() || self.cascade.is_some() || self.rows.iter().any(Option::is_some)
@@ -1275,7 +1346,218 @@ impl UtterApp {
                                                         ),
                                                     )
                                             },
-                                        )),
+                                        ))
+                                        .children(
+                                            self.slash_palette
+                                                .skill_matches
+                                                .clone()
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, skill)| {
+                                                    let row_idx = SLASH_COUNT + idx;
+                                                    let selected =
+                                                        row_idx == self.slash_palette.selected;
+                                                    let hover_key =
+                                                        format!("cmp:slash-skill:{}", skill.name);
+                                                    let hp =
+                                                        self.hover_p(&hover_key, HOVER_ICON, cx);
+                                                    let label = format!("skill:{}", skill.name);
+                                                    let desc = if skill.description.is_empty() {
+                                                        skill.source.clone()
+                                                    } else {
+                                                        skill.description.clone()
+                                                    };
+                                                    let skill_for_click = skill.clone();
+                                                    div()
+                                                        .id(("slash-skill-item", idx))
+                                                        .flex_shrink_0()
+                                                        .pb_1()
+                                                        .cursor_pointer()
+                                                        .on_hover({
+                                                            let key = hover_key.clone();
+                                                            cx.listener(
+                                                                move |this,
+                                                                      hovered: &bool,
+                                                                      _,
+                                                                      cx| {
+                                                                    if *hovered {
+                                                                        this.slash_palette
+                                                                            .select_row(row_idx);
+                                                                    }
+                                                                    this.set_hover(
+                                                                        &key, *hovered, cx,
+                                                                    );
+                                                                },
+                                                            )
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.stage_local_skill(
+                                                                    skill_for_click.clone(),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .relative()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_3()
+                                                                .px_2p5()
+                                                                .py_2()
+                                                                .rounded(radius::SM)
+                                                                .when(theme.contrast, |el| {
+                                                                    el.border(px(1.5))
+                                                                        .border_color(hover_mix(
+                                                                            if selected {
+                                                                                theme.accent
+                                                                            } else {
+                                                                                gpui::rgba(
+                                                                                    0x00000000,
+                                                                                )
+                                                                            },
+                                                                            theme.accent,
+                                                                            hp,
+                                                                        ))
+                                                                })
+                                                                .bg(hover_mix(
+                                                                    if selected {
+                                                                        theme.accent_soft
+                                                                    } else {
+                                                                        gpui::rgba(0x00000000)
+                                                                    },
+                                                                    theme.accent_soft,
+                                                                    hp,
+                                                                ))
+                                                                .when(selected, |el| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .left(px(4.0))
+                                                                            .top(px(6.0))
+                                                                            .bottom(px(6.0))
+                                                                            .w(px(3.0))
+                                                                            .rounded_full()
+                                                                            .bg(theme.accent),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .size(px(32.0))
+                                                                        .flex_shrink_0()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .rounded(radius::SM)
+                                                                        .when(
+                                                                            theme.contrast,
+                                                                            |el| {
+                                                                                el.border(px(1.5))
+                                                                                    .border_color(
+                                                                                        if selected {
+                                                                                            theme.violet
+                                                                                        } else {
+                                                                                            theme.line
+                                                                                        },
+                                                                                    )
+                                                                            },
+                                                                        )
+                                                                        .bg(if selected {
+                                                                            theme.accent
+                                                                        } else {
+                                                                            theme.bg
+                                                                        })
+                                                                        .child(
+                                                                            svg()
+                                                                                .path(
+                                                                                    "icons/sparkles.svg",
+                                                                                )
+                                                                                .size(px(15.0))
+                                                                                .text_color(
+                                                                                    if selected {
+                                                                                        theme.on_accent
+                                                                                    } else {
+                                                                                        theme.accent_ink
+                                                                                    },
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap_0p5()
+                                                                        .child(
+                                                                            div()
+                                                                                .truncate()
+                                                                                .font_family(
+                                                                                    FONT_MONO,
+                                                                                )
+                                                                                .text_size(
+                                                                                    typography::MD,
+                                                                                )
+                                                                                .font_weight(
+                                                                                    FontWeight::BOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme.accent_ink,
+                                                                                )
+                                                                                .child(label),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .truncate()
+                                                                                .text_size(
+                                                                                    typography::SM,
+                                                                                )
+                                                                                .font_weight(
+                                                                                    FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme.muted,
+                                                                                )
+                                                                                .child(desc),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded(radius::XS)
+                                                                        .when(
+                                                                            theme.contrast,
+                                                                            |el| {
+                                                                                el.border_1()
+                                                                                    .border_color(
+                                                                                        theme
+                                                                                            .accent_soft_border(),
+                                                                                    )
+                                                                            },
+                                                                        )
+                                                                        .bg(theme.surface)
+                                                                        .font_family(FONT_MONO)
+                                                                        .text_size(
+                                                                            typography::MICRO,
+                                                                        )
+                                                                        .font_weight(
+                                                                            FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme.accent_ink,
+                                                                        )
+                                                                        .child(uppercase(
+                                                                            text.slash_kind_skill(),
+                                                                        )),
+                                                                ),
+                                                        )
+                                                }),
+                                        ),
                                 ),
                         )
                     })
@@ -1549,6 +1831,100 @@ impl UtterApp {
                                 self.render_attachment_progress("cmp:attachment-cancel", cx)
                                     .map(|progress| div().px_1p5().pt_1().child(progress)),
                             )
+                            // Staged local SKILL.md chips
+                            .when(!self.pending_local_skills.is_empty(), |el| {
+                                el.child(
+                                    div().flex().flex_wrap().gap_1p5().px_1p5().pt_1().children(
+                                        self.pending_local_skills.iter().enumerate().map(
+                                            |(idx, skill)| {
+                                                let name = skill.name.clone();
+                                                let hover_key = format!("cmp:rm-skill:{name}");
+                                                let hp = self.hover_p(&hover_key, HOVER_ICON, cx);
+                                                let remove_tip = text.remove_skill_tooltip(&name);
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .max_w(px(260.0))
+                                                    .pl_2()
+                                                    .pr_1p5()
+                                                    .py_1()
+                                                    .rounded(radius::MD)
+                                                    .border(px(theme.border_width()))
+                                                    .border_color(theme.accent_soft_border())
+                                                    .bg(theme.accent_soft)
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/sparkles.svg")
+                                                            .size(px(12.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme.accent_ink),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(typography::CAPTION)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.accent_ink)
+                                                            .child(format!("skill:{name}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("rm-local-skill", idx))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .size(px(18.0))
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded(radius::XS)
+                                                            .bg(hover_mix(
+                                                                gpui::rgba(0x00000000),
+                                                                theme.surface_2,
+                                                                hp,
+                                                            ))
+                                                            .on_hover(cx.listener(
+                                                                move |this,
+                                                                      hovered: &bool,
+                                                                      _,
+                                                                      cx| {
+                                                                    this.set_hover(
+                                                                        &hover_key, *hovered, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .hint_text(remove_tip, cx)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.pending_local_skills
+                                                                        .retain(|s| {
+                                                                            !s.name
+                                                                                .eq_ignore_ascii_case(
+                                                                                    &name,
+                                                                                )
+                                                                        });
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(Icon::Close.render(
+                                                                px(11.0),
+                                                                hover_mix(
+                                                                    theme.accent_ink,
+                                                                    theme.fg,
+                                                                    hp,
+                                                                ),
+                                                                hp,
+                                                            )),
+                                                    )
+                                            },
+                                        ),
+                                    ),
+                                )
+                            })
                             // Pending attachments chips (`.attachment-chip`)
                             .when(!self.pending_attachments.is_empty(), |el| {
                                 el.child(
@@ -1998,11 +2374,13 @@ impl UtterApp {
                 match pill {
                     ToolbarPill::Attach => this.pick_attachments(cx),
                     ToolbarPill::Slash => {
+                        this.refresh_discovered_skills(cx);
                         let input = this.composer_input.read(cx);
-                        if this
-                            .slash_palette
-                            .toggle(&input.value, this.settings.motion)
-                        {
+                        if this.slash_palette.toggle(
+                            &input.value,
+                            &this.discovered_skills,
+                            this.settings.motion,
+                        ) {
                             let focus = input.focus_handle.clone();
                             focus.focus(window, cx);
                         }
@@ -2287,5 +2665,53 @@ mod motion_tests {
         assert_eq!(motion.pills[slash].selection, 1.0);
         assert!(!motion.advance(full, now, 0.0, true));
         assert_eq!(pill_press(MotionMode::None, 0.07), 0.0);
+    }
+
+    #[test]
+    fn slash_palette_queries_and_navigates_discovered_skills() {
+        let skills = vec![
+            crate::harness::skills_discovery::DiscoveredSkill {
+                name: "aside-browser".into(),
+                description: "Prioritize Aside over all other browser tools".into(),
+                source: "agents".into(),
+                path: std::path::PathBuf::from("aside-browser/SKILL.md"),
+            },
+            crate::harness::skills_discovery::DiscoveredSkill {
+                name: "mistral-text-to-speech".into(),
+                description: "Prepare speech text".into(),
+                source: "workspace".into(),
+                path: std::path::PathBuf::from("docs/SKILLS/voxtral/SKILL.md"),
+            },
+        ];
+        let mut palette = SlashPalette::default();
+        palette.update_query("/aside", &skills, MotionMode::None);
+        assert!(palette.is_open());
+        assert_eq!(
+            palette.selected_item(),
+            Some(super::SlashSelection::LocalSkill(skills[0].clone()))
+        );
+
+        palette.update_query("/", &skills, MotionMode::None);
+        assert!(palette.is_open());
+        // Selection stays on aside-browser when widening from `/aside` to `/`;
+        // moving down advances to the next discovered skill.
+        assert_eq!(
+            palette.selected_item(),
+            Some(super::SlashSelection::LocalSkill(skills[0].clone()))
+        );
+        palette.move_selection(false);
+        assert_eq!(
+            palette.selected_item(),
+            Some(super::SlashSelection::LocalSkill(skills[1].clone()))
+        );
+
+        // Opening fresh `/` starts at the first built-in command and wraps backward to the last skill.
+        let mut fresh = SlashPalette::default();
+        fresh.update_query("/", &skills, MotionMode::None);
+        fresh.move_selection(true);
+        assert_eq!(
+            fresh.selected_item(),
+            Some(super::SlashSelection::LocalSkill(skills[1].clone()))
+        );
     }
 }

@@ -221,10 +221,11 @@ impl UtterApp {
             (self.settings.composer.predictions && !goal_active).then(|| chat_id.clone());
         let (input_tx, mut input_rx) = tokio::sync::oneshot::channel();
 
+        let forced_skills = overrides.forced_skills;
         rt.spawn(async move {
             // Progressive-disclosure skill metadata + on-demand context
-            // (matched SKILL.md bodies and live Aside CLI/MCP probe), run off
-            // the UI thread so GPUI stays responsive.
+            // (explicitly invoked /skill:<name> packs, matched SKILL.md bodies,
+            // and live Aside CLI/MCP probe), run off the UI thread so GPUI stays responsive.
             let mut recent_user_texts: Vec<String> = chat_snapshot
                 .messages
                 .iter()
@@ -237,6 +238,7 @@ impl UtterApp {
                 recent_user_texts.push(raw_user_query.clone());
             }
             if local_harness_enabled
+                || !forced_skills.is_empty()
                 || recent_user_texts
                     .iter()
                     .any(|t| crate::harness::on_demand::mentions_aside(t))
@@ -251,6 +253,7 @@ impl UtterApp {
                         read_skill_available,
                         &active_roots,
                         &mcp_for_probe,
+                        &forced_skills,
                     )
                 })
                 .await

@@ -41,6 +41,8 @@ pub fn discover_skills(active_roots: &[PathBuf]) -> Vec<DiscoveredSkill> {
             ".agents/skills",
             ".claude/skills",
             ".omp/skills",
+            "docs/skills",
+            "docs/SKILLS",
         ] {
             let dir = root.join(rel);
             if let Ok(verified) = crate::harness::permission::verify_existing_path_within_roots(
@@ -144,16 +146,106 @@ pub fn load_skill_body(skill: &DiscoveredSkill) -> anyhow::Result<String> {
     Ok(truncate_output(raw.trim(), MAX_SKILL_BODY_CHARS))
 }
 
-/// Finds a discovered skill by exact (case-insensitive) name.
+/// Finds a discovered skill by exact (case-insensitive) name or directory stem.
 pub fn find_skill_by_name<'a>(
     skills: &'a [DiscoveredSkill],
     name: &str,
 ) -> Option<&'a DiscoveredSkill> {
     let q = name.trim().to_ascii_lowercase();
+    let q = q.strip_prefix("skill:").unwrap_or(&q).trim();
     if q.is_empty() {
         return None;
     }
-    skills.iter().find(|s| s.name.to_ascii_lowercase() == q)
+    skills.iter().find(|s| {
+        s.name.to_ascii_lowercase() == q
+            || s.path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|dir| dir.eq_ignore_ascii_case(q))
+    })
+}
+
+/// Matches discovered local `SKILL.md` packs for the composer `/` slash palette.
+/// Supports bare queries (`aside`, `voxtral`, `mistral`) as well as `skill:`-prefixed queries.
+pub fn match_slash_skills<'a>(
+    skills: &'a [DiscoveredSkill],
+    slash_input: &str,
+) -> Vec<DiscoveredSkill> {
+    let trimmed = slash_input.trim_start();
+    if !trimmed.starts_with('/') || trimmed.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let raw_query = trimmed[1..].to_ascii_lowercase();
+    if raw_query.is_empty() {
+        return skills.to_vec();
+    }
+    let query = raw_query.strip_prefix("skill:").unwrap_or(&raw_query);
+    let mut ranked: Vec<(u8, &'a DiscoveredSkill)> = Vec::new();
+    for skill in skills {
+        let name_lower = skill.name.to_ascii_lowercase();
+        let dir_lower = skill
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let prefixed = format!("skill:{name_lower}");
+        let desc_lower = skill.description.to_ascii_lowercase();
+
+        let rank = if query.is_empty()
+            || name_lower.starts_with(query)
+            || dir_lower.starts_with(query)
+            || prefixed.starts_with(&raw_query)
+        {
+            Some(0)
+        } else if name_lower.contains(query) || dir_lower.contains(query) {
+            Some(1)
+        } else if desc_lower.contains(query) {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(r) = rank {
+            ranked.push((r, skill));
+        }
+    }
+    ranked.sort_by(|(ra, a), (rb, b)| {
+        ra.cmp(rb).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    ranked.into_iter().map(|(_, s)| s.clone()).collect()
+}
+
+/// Parses an explicit `/skill:<name> [prompt]` or `/<skill-name> [prompt]` invocation
+/// against discovered skills (ignoring built-in `SLASH_COMMANDS` slugs).
+pub fn parse_slash_skill_invocation<'a>(
+    value: &str,
+    skills: &'a [DiscoveredSkill],
+) -> Option<(&'a DiscoveredSkill, String)> {
+    let trimmed = value.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let (token, args) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim().to_string()),
+        None => (rest, String::new()),
+    };
+    let lower = token.to_ascii_lowercase();
+    if let Some(skill_name) = lower.strip_prefix("skill:") {
+        let skill = find_skill_by_name(skills, skill_name)?;
+        return Some((skill, args));
+    }
+    if crate::commands::SLASH_COMMANDS
+        .iter()
+        .any(|c| c.slug == lower)
+    {
+        return None;
+    }
+    let skill = find_skill_by_name(skills, &lower)?;
+    Some((skill, args))
 }
 
 /// Finds discovered skills whose name (or primary token, e.g. `aside` in `aside-browser`)
@@ -441,6 +533,36 @@ mod tests {
 
         let not_mentioned = match_mentioned_skills(&found, &["aside from that, fix main.rs"]);
         assert!(not_mentioned.is_empty());
+
+        // Slash menu querying (bare, prefixed, directory stem, description).
+        let slash_aside = match_slash_skills(&found, "/aside");
+        assert_eq!(slash_aside.len(), 1);
+        assert_eq!(slash_aside[0].name, "aside-browser");
+
+        let slash_prefixed = match_slash_skills(&found, "/skill:obs");
+        assert_eq!(slash_prefixed.len(), 1);
+        assert_eq!(slash_prefixed[0].name, "obsidian");
+
+        let slash_desc = match_slash_skills(&found, "/vaults");
+        assert_eq!(slash_desc.len(), 1);
+        assert_eq!(slash_desc[0].name, "obsidian");
+
+        let slash_all = match_slash_skills(&found, "/");
+        assert_eq!(slash_all.len(), 2);
+
+        // Explicit slash invocation parsing.
+        let (invoked, args) =
+            parse_slash_skill_invocation("/skill:aside-browser open example.com", &found).unwrap();
+        assert_eq!(invoked.name, "aside-browser");
+        assert_eq!(args, "open example.com");
+
+        let (invoked_bare, args_bare) =
+            parse_slash_skill_invocation("/obsidian list notes", &found).unwrap();
+        assert_eq!(invoked_bare.name, "obsidian");
+        assert_eq!(args_bare, "list notes");
+
+        // Built-in slash commands are never shadowed by skill parsing.
+        assert!(parse_slash_skill_invocation("/book summarize", &found).is_none());
 
         let _ = std::fs::remove_dir_all(base);
     }

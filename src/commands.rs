@@ -24,7 +24,7 @@ pub enum SlashCommandKind {
     Action,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommandDef {
     pub id: SlashCommandId,
     pub slug: &'static str,

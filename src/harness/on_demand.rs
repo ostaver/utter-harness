@@ -142,6 +142,7 @@ pub fn build_turn_dynamic_context(
     read_skill_available: bool,
     active_roots: &[PathBuf],
     mcp: &McpStatusSnapshot,
+    forced_skills: &[crate::harness::skills_discovery::DiscoveredSkill],
 ) -> Option<String> {
     let mut sections: Vec<String> = Vec::new();
 
@@ -174,11 +175,33 @@ pub fn build_turn_dynamic_context(
         sections.push(idx);
     }
 
-    // 2. Pull full SKILL.md body on demand for any skill explicitly mentioned by the user (cap 2).
+    // 2. Pull full SKILL.md bodies explicitly selected via `/skill:<name>` or
+    //    mentioned in the user's message(s), deduplicated by skill name.
+    let mut injected_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut forced_mentions_aside = false;
+    for skill in forced_skills {
+        let key = skill.name.to_ascii_lowercase();
+        if !injected_names.insert(key.clone()) {
+            continue;
+        }
+        if key.contains("aside") {
+            forced_mentions_aside = true;
+        }
+        if let Ok(body) = crate::harness::skills_discovery::load_skill_body(skill) {
+            sections.push(format!(
+                "<on_demand_context topic=\"skill:{}\" path=\"{}\">\n{}\n</on_demand_context>",
+                skill.name,
+                skill.path.display(),
+                body
+            ));
+        }
+    }
+
     if !discovered_skills.is_empty() {
         for skill in
             crate::harness::skills_discovery::match_mentioned_skills(&discovered_skills, user_texts)
                 .into_iter()
+                .filter(|s| injected_names.insert(s.name.to_ascii_lowercase()))
                 .take(2)
         {
             if let Ok(body) = crate::harness::skills_discovery::load_skill_body(skill) {
@@ -192,8 +215,9 @@ pub fn build_turn_dynamic_context(
         }
     }
 
-    // 3. Live Aside CLI/app/MCP probe when the user explicitly mentions Aside.
-    if user_texts.iter().any(|t| mentions_aside(t)) {
+    // 3. Live Aside CLI/app/MCP probe when the user explicitly mentions Aside
+    //    or invokes an Aside skill.
+    if forced_mentions_aside || user_texts.iter().any(|t| mentions_aside(t)) {
         let probe = probe_aside(shell_available, mcp);
         sections.push(render_aside_context(&probe, shell_available));
     }
@@ -623,6 +647,44 @@ mod tests {
         assert!(!rendered.contains("Should be skipped."));
         assert!(rendered.contains("Always run cargo test."));
         assert!(rendered.contains("(sticky-rules)"));
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn forced_skills_inject_body_into_context_even_without_harness_or_mention() {
+        let base = std::env::temp_dir().join(format!(
+            "utter-forced-skill-test-{}",
+            crate::harness::test_unique_id()
+        ));
+        let skill_dir = base.join("docs/SKILLS/voxtral");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: mistral-text-to-speech\ndescription: Prepare speech text\n---\n# Voxtral\nUse [pause] tags.",
+        )
+        .unwrap();
+
+        let skill = crate::harness::skills_discovery::DiscoveredSkill {
+            name: "mistral-text-to-speech".into(),
+            description: "Prepare speech text".into(),
+            source: "workspace".into(),
+            path: skill_file,
+        };
+        let mcp = McpStatusSnapshot::empty(base.join("mcp.json"));
+        let rendered = build_turn_dynamic_context(
+            &["Read this paragraph aloud"],
+            false,
+            false,
+            false,
+            &[],
+            &mcp,
+            &[skill],
+        )
+        .expect("forced skill context");
+        assert!(rendered.contains("<on_demand_context topic=\"skill:mistral-text-to-speech\""));
+        assert!(rendered.contains("Use [pause] tags."));
 
         let _ = std::fs::remove_dir_all(base);
     }
