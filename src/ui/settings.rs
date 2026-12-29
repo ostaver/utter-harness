@@ -911,7 +911,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Providers,
             title: text.provider_connection(),
             description: text.settings_sub_providers(),
-            keywords: "provider chatgpt oauth sign in api key openai mistral openrouter local ollama llama.cpp custom base url preset",
+            keywords: "provider chatgpt oauth sign in api key openai anthropic claude gemini google xai grok mistral openrouter deepseek groq moonshot zai minimax together fireworks cerebras nvidia github copilot opencode subq local ollama llama.cpp custom base url preset",
         },
         SettingsSearchEntry {
             id: "web-search",
@@ -1581,10 +1581,17 @@ impl UtterApp {
         }
 
         // Provider presets & Web search backend pills
-        let effective_base = self
-            .env
-            .effective_api_base_url(&self.settings)
-            .trim_end_matches('/');
+        let effective_base = self.env.effective_api_base_url(&self.settings);
+        let resolved_preset = crate::providers::registry::resolve(effective_base).map(|p| p.id);
+        let effective_base_trimmed = effective_base.trim().trim_end_matches('/');
+        for provider in crate::providers::registry::api_presets() {
+            let target = resolved_preset == Some(provider.id);
+            let entry = ui
+                .pill_active
+                .entry(provider.id)
+                .or_insert(if target { 1.0 } else { 0.0 });
+            running |= mode.approach(MotionCue::SettingsSelection, entry, target, dt);
+        }
         let active_web = self
             .settings
             .web_search_provider
@@ -1593,20 +1600,8 @@ impl UtterApp {
         let web_auto = active_web.is_empty() || active_web == "auto";
         for (key, target) in [
             (
-                "preset:openai",
-                effective_base == "https://api.openai.com/v1",
-            ),
-            (
-                "preset:mistral",
-                effective_base == "https://api.mistral.ai/v1",
-            ),
-            (
-                "preset:openrouter",
-                effective_base == "https://openrouter.ai/api/v1",
-            ),
-            (
-                "preset:ollama",
-                effective_base == "http://localhost:11434/v1",
+                "ollama",
+                effective_base_trimmed == "http://localhost:11434/v1",
             ),
             ("web:auto", web_auto),
             ("web:tavily", active_web == "tavily"),
@@ -5962,44 +5957,42 @@ impl UtterApp {
                 .into_any_element()
         } else {
             let effective_base = self.env.effective_api_base_url(&self.settings);
-            let presets = [
-                (
-                    "set:preset:openai",
-                    "preset:openai",
-                    "OpenAI",
-                    "https://api.openai.com/v1",
-                ),
-                (
-                    "set:preset:mistral",
-                    "preset:mistral",
-                    "Mistral",
-                    "https://api.mistral.ai/v1",
-                ),
-                (
-                    "set:preset:openrouter",
-                    "preset:openrouter",
-                    "OpenRouter",
-                    "https://openrouter.ai/api/v1",
-                ),
-                (
-                    "set:preset:ollama",
-                    "preset:ollama",
-                    "Ollama",
-                    "http://localhost:11434/v1",
-                ),
-            ];
+            let mut presets: Vec<(&'static str, String, &'static str, &'static str)> =
+                crate::providers::registry::api_presets()
+                    .map(|provider| {
+                        (
+                            provider.id,
+                            format!("set:preset:{}", provider.id),
+                            provider.label,
+                            provider.base_url,
+                        )
+                    })
+                    .collect();
+            presets.push((
+                "ollama",
+                "set:preset:ollama".into(),
+                "Ollama",
+                "http://localhost:11434/v1",
+            ));
+            let resolved_preset = crate::providers::registry::resolve(effective_base).map(|p| p.id);
+            let effective_base_trimmed = effective_base.trim().trim_end_matches('/');
             let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
-            for (hover_key, pill_key, label, url) in presets {
-                let active = effective_base.trim_end_matches('/') == url;
-                let ap = self.settings_ui.pill_p(pill_key, active);
+            for (provider_id, hover_key, label, url) in presets {
+                let active = if provider_id == "ollama" {
+                    effective_base_trimmed == url
+                } else {
+                    resolved_preset == Some(provider_id)
+                };
+                let ap = self.settings_ui.pill_p(provider_id, active);
                 let hp = if active {
                     0.0
                 } else {
-                    self.hover_p(hover_key, HOVER_CONTROL, cx)
+                    self.hover_p(&hover_key, HOVER_CONTROL, cx)
                 };
+                let hover_id = hover_key.clone();
                 preset_row = preset_row.child(
                     div()
-                        .id(hover_key)
+                        .id(hover_id)
                         .cursor_pointer()
                         .px_2p5()
                         .py_1()
@@ -6024,7 +6017,7 @@ impl UtterApp {
                             ap,
                         ))
                         .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                            this.set_hover(hover_key, *h, cx);
+                            this.set_hover(&hover_key, *h, cx);
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -6071,16 +6064,24 @@ impl UtterApp {
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1p5()
                                 .child(field_label(theme, text.provider_presets()))
-                                .child(preset_row),
+                                .child(preset_row)
+                                .child(
+                                    div()
+                                        .text_size(typography::CAPTION)
+                                        .text_color(theme.muted)
+                                        .child(text.provider_api_key_note()),
+                                ),
                         )
                         .child(settings_action_btn(
                             "refresh-models-btn",

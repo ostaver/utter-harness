@@ -290,25 +290,27 @@ impl UtterApp {
         }
         chat.updated_at = chrono::Utc::now().timestamp_millis();
         chat.invalidate_prediction();
-        let pricing = if model == route.model {
-            route.pricing
+        let (pricing, reasoning, efforts) = if model == route.model {
+            (route.pricing, route.reasoning, route.efforts.clone())
         } else {
             // A verifier can select a different model, not another endpoint.
             let current = self.resolve_route();
-            let discovered =
+            let meta =
                 if current.base_url == route.base_url && current.protocol == route.protocol {
                     self.models
                         .iter()
                         .find(|m| m.id == model)
-                        .and_then(|m| m.metadata.pricing)
+                        .map(|m| m.metadata.clone())
                 } else {
                     None
-                };
-            discovered
+                }
                 .or_else(|| {
-                    crate::catalog::lookup(&route.base_url, route.protocol, &model)?.pricing
-                })
-                .unwrap_or_default()
+                    crate::catalog::lookup(&route.base_url, route.protocol, &model).cloned()
+                });
+            match meta {
+                Some(m) => (m.pricing.unwrap_or_default(), m.reasoning, m.efforts),
+                None => (Default::default(), None, Vec::new()),
+            }
         };
         let token = self.begin_generation(
             &id,
@@ -324,7 +326,11 @@ impl UtterApp {
             protocol: route.protocol,
             chatgpt_auth: route.chatgpt_auth.clone(),
             temperature: 0.0,
-            reasoning_effort: self.effective_reasoning_effort(),
+            reasoning_effort: crate::catalog::effort(
+                reasoning,
+                &efforts,
+                self.effective_reasoning_effort(),
+            ),
             timeout_ms: self.env.request_timeout_ms,
             stream_include_usage: self.env.stream_include_usage,
             tools: None,

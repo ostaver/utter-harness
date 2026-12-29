@@ -160,6 +160,8 @@ impl UtterApp {
             &route.efforts,
             self.effective_reasoning_effort(),
         );
+        let route_reasoning = route.reasoning;
+        let route_efforts = route.efforts.clone();
         let temperature = self.settings.temperature;
         let stream_include_usage = self.env.stream_include_usage;
         let timeout_ms = if book_mode {
@@ -307,11 +309,13 @@ impl UtterApp {
                     } else {
                         None
                     };
-                    if let Some(ref s) = scout
-                        && let Some(ref r) = s.reasoning
-                        && r == "low"
-                    {
-                        effective_reasoning = "low".to_string();
+                    if let Some(ref s) = scout {
+                        effective_reasoning = apply_book_scout_reasoning(
+                            &effective_reasoning,
+                            s.reasoning.as_deref(),
+                            route_reasoning,
+                            &route_efforts,
+                        );
                     }
                     // Count only the active post-compaction history in chars (not UTF-8 bytes).
                     let active_slice = match crate::compaction::compaction_split_index(
@@ -712,5 +716,80 @@ impl UtterApp {
             }
         })
         .detach();
+    }
+}
+
+/// Apply Book Scout's `"low"` downgrade while respecting catalog non-reasoning
+/// models, advertised effort tiers, and explicit user opt-outs (`none`/`off`/
+/// `disabled`/`minimal`).
+fn apply_book_scout_reasoning(
+    current: &str,
+    scout_reasoning: Option<&str>,
+    model_reasoning: Option<bool>,
+    model_efforts: &[String],
+) -> String {
+    if scout_reasoning != Some("low") {
+        return current.to_string();
+    }
+    let lowered = current.trim().to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "none" | "off" | "disabled" | "minimal" | "min"
+    ) {
+        return current.to_string();
+    }
+    crate::catalog::effort(model_reasoning, model_efforts, "low".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_book_scout_reasoning;
+
+    #[test]
+    fn book_scout_low_respects_catalog_and_user_opt_out() {
+        // Non-reasoning catalog model stays disabled even when scout asks for low.
+        assert_eq!(
+            apply_book_scout_reasoning("", Some("low"), Some(false), &[]),
+            ""
+        );
+        assert_eq!(
+            apply_book_scout_reasoning(
+                "",
+                Some("low"),
+                Some(false),
+                &["low".into(), "high".into()]
+            ),
+            ""
+        );
+        // Reasoning model downgrades high -> low and clamps to supported tiers.
+        assert_eq!(
+            apply_book_scout_reasoning("high", Some("low"), Some(true), &[]),
+            "low"
+        );
+        assert_eq!(
+            apply_book_scout_reasoning(
+                "high",
+                Some("low"),
+                Some(true),
+                &["medium".into(), "high".into()]
+            ),
+            "medium"
+        );
+        // Explicit user opt-outs or lighter tiers are never raised to low.
+        for kept in ["none", "off", "disabled", "minimal", "NONE"] {
+            assert_eq!(
+                apply_book_scout_reasoning(kept, Some("low"), Some(true), &[]),
+                kept
+            );
+        }
+        // Non-"low" scout advice leaves current reasoning unchanged.
+        assert_eq!(
+            apply_book_scout_reasoning("high", Some("high"), Some(true), &[]),
+            "high"
+        );
+        assert_eq!(
+            apply_book_scout_reasoning("medium", None, Some(true), &[]),
+            "medium"
+        );
     }
 }

@@ -3205,7 +3205,11 @@ impl UtterApp {
         if !self.settings.reasoning_effort.trim().is_empty() {
             self.settings.reasoning_effort.trim().to_string()
         } else if self.is_openai_provider() {
-            crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string()
+            if self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt {
+                crate::chatgpt_auth::DEFAULT_CHATGPT_REASONING_EFFORT.to_string()
+            } else {
+                crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string()
+            }
         } else {
             self.env.default_reasoning_effort.clone()
         }
@@ -3403,7 +3407,7 @@ impl UtterApp {
             && self.settings.reasoning_effort.trim().is_empty()
         {
             self.settings.reasoning_effort =
-                crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string();
+                crate::chatgpt_auth::DEFAULT_CHATGPT_REASONING_EFFORT.to_string();
         }
         self.chatgpt_sign_in_error = None;
         self.cancel_prediction();
@@ -3548,15 +3552,8 @@ impl UtterApp {
                     this.chatgpt_sign_in_url = None;
                     match result {
                         Ok(auth) => {
-                            this.settings.chatgpt_auth = auth;
-                            this.settings.provider_mode =
-                                Some(crate::models::ProviderMode::ChatGpt);
                             this.reset_model_selection();
-                            if this.settings.reasoning_effort.trim().is_empty() {
-                                this.settings.reasoning_effort =
-                                    crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT
-                                        .to_string();
-                            }
+                            crate::provider::sign_in_chatgpt(&mut this.settings, auth);
                             this.chatgpt_sign_in_error = None;
                             this.cancel_prediction();
                             this.persist();
@@ -3707,13 +3704,16 @@ impl UtterApp {
                     .is_signed_in()
                     .then(|| self.settings.chatgpt_auth.clone()),
             ),
-            crate::models::ProviderMode::ApiKey => (
-                self.env.effective_api_base_url(&self.settings).to_string(),
-                self.env.effective_api_key(&self.settings).to_string(),
-                crate::provider::default_model(&self.env, &self.settings, &[]).to_string(),
-                crate::provider::ApiProtocol::ChatCompletions,
-                None,
-            ),
+            crate::models::ProviderMode::ApiKey => {
+                let base = self.env.effective_api_base_url(&self.settings);
+                (
+                    base.to_string(),
+                    self.env.effective_api_key(&self.settings).to_string(),
+                    crate::provider::default_model(&self.env, &self.settings, &[]).to_string(),
+                    crate::providers::registry::protocol_for_base(base),
+                    None,
+                )
+            }
         };
         let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();

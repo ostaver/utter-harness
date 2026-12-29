@@ -103,6 +103,11 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
 });
 
 fn provider(base: &str, protocol: ApiProtocol) -> &'static str {
+    if let Some(p) = crate::providers::registry::for_route(base, protocol)
+        .or_else(|| crate::providers::registry::resolve(base))
+    {
+        return p.id;
+    }
     if protocol == ApiProtocol::OpenAiResponses {
         return "openai-codex";
     }
@@ -110,48 +115,37 @@ fn provider(base: &str, protocol: ApiProtocol) -> &'static str {
         return "";
     };
     match url.host_str().unwrap_or_default() {
-        "api.openai.com" => "openai",
-        "api.mistral.ai" => "mistral",
-        "openrouter.ai" => "openrouter",
-        "api.subq.ai" => "subq",
-        "api.deepseek.com" => "deepseek",
-        "api.anthropic.com" => "anthropic",
-        "generativelanguage.googleapis.com" => "google",
-        "api.x.ai" => "xai",
-        "api.groq.com" => "groq",
-        "api.moonshot.ai" | "api.moonshot.cn" => "moonshot",
-        "api.z.ai" => "zai",
-        "api.together.xyz" | "api.together.ai" => "together",
-        "api.fireworks.ai" => "fireworks",
-        "api.cerebras.ai" => "cerebras",
-        "api.minimax.io" => "minimax",
-        "integrate.api.nvidia.com" => "nvidia",
-        "api.githubcopilot.com" => "github-copilot",
+        "api.moonshot.cn" => "moonshot",
+        "api.together.ai" => "together",
         "opencode.ai" if url.path().contains("/go/") => "opencode-go",
         "opencode.ai" => "opencode-zen",
-        _ => "",
+        host => crate::providers::registry::PROVIDERS
+            .iter()
+            .find(|p| {
+                p.id != "openai-codex"
+                    && reqwest::Url::parse(p.base_url).is_ok_and(|u| u.host_str() == Some(host))
+            })
+            .map(|p| p.id)
+            .unwrap_or(""),
     }
 }
 
 pub fn default_id(base: &str, protocol: ApiProtocol) -> &'static str {
-    match provider(base, protocol) {
-        "openai-codex" => crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
-        "openai" => "gpt-6.3-astra",
-        "mistral" => "mistral-large-latest",
-        "openrouter" => "openrouter/auto",
-        "subq" => crate::models::DEFAULT_SUBQ_MODEL,
-        "deepseek" => "deepseek-v4-pro",
-        "google" => "gemini-flash-latest",
-        "xai" => "grok-4.7",
-        "groq" => "llama-3.3-70b-versatile",
-        "moonshot" => "kimi-k3.1-pro",
-        "zai" => "glm-5.4",
-        _ => "",
-    }
+    let id = provider(base, protocol);
+    crate::providers::registry::PROVIDERS
+        .iter()
+        .find(|provider| provider.id == id)
+        .map(|provider| provider.default_model)
+        .unwrap_or("")
 }
 
 fn find(provider: &str, id: &str) -> Option<&'static Metadata> {
     let rows = CATALOG.models.get(provider)?;
+    let id = if provider == "google" {
+        id.trim().trim_start_matches("models/")
+    } else {
+        id
+    };
     rows.get(id).or_else(|| {
         // OpenAI often returns an exact dated snapshot of an undated alias.
         let (alias, date) = id.split_at_checked(id.len().checked_sub(11)?)?;
@@ -240,6 +234,7 @@ pub fn model(base: &str, protocol: ApiProtocol, id: &str, entry: &Value) -> Prov
         &entry["max_context_length"],
         &entry["max_context_window"],
         &entry["contextWindow"],
+        &entry["inputTokenLimit"],
         &top["context_length"],
         &entry["limit"]["context"],
         &entry["meta"]["n_ctx_train"],
@@ -251,6 +246,7 @@ pub fn model(base: &str, protocol: ApiProtocol, id: &str, entry: &Value) -> Prov
     m.max_tokens = [
         &entry["max_output_tokens"],
         &entry["max_completion_tokens"],
+        &entry["outputTokenLimit"],
         &top["max_completion_tokens"],
         &entry["maxTokens"],
         &entry["limit"]["output"],
@@ -260,7 +256,8 @@ pub fn model(base: &str, protocol: ApiProtocol, id: &str, entry: &Value) -> Prov
     .or(m.max_tokens);
     if let Some(name) = entry["display_name"]
         .as_str()
-        .or_else(|| entry["name"].as_str())
+        .or_else(|| entry["displayName"].as_str())
+        .or_else(|| entry["name"].as_str().filter(|n| !n.starts_with("models/")))
     {
         m.name = Some(name.to_owned());
     }
@@ -335,12 +332,27 @@ pub fn discovered(base: &str, protocol: ApiProtocol, value: &Value) -> Vec<Provi
         let Some(id) = entry["slug"]
             .as_str()
             .or_else(|| entry["id"].as_str())
+            .or_else(|| {
+                entry["name"]
+                    .as_str()
+                    .map(|name| name.rsplit('/').next().unwrap_or(name))
+            })
             .map(str::trim)
         else {
             continue;
         };
         if entry["visibility"].as_str().is_some_and(|s| s != "list")
             || entry["capabilities"]["completion_chat"] == false
+            || entry["supportedGenerationMethods"]
+                .as_array()
+                .is_some_and(|methods| {
+                    !methods.iter().any(|method| {
+                        matches!(
+                            method.as_str(),
+                            Some("generateContent" | "streamGenerateContent")
+                        )
+                    })
+                })
             || !is_chat_capable_model(id)
             || !seen.insert(id)
         {
@@ -527,5 +539,34 @@ mod tests {
         let p = price(&json!({"cost":{"input":1,"output":2,"longContext":{"inputThreshold":100,"input":3,"output":4}}})).unwrap();
         assert_eq!(p.estimate(100, 20, 0, 1), 102.0 / 1e6);
         assert_eq!(p.estimate(101, 20, 0, 1), 307.0 / 1e6);
+    }
+
+    #[test]
+    fn effort_clears_non_reasoning_models_and_clamps_to_supported_levels() {
+        assert_eq!(effort(Some(false), &[], "low".into()), "");
+        assert_eq!(
+            effort(Some(false), &["low".into(), "high".into()], "low".into()),
+            ""
+        );
+        assert_eq!(
+            effort(Some(true), &["medium".into(), "high".into()], "low".into()),
+            "medium"
+        );
+        assert_eq!(effort(None, &[], "low".into()), "low");
+    }
+
+    #[test]
+    fn gemini_lookup_and_legacy_normalize_models_prefix() {
+        let base = "https://generativelanguage.googleapis.com/v1beta";
+        let prefixed = lookup(base, ApiProtocol::Gemini, "models/gemini-2.0-flash")
+            .expect("prefixed gemini-2.0-flash");
+        assert_eq!(prefixed.reasoning, Some(false));
+        assert!(prefixed.context_window.is_some());
+        let plain = lookup(base, ApiProtocol::Gemini, "gemini-2.0-flash").unwrap();
+        assert_eq!(prefixed.context_window, plain.context_window);
+        assert_eq!(
+            legacy("models/gemini-2.0-flash").and_then(|m| m.reasoning),
+            Some(false)
+        );
     }
 }

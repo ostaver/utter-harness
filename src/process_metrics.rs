@@ -108,17 +108,14 @@ fn resident_bytes() -> Option<u64> {
     use std::io::Read as _;
 
     // Unlike statm, smaps_rollup reports RSS without the kernel's batched accounting.
-    // Rss is the second line; the remaining breakdown is not needed.
-    let mut head = [0; 256];
+    // Rss is the second line; read only the head without failing on shorter files.
+    let mut head = String::new();
     std::fs::File::open("/proc/self/smaps_rollup")
         .ok()?
-        .read_exact(&mut head)
+        .take(512)
+        .read_to_string(&mut head)
         .ok()?;
-    let rss = std::str::from_utf8(&head)
-        .ok()?
-        .lines()
-        .nth(1)?
-        .strip_prefix("Rss:")?;
+    let rss = head.lines().find_map(|line| line.strip_prefix("Rss:"))?;
     rss.split_ascii_whitespace()
         .next()?
         .parse::<u64>()

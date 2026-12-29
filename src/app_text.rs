@@ -158,6 +158,7 @@ labels! {
     chatgpt_toast_signed_out => "chatgpt.toast.signed_out", "Signed out of ChatGPT.";
     chatgpt_open_browser_again => "chatgpt.open_browser", "Open browser";
     provider_presets => "provider.presets", "Presets";
+    provider_api_key_note => "provider.api_key_note", "ChatGPT subscription sign-in is separate. These providers use an API key; GitHub Copilot accepts a user token from an OAuth app you register.";
     provider_request_failed => "provider.request_failed", "Could not reach the provider. Check the address and your connection.";
     connection_timeout => "connection.timeout", "Timed out connecting to the provider.";
     stream_idle_timeout => "stream.idle_timeout", "The provider stopped sending data and the connection timed out.";

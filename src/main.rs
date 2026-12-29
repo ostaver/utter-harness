@@ -20,6 +20,7 @@ mod prediction;
 mod prediction_usage;
 mod process_metrics;
 mod provider;
+mod providers;
 mod shutdown;
 mod skills;
 mod sse;

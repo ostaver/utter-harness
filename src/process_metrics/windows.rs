@@ -138,11 +138,12 @@ impl GpuQuery {
             // SAFETY: on success PDH supplies null-terminated instance names in
             // the live buffer. The prefix has no null, so matching stops before
             // reading past any terminator, including shorter names.
-            if self
-                .pid_prefix
-                .iter()
-                .enumerate()
-                .all(|(i, ch)| unsafe { *item.szName.add(i) } == *ch)
+            if !item.szName.is_null()
+                && self
+                    .pid_prefix
+                    .iter()
+                    .enumerate()
+                    .all(|(i, ch)| unsafe { *item.szName.add(i) } == *ch)
             {
                 if !matches!(
                     item.FmtValue.CStatus,

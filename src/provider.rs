@@ -10,6 +10,8 @@ pub enum ApiProtocol {
     #[default]
     ChatCompletions,
     OpenAiResponses,
+    Anthropic,
+    Gemini,
 }
 
 #[derive(Clone)]
@@ -30,6 +32,13 @@ fn is_subq(env: &EnvConfig, model: &str) -> bool {
         && !model.is_empty()
         && (model == env.effective_subq_model()
             || (model.starts_with(['s', 'S']) && is_subq_savant_model(model)))
+}
+
+pub fn sign_in_chatgpt(settings: &mut Settings, auth: ChatGptAuth) {
+    settings.chatgpt_auth = auth;
+    settings.provider_mode = Some(ProviderMode::ChatGpt);
+    crate::chatgpt_auth::DEFAULT_CHATGPT_REASONING_EFFORT
+        .clone_into(&mut settings.reasoning_effort);
 }
 
 pub fn default_model<'a>(
@@ -54,12 +63,17 @@ pub fn default_model<'a>(
     {
         return configured;
     }
+    if mode == ProviderMode::ChatGpt && models.iter().any(|m| m.id == DEFAULT_CHATGPT_MODEL) {
+        return DEFAULT_CHATGPT_MODEL;
+    }
     if let Some(model) = first {
         return &model.id;
     }
     let fallback = match mode {
         ProviderMode::ChatGpt => DEFAULT_CHATGPT_MODEL,
-        ProviderMode::ApiKey => catalog::default_id(base, ApiProtocol::ChatCompletions),
+        ProviderMode::ApiKey => {
+            catalog::default_id(base, crate::providers::registry::protocol_for_base(base))
+        }
         ProviderMode::Local => unreachable!(),
     };
     if is_subq(env, fallback) { "" } else { fallback }
@@ -103,10 +117,11 @@ impl<'a> Selection<'a> {
             ),
             _ if subq => (env.effective_subq_base_url(), ApiProtocol::ChatCompletions),
             ProviderMode::ChatGpt => (CHATGPT_API_BASE_URL, ApiProtocol::OpenAiResponses),
-            ProviderMode::ApiKey => (
-                env.effective_api_base_url(settings),
-                ApiProtocol::ChatCompletions,
-            ),
+            ProviderMode::ApiKey => {
+                let base = env.effective_api_base_url(settings);
+                let protocol = crate::providers::registry::protocol_for_base(base);
+                (base, protocol)
+            }
         };
         Self {
             model,
@@ -397,6 +412,36 @@ mod tests {
     }
 
     #[test]
+    fn subscription_login_prefers_astra_low_but_respects_availability_and_switches() {
+        let env = EnvConfig::load();
+        let mut settings = Settings {
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        };
+        sign_in_chatgpt(&mut settings, ChatGptAuth::default());
+        let models = catalog::discovered(
+            CHATGPT_API_BASE_URL,
+            ApiProtocol::OpenAiResponses,
+            &serde_json::json!({"models":[{"slug":"other","is_default":true},{"slug":"gpt-6.3-astra"}]}),
+        );
+        let route = Route::resolve(&env, &settings, &models, None);
+        assert_eq!(route.model, "gpt-6.3-astra");
+        assert_eq!(
+            catalog::effort(
+                route.reasoning,
+                &route.efforts,
+                settings.reasoning_effort.clone()
+            ),
+            "low"
+        );
+        assert_eq!(default_model(&env, &settings, &models[..1]), "other");
+        assert_eq!(
+            Route::resolve(&env, &settings, &models, Some("other")).model,
+            "other"
+        );
+    }
+
+    #[test]
     fn signed_in_chatgpt_route_uses_oauth_token_even_if_env_key_exists() {
         let mut env = EnvConfig::load();
         env.api_key = "env-key".into();
@@ -431,5 +476,22 @@ mod tests {
         assert_eq!(Route::resolve(&env, &settings, &[], None).model, "gpt-5");
         settings.provider_mode = Some(ProviderMode::ChatGpt);
         assert_eq!(Route::resolve(&env, &settings, &[], None).model, "gpt-5");
+    }
+
+    #[test]
+    fn gemini_route_resolves_catalog_metadata_for_prefixed_model_id() {
+        let mut env = EnvConfig::load();
+        env.api_key = "gm-key".into();
+        env.api_base_url = "https://generativelanguage.googleapis.com/v1beta".into();
+        let settings = Settings {
+            provider_mode: Some(ProviderMode::ApiKey),
+            model: "models/gemini-2.0-flash".into(),
+            ..Default::default()
+        };
+        let route = Route::resolve(&env, &settings, &[], None);
+        assert_eq!(route.protocol, ApiProtocol::Gemini);
+        assert_eq!(route.reasoning, Some(false));
+        assert!(route.context_window.is_some());
+        assert!(route.pricing.known());
     }
 }
