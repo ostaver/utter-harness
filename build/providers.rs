@@ -132,8 +132,7 @@ pub fn compile() {
         let auth = match (p.auth.as_str(), protocol) {
             ("chatgpt-oauth", "OpenAiResponses")
                 if id == "openai-codex"
-                    && p.base_url == "https://api.openai.com/v1"
-                    && p.aliases.is_empty() =>
+                    && p.base_url == "https://chatgpt.com/backend-api/codex" =>
             {
                 "ChatGpt"
             }

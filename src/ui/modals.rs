@@ -1247,51 +1247,63 @@ impl UtterApp {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .when(refresh, |el| el.child(
-                                        div()
-                                            .id("usage-refresh-btn")
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(radius::SM)
-                                            .border(px(theme.border_width()))
-                                            .border_color(hover_mix(
-                                                theme.hairline(),
-                                                theme.accent,
-                                                hp_refresh,
-                                            ))
-                                            .bg(hover_mix(theme.bg, theme.surface_2, hp_refresh))
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.fg)
-                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                this.set_hover("usage:refresh", *hovered, cx);
-                                            }))
-                                            .when(interactive, |el| {
-                                                el.on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.usage_bars_opened_at = this
-                                                            .settings
-                                                            .motion
-                                                            .animated()
-                                                            .then(Instant::now);
-                                                        this.refresh_usage_quota(cx);
-                                                    }),
+                                    .when(refresh, |el| {
+                                        el.child(
+                                            div()
+                                                .id("usage-refresh-btn")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(radius::SM)
+                                                .border(px(theme.border_width()))
+                                                .border_color(hover_mix(
+                                                    theme.hairline(),
+                                                    theme.accent,
+                                                    hp_refresh,
+                                                ))
+                                                .bg(hover_mix(
+                                                    theme.bg,
+                                                    theme.surface_2,
+                                                    hp_refresh,
+                                                ))
+                                                .font_family(FONT_MONO)
+                                                .text_size(typography::CAPTION)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg)
+                                                .on_hover(cx.listener(
+                                                    |this, hovered: &bool, _, cx| {
+                                                        this.set_hover(
+                                                            "usage:refresh",
+                                                            *hovered,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .when(interactive, |el| {
+                                                    el.on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.usage_bars_opened_at = this
+                                                                .settings
+                                                                .motion
+                                                                .animated()
+                                                                .then(Instant::now);
+                                                            this.refresh_usage_quota(cx);
+                                                        }),
+                                                    )
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .path("icons/regenerate.svg")
+                                                        .size(px(12.0))
+                                                        .text_color(theme.accent_ink),
                                                 )
-                                            })
-                                            .child(
-                                                svg()
-                                                    .path("icons/regenerate.svg")
-                                                    .size(px(12.0))
-                                                    .text_color(theme.accent_ink),
-                                            )
-                                            .child(text.usage_refresh()),
-                                    ))
+                                                .child(text.usage_refresh()),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("usage-modal-close")
@@ -1338,58 +1350,53 @@ impl UtterApp {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(self.render_usage_report(theme, self.usage_bars_opened_at, false))
+                            .child(self.render_usage_report(
+                                theme,
+                                self.usage_bars_opened_at,
+                                false,
+                            ))
                             .when(chatgpt && interactive, |el| {
                                 el.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .id("usage-open-chatgpt-link")
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(radius::SM)
-                                                .bg(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.surface_2,
-                                                    hp_chatgpt_link,
-                                                ))
-                                                .font_family(FONT_MONO)
-                                                .text_size(typography::CAPTION)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_ink)
-                                                .on_hover(cx.listener(
-                                                    |this, hovered: &bool, _, cx| {
-                                                        this.set_hover(
-                                                            "usage:chatgpt-link",
-                                                            *hovered,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|_, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        crate::theme::open_external_url(
-                                                            crate::usage::CHATGPT_SETTINGS_USAGE_URL,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(text.usage_open_chatgpt_settings())
-                                                .child(
-                                                    svg()
-                                                        .path("icons/external-link.svg")
-                                                        .size(px(11.0))
-                                                        .text_color(theme.accent_ink),
-                                                ),
-                                        )
+                                    div().flex().items_center().child(
+                                        div()
+                                            .id("usage-open-chatgpt-link")
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(radius::SM)
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                hp_chatgpt_link,
+                                            ))
+                                            .font_family(FONT_MONO)
+                                            .text_size(typography::CAPTION)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent_ink)
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.set_hover("usage:chatgpt-link", *hovered, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    crate::theme::open_external_url(
+                                                        crate::usage::CHATGPT_SETTINGS_USAGE_URL,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(text.usage_open_chatgpt_settings())
+                                            .child(
+                                                svg()
+                                                    .path("icons/external-link.svg")
+                                                    .size(px(11.0))
+                                                    .text_color(theme.accent_ink),
+                                            ),
+                                    ),
                                 )
                             }),
                     )
@@ -1444,14 +1451,22 @@ impl UtterApp {
                                     .items_baseline()
                                     .gap_x_4()
                                     .gap_y_1()
-                                    .child(cost_stat(text.usage_reported_spend(), activity.costs.reported_usd))
-                                    .child(cost_stat(text.usage_estimated_api_cost(), activity.costs.estimated_usd))
+                                    .child(cost_stat(
+                                        text.usage_reported_spend(),
+                                        activity.costs.reported_usd,
+                                    ))
+                                    .child(cost_stat(
+                                        text.usage_estimated_api_cost(),
+                                        activity.costs.estimated_usd,
+                                    ))
                                     .when(activity.costs.unpriced_requests > 0, |el| {
                                         el.child(
                                             div()
                                                 .text_size(typography::CAPTION)
                                                 .text_color(theme.muted)
-                                                .child(text.usage_unpriced_requests(activity.costs.unpriced_requests)),
+                                                .child(text.usage_unpriced_requests(
+                                                    activity.costs.unpriced_requests,
+                                                )),
                                         )
                                     }),
                             )

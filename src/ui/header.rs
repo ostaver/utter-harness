@@ -609,7 +609,9 @@ impl UtterApp {
             Some(max) => text.context_of_limit(&fmt(breakdown.total as u64), &fmt(max)),
             None => {
                 let model = self.effective_model();
-                if model.is_empty() && self.effective_provider_mode() == crate::models::ProviderMode::Local {
+                if model.is_empty()
+                    && self.effective_provider_mode() == crate::models::ProviderMode::Local
+                {
                     self.settings.local_runtime.label().to_owned()
                 } else {
                     model.to_owned()
@@ -744,6 +746,62 @@ impl UtterApp {
             .child(context_section)
             .child(div().w_full().h(px(1.0)).bg(theme.hairline()))
             .child(self.render_usage_report(theme, None, true).px_4().py_3())
+    }
+
+    pub(super) fn render_context_popover(
+        &mut self,
+        at: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme();
+        let motion = self.settings.motion;
+        let (alpha, rise) = motion.reveal(MotionCue::PopoverIn, self.motion_age(at));
+        let card = self
+            .context_hint_body()
+            .id("context-popover")
+            .occlude()
+            .rounded(radius::MD)
+            .border(px(theme.border_width()))
+            .border_color(theme.border_strong())
+            .bg(theme.surface)
+            .shadow(theme.shadow_lg())
+            .opacity(alpha)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("context-popover-dismiss")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_popover_opened = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_popover_opened = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                anchored()
+                    .attach(self.context_popover_anchor.get(), Anchor::TopRight)
+                    .anchor(Anchor::BottomRight)
+                    .offset(point(px(0.0), px(-10.0 + rise * motion.travel(6.0, 2.0))))
+                    .snap_to_window_with_margin(px(12.0))
+                    .child(card),
+            )
+            .into_any_element()
     }
 
     fn session_rows<P: ParentElement + FluentBuilder>(&self, panel: P, msg_count: usize) -> P {

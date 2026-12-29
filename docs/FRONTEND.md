@@ -90,7 +90,7 @@ Sidebar, header and tab actions show delayed tooltips, including the destination
 
 A four-tile light chases clockwise beside the running chat in the sidebar and on its open tab, even while you read another chat. None keeps the tiles still. They disappear when the turn stops or finishes.
 
-The three diagonal bars in the composer fill from left to right as context usage rises. Each represents a third of the window. Hover for the exact percentage, instructions & tools, conversation, free space and provider usage. Without a known limit the bars stay muted and the tooltip shows token counts instead of a percentage.
+The three diagonal bars in the composer fill from left to right as context usage rises. Each represents a third of the window. Click for the exact percentage, instructions & tools, conversation, free space and provider usage; click outside or press Escape to close. Without a known limit the bars stay muted and the popover shows token counts instead of a percentage.
 
 Use the shared [typography, spacing, and squircle scales](../IDENTITY.md#type-and-marks) for controls, copy, and animated highlights. Main chat icon buttons (Attach, Slash, Context meter, sidebar Settings/theme toggles, header Details badge, and message actions) use transparent resting fills and subtle hover-only surfaces and borders, plus delayed tooltips. The slash control keeps its active shape and accent fill while open; Send stays still when disabled. Press feedback moves the icon slightly without shifting the button horizontally.
 

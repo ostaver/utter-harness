@@ -256,6 +256,7 @@ pub(super) fn close_all_tabs_in_lists(
 impl UtterApp {
     fn reset_chat_motion(&mut self) {
         self.approvals.opened = None;
+        self.context_popover_opened = None;
         self.reply_reveal = None;
         self.thinking_panel = None;
         self.timeline_hovered = None;

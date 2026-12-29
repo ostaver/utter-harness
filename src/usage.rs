@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-pub const CHATGPT_SETTINGS_USAGE_URL: &str = "https://chatgpt.com/#settings/Usage";
+pub const CHATGPT_SETTINGS_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 pub const ACTIVITY_WEEKS: usize = 53;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

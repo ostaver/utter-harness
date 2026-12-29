@@ -159,6 +159,7 @@ impl UtterApp {
                         this.close_slash_palette();
                         this.prediction_ui.close();
                         this.details_open = false;
+                        this.context_popover_opened = None;
                         this.approvals.opened = Some(Instant::now());
                         this.approvals.cursor = None;
                         window.focus(&this.root_focus, cx);

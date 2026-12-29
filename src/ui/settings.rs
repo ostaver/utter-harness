@@ -1266,11 +1266,7 @@ pub(super) fn settings_stagger_el(
         .into_any_element()
 }
 
-fn bar_fill_progress(
-    opened_at: Option<Instant>,
-    index: usize,
-    motion: MotionMode,
-) -> f32 {
+fn bar_fill_progress(opened_at: Option<Instant>, index: usize, motion: MotionMode) -> f32 {
     if !motion.animated() {
         return 1.0;
     }
@@ -6383,14 +6379,22 @@ impl UtterApp {
                         el.when(status.is_some(), |el| {
                             el.child(div().text_color(theme.accent_ink).child(text.usage_stale()))
                         })
-                        .child(text.usage_checked_ago(&crate::usage::format_checked_ago(
-                            elapsed.max(0) as u64,
-                        )))
+                        .child(text.usage_checked_ago(
+                            &crate::usage::format_checked_ago(elapsed.max(0) as u64),
+                        ))
                     })
                     .when_some(status, |el, message| el.child(message))
-                    .when(quota.is_none() && !self.usage_checking_active() && status.is_none(), |el| {
-                        el.child(text.usage_not_checked())
-                    }),
+                    .when(
+                        quota.is_none() && !self.usage_checking_active() && status.is_none(),
+                        |el| {
+                            if self.usage_is_chatgpt() && self.settings.chatgpt_auth.is_signed_in()
+                            {
+                                el.child(text.usage_chatgpt_manage_hint())
+                            } else {
+                                el.child(text.usage_not_checked())
+                            }
+                        },
+                    ),
             );
         let Some(q) = quota else {
             return report;
@@ -6433,7 +6437,9 @@ impl UtterApp {
                                     el.child(text.usage_reset_passed())
                                 } else {
                                     let secs = reset.saturating_sub(now.timestamp()) as u64;
-                                    el.child(text.usage_resets_in(&crate::usage::format_countdown_secs(secs)))
+                                    el.child(text.usage_resets_in(
+                                        &crate::usage::format_countdown_secs(secs),
+                                    ))
                                 }
                             }),
                     )

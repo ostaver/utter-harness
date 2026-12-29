@@ -7,35 +7,20 @@ pub(super) trait ControlHint {
     fn hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
     fn hint_text(self, label: impl Into<SharedString>, cx: &Context<UtterApp>) -> Self;
     fn modal_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
-    fn context_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
 }
 
 impl ControlHint for Stateful<Div> {
     fn hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self {
-        attach(
-            self.aria_label(label),
-            Some(SharedString::from(label)),
-            false,
-            cx,
-        )
+        attach(self.aria_label(label), SharedString::from(label), false, cx)
     }
 
     fn hint_text(self, label: impl Into<SharedString>, cx: &Context<UtterApp>) -> Self {
         let label = label.into();
-        attach(self.aria_label(label.clone()), Some(label), false, cx)
+        attach(self.aria_label(label.clone()), label, false, cx)
     }
 
     fn modal_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self {
-        attach(
-            self.aria_label(label),
-            Some(SharedString::from(label)),
-            true,
-            cx,
-        )
-    }
-
-    fn context_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self {
-        attach(self.aria_label(label), None, false, cx)
+        attach(self.aria_label(label), SharedString::from(label), true, cx)
     }
 }
 
@@ -43,7 +28,7 @@ impl ControlHint for Stateful<Div> {
 // rather than the pointer, which can rest against either edge of the button.
 fn attach(
     button: Stateful<Div>,
-    label: Option<SharedString>,
+    label: SharedString,
     modal: bool,
     cx: &Context<UtterApp>,
 ) -> Stateful<Div> {
@@ -70,7 +55,7 @@ fn attach(
 
 struct Hint {
     owner: WeakEntity<UtterApp>,
-    label: Option<SharedString>,
+    label: SharedString,
     modal: bool,
     target: Bounds<Pixels>,
 }
@@ -82,51 +67,35 @@ impl Render for Hint {
         };
         if !self.modal {
             let app = owner.read(cx);
-            if app.has_blocking_modal() || app.tab_context_menu.is_some() {
+            if app.has_blocking_modal()
+                || app.tab_context_menu.is_some()
+                || app.context_popover_opened.is_some()
+            {
                 return div();
             }
         }
         let theme = owner.read(cx).theme();
-        let (content, attach_corner, anchor_corner, offset_y) = match &self.label {
-            Some(label) => (
-                div()
-                    .whitespace_nowrap()
-                    .max_w(px(360.0))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .px_2p5()
-                    .py_1()
-                    .text_size(typography::CAPTION)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg)
-                    .child(label.clone()),
-                Anchor::TopCenter,
-                Anchor::BottomCenter,
-                px(-8.0),
-            ),
-            None => (
-                owner.update(cx, |app, _| app.context_hint_body()),
-                Anchor::TopRight,
-                Anchor::BottomRight,
-                px(-10.0),
-            ),
-        };
-        let is_popover = self.label.is_none();
-        let card = content
-            .rounded(if is_popover { radius::MD } else { radius::SM })
+        let card = div()
+            .whitespace_nowrap()
+            .max_w(px(360.0))
+            .overflow_hidden()
+            .text_ellipsis()
+            .px_2p5()
+            .py_1()
+            .text_size(typography::CAPTION)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.fg)
+            .child(self.label.clone())
+            .rounded(radius::SM)
             .border(px(theme.border_width()))
             .border_color(theme.border_strong())
             .bg(theme.surface)
-            .shadow(if is_popover {
-                theme.shadow_lg()
-            } else {
-                theme.shadow_md()
-            });
+            .shadow(theme.shadow_md());
         div().child(
             anchored()
-                .attach(self.target, attach_corner)
-                .anchor(anchor_corner)
-                .offset(point(px(0.0), offset_y))
+                .attach(self.target, Anchor::TopCenter)
+                .anchor(Anchor::BottomCenter)
+                .offset(point(px(0.0), px(-8.0)))
                 .snap_to_window_with_margin(px(12.0))
                 .child(card),
         )

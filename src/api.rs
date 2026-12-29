@@ -16,7 +16,9 @@ use crate::model_filter::{
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
-use crate::providers::auth::chatgpt::{ChatGptAuth, OAuthEndpoints, refresh_tokens};
+use crate::providers::auth::chatgpt::{
+    ChatGptAuth, OAuthEndpoints, apply_codex_headers, refresh_tokens_with_reason,
+};
 use crate::sse::SseParser;
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -176,8 +178,13 @@ pub async fn fetch_models(
         return fallback();
     }
 
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let mut url = format!("{}/models", base_url.trim_end_matches('/'));
+    if crate::providers::auth::chatgpt::is_codex_base(base_url) {
+        url.push_str("?client_version=");
+        url.push_str(crate::providers::auth::chatgpt::CODEX_CLIENT_VERSION);
+    }
     let request = crate::providers::auth::api_key::authorize(client.get(&url), protocol, key);
+    let request = apply_codex_headers(request, base_url, key, None);
     let resp = request.timeout(Duration::from_secs(10)).send().await;
 
     if let Ok(r) = resp
@@ -306,16 +313,19 @@ fn extract_delta_parts(content: &Value) -> (String, String) {
 
 async fn send_completion_bytes(
     client: &reqwest::Client,
+    base_url: &str,
     url: &str,
     api_key: &str,
+    model: &str,
     body: Vec<u8>,
     timeout_ms: Option<u64>,
 ) -> reqwest::Result<reqwest::Response> {
-    let mut req = client
+    let req = client
         .post(url)
         .bearer_auth(api_key.trim())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
+    let mut req = apply_codex_headers(req, base_url, api_key, Some(model));
     if let Some(ms) = timeout_ms {
         req = req.timeout(Duration::from_millis(ms));
     }
@@ -709,11 +719,7 @@ fn set_payload_effort(payload: &mut Value, protocol: ApiProtocol, effort: Option
     }
 }
 
-fn chatgpt_plan_error_notice(
-    status: Option<u16>,
-    val: Option<&Value>,
-    raw: &str,
-) -> Option<Notice> {
+fn chatgpt_plan_error_notice(val: Option<&Value>, raw: &str) -> Option<Notice> {
     let code = val
         .and_then(|v| {
             v.get("error")
@@ -727,13 +733,19 @@ fn chatgpt_plan_error_notice(
                 .and_then(Value::as_str)
         })
         .unwrap_or("");
-    if code == "subscription_sharing_usage_limit_exceeded"
-        || (status == Some(429) && raw.contains("subscription_sharing_usage_limit_exceeded"))
+    if matches!(
+        code,
+        "subscription_sharing_usage_limit_exceeded" | "usage_limit_reached"
+    ) || raw.contains("subscription_sharing_usage_limit_exceeded")
+        || raw.contains("usage_limit_reached")
     {
         return Some(Notice::ChatGptPlanLimit);
     }
-    if code == "subscription_sharing_user_not_eligible"
-        || (status == Some(403) && raw.contains("subscription_sharing_user_not_eligible"))
+    if matches!(
+        code,
+        "subscription_sharing_user_not_eligible" | "usage_not_included"
+    ) || raw.contains("subscription_sharing_user_not_eligible")
+        || raw.contains("usage_not_included")
     {
         return Some(Notice::ChatGptNotEligible);
     }
@@ -931,7 +943,7 @@ impl Completion<'_> {
     }
 
     async fn receive_responses(&mut self, val: &Value, streaming: bool) -> Result<(), StreamEvent> {
-        if let Some(notice) = chatgpt_plan_error_notice(None, Some(val), "") {
+        if let Some(notice) = chatgpt_plan_error_notice(Some(val), "") {
             return Err(self.failure(notice));
         }
         if !streaming {
@@ -1484,7 +1496,13 @@ impl Completion<'_> {
             && let Some(auth) = params.chatgpt_auth.as_ref()
             && auth.needs_refresh(chrono::Utc::now().timestamp())
             && auth.can_refresh()
-            && let Ok(refreshed) = refresh_tokens(client, &OAuthEndpoints::default(), auth).await
+            && let Ok(refreshed) = refresh_tokens_with_reason(
+                client,
+                &OAuthEndpoints::default(),
+                auth,
+                "unauthorized_recovery",
+            )
+            .await
         {
             params.api_key = refreshed.access_token.clone();
             params.chatgpt_auth = Some(refreshed.clone());
@@ -1542,6 +1560,7 @@ impl Completion<'_> {
                 &url,
                 params.protocol,
                 &params.api_key,
+                Some(&params.model),
                 &payload,
                 cache_key.map(|key| (key, key)),
             )
@@ -1589,8 +1608,13 @@ impl Completion<'_> {
                 && auth.can_refresh()
             {
                 auth_retried = true;
-                if let Ok(refreshed) =
-                    refresh_tokens(client, &OAuthEndpoints::default(), auth).await
+                if let Ok(refreshed) = refresh_tokens_with_reason(
+                    client,
+                    &OAuthEndpoints::default(),
+                    auth,
+                    "unauthorized_recovery",
+                )
+                .await
                 {
                     params.api_key = refreshed.access_token.clone();
                     params.chatgpt_auth = Some(refreshed.clone());
@@ -1601,8 +1625,7 @@ impl Completion<'_> {
                 }
             }
             if params.protocol == ApiProtocol::OpenAiResponses
-                && let Some(notice) =
-                    chatgpt_plan_error_notice(Some(status), parsed_err.as_ref(), &raw_detail)
+                && let Some(notice) = chatgpt_plan_error_notice(parsed_err.as_ref(), &raw_detail)
             {
                 return Err(StreamEvent::Error(notice));
             }
@@ -1774,6 +1797,7 @@ impl Completion<'_> {
                     &url,
                     params.protocol,
                     &params.api_key,
+                    Some(&params.model),
                     &payload,
                     cache_key.map(|key| (key, key)),
                 )
@@ -1883,6 +1907,7 @@ async fn post_for(
     url: &str,
     protocol: ApiProtocol,
     api_key: &str,
+    model: Option<&str>,
     payload: &Value,
     routing: Option<(&str, &str)>,
 ) -> Result<reqwest::Response, StreamEvent> {
@@ -1896,6 +1921,10 @@ async fn post_for(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
     let mut req = crate::providers::auth::api_key::authorize(request, protocol, api_key);
+    if let Some(model) = model {
+        let base_url = url.strip_suffix("/responses").unwrap_or(url);
+        req = apply_codex_headers(req, base_url, api_key, Some(model));
+    }
     if let Some((key, session)) = routing {
         if matches!(
             protocol,
@@ -2025,8 +2054,16 @@ async fn collect_responses_oneshot(
         if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
             bail!("Request exceeded the 48 MiB safety limit.");
         }
-        let resp =
-            send_completion_bytes(client, &url, api_key, body_bytes, Some(timeout_ms)).await?;
+        let resp = send_completion_bytes(
+            client,
+            base_url,
+            &url,
+            api_key,
+            model,
+            body_bytes,
+            Some(timeout_ms),
+        )
+        .await?;
         if resp.status().is_success() {
             break resp;
         }
@@ -2106,9 +2143,17 @@ async fn collect_protocol_oneshot(
 
     tokio::time::timeout(Duration::from_millis(timeout_ms), async {
         let resp = loop {
-            let resp = post_for(client, &url, protocol, &api_key, &payload, None)
-                .await
-                .map_err(|_| anyhow::anyhow!("Could not reach the provider."))?;
+            let resp = post_for(
+                client,
+                &url,
+                protocol,
+                &api_key,
+                Some(&model),
+                &payload,
+                None,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not reach the provider."))?;
             if resp.status().is_success() {
                 break resp;
             }
@@ -2337,7 +2382,16 @@ pub async fn run_compaction(
         if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
             bail!("Request exceeded the 48 MiB safety limit.");
         }
-        let resp = send_completion_bytes(client, &url, api_key, body_bytes, Some(90_000)).await?;
+        let resp = send_completion_bytes(
+            client,
+            base_url,
+            &url,
+            api_key,
+            model,
+            body_bytes,
+            Some(90_000),
+        )
+        .await?;
         if resp.status().is_success() {
             break resp;
         }
@@ -2499,7 +2553,16 @@ pub async fn run_book_scout(
         if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
             return parse_book_scout_response("");
         }
-        let Ok(resp) = send_completion_bytes(client, &url, api_key, body_bytes, Some(15_000)).await
+        let Ok(resp) = send_completion_bytes(
+            client,
+            base_url,
+            &url,
+            api_key,
+            model,
+            body_bytes,
+            Some(15_000),
+        )
+        .await
         else {
             return parse_book_scout_response("");
         };
@@ -2673,6 +2736,7 @@ mod responses_api_tests {
             &url,
             ApiProtocol::ChatCompletions,
             "",
+            Some("test-model"),
             &json!({"stream": true}),
             None,
         )

@@ -2,7 +2,10 @@
   "id": "openai-codex",
   "name": "ChatGPT",
   "order": 1,
-  "baseUrl": "https://api.openai.com/v1",
+  "baseUrl": "https://chatgpt.com/backend-api/codex",
+  "aliases": [
+    "https://api.openai.com/v1"
+  ],
   "protocol": "openai-responses",
   "auth": "chatgpt-oauth",
   "defaults": {

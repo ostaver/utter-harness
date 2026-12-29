@@ -593,11 +593,17 @@ pub(crate) async fn http_post_json_safe(
     let client = build_pinned_client(url, &addrs, timeout, policy)?;
     let mut req = client
         .post(url.clone())
-        .header(header::ACCEPT, "application/json")
         .header(header::ACCEPT_ENCODING, "gzip, deflate")
         .json(payload);
+    let mut has_accept = false;
     for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("accept") {
+            has_accept = true;
+        }
         req = req.header(*k, *v);
+    }
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
     }
     let resp = send_request_cancellable(req, ctx).await?;
     let status = resp.status().as_u16();

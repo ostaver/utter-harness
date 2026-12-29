@@ -792,6 +792,8 @@ pub struct UtterApp {
     pub model_dropdown_open: bool,
     pub theme_dropdown_open: bool,
     pub details_open: bool,
+    pub(super) context_popover_opened: Option<Instant>,
+    pub(super) context_popover_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub book_index_open: bool,
     pub usage_open: bool,
     usage_cache: crate::usage::QuotaCache,
@@ -1723,6 +1725,8 @@ impl UtterApp {
             model_dropdown_open: false,
             theme_dropdown_open: false,
             details_open: false,
+            context_popover_opened: None,
+            context_popover_anchor: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             book_index_open: false,
             usage_open: false,
             usage_cache: crate::usage::QuotaCache::load(&crate::storage::data_dir()),
@@ -2071,6 +2075,9 @@ impl UtterApp {
                     .approvals
                     .opened
                     .is_some_and(|at| motion.progress(PopoverIn, self.motion_age(at)) < 1.0)
+                || self
+                    .context_popover_opened
+                    .is_some_and(|at| motion.progress(PopoverIn, self.motion_age(at)) < 1.0)
                 || self.tab_context_menu.as_ref().is_some_and(|m| {
                     motion.progress(PopoverIn, self.motion_age(m.opened_at)) < 1.0
                 })
@@ -2295,6 +2302,7 @@ impl UtterApp {
         self.dna_helix.update(cx, |helix, _| helix.pause());
         self.hovers.update(cx, |h, _| *h = HoverSet::default());
         self.approvals.opened = None;
+        self.context_popover_opened = None;
         self.timeline_hovered = None;
         self.timeline_pressed = None;
         self.tab_context_menu = None;
@@ -3446,9 +3454,6 @@ impl UtterApp {
         }
         self.chatgpt_sign_in_url = None;
         self.chatgpt_sign_in_error = None;
-        let host_id = self.settings.ensure_chatgpt_host_id().to_string();
-        let existing_client_id = (!self.settings.chatgpt_auth.client_id.trim().is_empty())
-            .then(|| self.settings.chatgpt_auth.client_id.clone());
         self.persist();
 
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3471,8 +3476,6 @@ impl UtterApp {
             rt.spawn(async move {
                 let pending = match crate::providers::auth::chatgpt::PendingSignIn::start(
                     crate::providers::auth::chatgpt::OAuthEndpoints::default(),
-                    existing_client_id.as_deref(),
-                    &host_id,
                 )
                 .await
                 {
@@ -6116,7 +6119,9 @@ impl UtterApp {
             self.close_book_index_modal(cx);
         } else if self.tab_context_menu.take().is_some() || self.sidebar_chat_menu.take().is_some()
         {
-        } else if self.approvals.opened.take().is_some() {
+        } else if self.approvals.opened.take().is_some()
+            || self.context_popover_opened.take().is_some()
+        {
             self.pending_composer_focus = true;
         } else if self.prediction_ui.is_open() {
             self.prediction_ui.close();
@@ -6464,6 +6469,16 @@ impl Render for UtterApp {
         {
             self.approvals.opened = None;
         }
+        if self.context_popover_opened.is_some()
+            && (self.has_blocking_modal()
+                || self.details_open
+                || self.slash_palette.is_open()
+                || self.prediction_ui.is_open()
+                || self.tab_context_menu.is_some()
+                || self.sidebar_chat_menu.is_some())
+        {
+            self.context_popover_opened = None;
+        }
         self.sync_predictions();
         if self.chat_start_suggestions.in_use()
             && self.starter_flight.is_none()
@@ -6669,6 +6684,9 @@ impl Render for UtterApp {
                     })
                     .when_some(self.approvals.opened, |el, at| {
                         el.child(self.render_approval_menu(at, cx))
+                    })
+                    .when_some(self.context_popover_opened, |el, at| {
+                        el.child(self.render_context_popover(at, cx))
                     })
                     // Header popover (Details) anchored above the catcher.
                     .when(

@@ -88,11 +88,13 @@ impl PredictionPrefix {
         self.extend(answer, prompt);
         let session = format!("{}:side:{}", self.cache_key, uuid::Uuid::new_v4());
         let protocol = self.protocol;
+        let model = self.payload["model"].as_str();
         let mut response = super::post_for(
             client,
             &self.url,
             protocol,
             &self.api_key,
+            model,
             &self.payload,
             Some((&self.cache_key, &session)),
         )
@@ -105,11 +107,13 @@ impl PredictionPrefix {
             let detail = super::error_detail(response).await;
             if detail.contains("max_tokens") {
                 self.payload.as_object_mut().unwrap().remove("max_tokens");
+                let model = self.payload["model"].as_str();
                 response = super::post_for(
                     client,
                     &self.url,
                     protocol,
                     &self.api_key,
+                    model,
                     &self.payload,
                     Some((&self.cache_key, &session)),
                 )

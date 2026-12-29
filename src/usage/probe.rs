@@ -167,7 +167,14 @@ async fn probe_chatgpt(
                     && active_auth.can_refresh() =>
             {
                 auth_retried = true;
-                match refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await {
+                match crate::providers::auth::chatgpt::refresh_tokens_with_reason(
+                    client,
+                    &OAuthEndpoints::default(),
+                    &active_auth,
+                    "unauthorized_recovery",
+                )
+                .await
+                {
                     Ok(refreshed) => {
                         active_auth = refreshed.clone();
                         refreshed_auth = Some(refreshed);
@@ -220,28 +227,6 @@ pub(crate) async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    async fn serve_status(
-        status: &'static str,
-        extra_headers: &'static str,
-        body: &'static str,
-    ) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/status", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let resp = format!(
-                "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
-        url
-    }
 
     #[test]
     fn supports_probe_matches_mode_and_official_endpoints() {
@@ -265,6 +250,27 @@ mod tests {
             ProviderMode::ApiKey,
             "https://example.test/v1"
         ));
+    }
+
+    async fn serve_status(
+        status: &'static str,
+        extra_headers: &'static str,
+        body: &'static str,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/status", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        url
     }
 
     #[tokio::test]

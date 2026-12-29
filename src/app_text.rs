@@ -137,8 +137,8 @@ labels! {
     model_catalog_date => "model.catalog_date", "Offline catalog";
     model_no_selection => "model.no_selection", "No model selected";
     chatgpt_sign_in_required => "chatgpt.sign_in_required", "Sign in with ChatGPT or switch to an API key in Settings → Providers.";
-    chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT plan usage limit reached. Try again later, adjust your app limit in ChatGPT settings, or switch to an API key.";
-    chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for plan sharing, or permission was revoked. Re-sign in or switch to an API key in Settings → Providers.";
+    chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT usage limit reached. Try again later, manage usage in ChatGPT settings, or switch to an API key.";
+    chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for the Codex subscription, or access was revoked. Re-sign in or switch to an API key in Settings → Providers.";
     chatgpt_mode => "provider.mode.chatgpt", "ChatGPT plan";
     local_mode => "provider.mode.local", "Local";
     local_description => "provider.local.description", "Use models on this computer without an API key.";
@@ -153,7 +153,7 @@ labels! {
     chatgpt_signing_in => "chatgpt.signing_in", "Waiting for sign-in in your browser…";
     chatgpt_sign_out_btn => "chatgpt.sign_out", "Sign out";
     chatgpt_connected => "chatgpt.connected", "Connected with ChatGPT plan";
-    chatgpt_plan_hint => "chatgpt.plan_hint", "Uses your ChatGPT Plus or Pro plan directly — no API key needed. Tokens stay encrypted on this computer.";
+    chatgpt_plan_hint => "chatgpt.plan_hint", "Uses your ChatGPT Plus or Pro Codex subscription directly — no API key needed. Tokens stay encrypted on this computer.";
     chatgpt_not_signed_in => "chatgpt.not_signed_in", "Not signed in yet. You can connect now or later in Settings.";
     chatgpt_toast_signed_in => "chatgpt.toast.signed_in", "Signed in with ChatGPT.";
     chatgpt_toast_signed_out => "chatgpt.toast.signed_out", "Signed out of ChatGPT.";
@@ -276,7 +276,7 @@ labels! {
     chat_auto_review => "chat.auto.review", "Ask before unmatched calls, as set in Settings.";
     chat_auto_turbo => "chat.auto.turbo", "Auto-approve unmatched calls, as set in Settings.";
     chat_from_settings => "chat.from_settings", "From settings";
-    chat_turbo => "chat.turbo", "Turbo";
+    chat_turbo => "chat.turbo", "Yolo";
     chat_turbo_hint => "chat.turbo.hint", "Auto-approve unmatched calls, even destructive commands.";
     message_just_now => "message.just_now", "just now";
     deep_think => "deep.think", "Deep Think";
@@ -351,11 +351,12 @@ labels! {
     usage_headers_only => "usage.headers_only", "API limits appear when the provider reports them in a response.";
     usage_local => "usage.local", "Local models have no provider quota.";
     usage_chatgpt_quota_signed_out => "usage.chatgpt_quota_signed_out", "Sign in with ChatGPT to see plan quota.";
+    usage_chatgpt_manage_hint => "usage.chatgpt_manage_hint", "Plan usage is managed in ChatGPT settings.";
     usage_last_53_weeks => "usage.last_53_weeks", "last 53 weeks";
     usage_quota_unavailable => "usage.quota_unavailable", "Provider usage data is unavailable.";
     usage_window_5h => "usage.window_5h", "5 hours";
     usage_window_7d => "usage.window_7d", "7 days";
-    usage_open_chatgpt_settings => "usage.open_chatgpt_settings", "ChatGPT Usage";
+    usage_open_chatgpt_settings => "usage.open_chatgpt_settings", "Manage usage";
     usage_open_dashboard => "usage.open_dashboard", "Usage & activity";
     usage_legend_less => "usage.legend_less", "Less";
     usage_legend_more => "usage.legend_more", "More";

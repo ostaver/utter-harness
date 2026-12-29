@@ -2061,20 +2061,26 @@ impl UtterApp {
                                             .gap_0p5()
                                             .child(self.render_chat_permissions(&theme, cx))
                                             .when(used > 0 || limit.is_some(), |el| {
+                                                let open = self.context_popover_opened.is_some();
                                                 let hp_ctx = self.hover_p("cmp:context", HOVER_ICON, cx);
+                                                let visual_p = if open { 1.0 } else { hp_ctx };
                                                 let ratio = limit.filter(|&max| max > 0).map(|max| used as f32 / max as f32);
                                                 let track_color = with_alpha(theme.muted, if ratio.is_some() { 0.42 } else { 0.72 });
                                                 let fill_color: Hsla = match ratio {
                                                     Some(r) if r >= 0.90 => theme.danger.into(),
                                                     Some(r) if r >= 0.75 => theme.accent.into(),
-                                                    _ => hover_mix(theme.muted, theme.fg, 0.72 + 0.28 * hp_ctx).into(),
+                                                    _ => hover_mix(theme.muted, theme.fg, 0.72 + 0.28 * visual_p).into(),
                                                 };
                                                 let border_alpha = 0.55 + 0.45 * theme.contrast_factor.clamp(0.0, 1.0);
+                                                let anchor = self.context_popover_anchor.clone();
                                                 el.child(
                                                     div()
                                                         .id("context-usage")
-                                                        .context_hint(text.context_window(), cx)
+                                                        .role(Role::Button)
+                                                        .aria_label(text.context_window())
+                                                        .when(keyboard_enabled, |el| el.tab_index(0))
                                                         .cursor_pointer()
+                                                        .relative()
                                                         .flex()
                                                         .size(px(28.0))
                                                         .items_center()
@@ -2084,15 +2090,41 @@ impl UtterApp {
                                                         .border_color(hover_mix(
                                                             gpui::rgba(0x00000000),
                                                             theme.border_strong(),
-                                                            hp_ctx * border_alpha,
+                                                            visual_p * border_alpha,
                                                         ))
                                                         .bg(hover_mix(
                                                             gpui::rgba(0x00000000),
                                                             theme.surface_2,
-                                                            hp_ctx,
+                                                            visual_p,
                                                         ))
+                                                        .child(
+                                                            canvas(
+                                                                move |rect, _, _| anchor.set(rect),
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .inset_0(),
+                                                        )
                                                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                             this.set_hover("cmp:context", *hovered, cx);
+                                                        }))
+                                                        .on_mouse_down(MouseButton::Left, keep_composer_focus)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if this.has_blocking_modal() {
+                                                                return;
+                                                            }
+                                                            if this.context_popover_opened.is_some() {
+                                                                this.context_popover_opened = None;
+                                                            } else {
+                                                                this.close_slash_palette();
+                                                                this.prediction_ui.close();
+                                                                this.details_open = false;
+                                                                this.approvals.opened = None;
+                                                                this.context_popover_opened =
+                                                                    Some(Instant::now());
+                                                                this.maybe_refresh_usage_quota(cx);
+                                                            }
+                                                            cx.notify();
                                                         }))
                                                         .child(context_bars(ratio, track_color, fill_color)),
                                                 )
