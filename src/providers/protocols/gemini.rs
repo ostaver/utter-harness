@@ -575,6 +575,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                responses_reasoning: None,
             },
             ModelMessage {
                 role: Role::Tool,
@@ -582,6 +583,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: Some("read\u{1f}abc123\u{1f}sig_tok".into()),
+                responses_reasoning: None,
             },
         ];
         let body = contents(&msgs);
@@ -644,6 +646,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 }],
                 system_prompt: String::new(),
                 temperature: 0.5,
@@ -654,6 +657,8 @@ mod tests {
                 tool_choice: None,
                 protocol: crate::provider::ApiProtocol::Gemini,
                 chatgpt_auth: None,
+                cache_key: None,
+                codex_turn_state: None,
             })
             .unwrap()
             .1
@@ -694,6 +699,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.5,
@@ -704,6 +710,8 @@ mod tests {
             tool_choice: None,
             protocol: crate::provider::ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         })
         .unwrap()
         .1;
@@ -752,6 +760,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: Some("call_0123456789abcdef01234567".into()),
+                responses_reasoning: None,
             },
             ModelMessage {
                 role: Role::Tool,
@@ -759,6 +768,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: Some("   \u{1f}abc123".into()),
+                responses_reasoning: None,
             },
             ModelMessage {
                 role: Role::Tool,
@@ -766,6 +776,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: Some("read\u{1f}abc123\u{1f}sig_tok".into()),
+                responses_reasoning: None,
             },
             ModelMessage {
                 role: Role::Assistant,
@@ -780,6 +791,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                responses_reasoning: None,
             },
             ModelMessage {
                 role: Role::Tool,
@@ -787,6 +799,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: Some("call_paired1234567890abcdef".into()),
+                responses_reasoning: None,
             },
         ];
         let body = contents(&msgs);

@@ -3,6 +3,18 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+/// Opaque OpenAI Responses `reasoning` output items (with `encrypted_content`)
+/// retained in memory for stateless multi-round/multi-turn continuation.
+/// Redacted in `Debug` output and never persisted or exported.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ReasoningItems(pub Vec<serde_json::Value>);
+
+impl std::fmt::Debug for ReasoningItems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReasoningItems(count={})", self.0.len())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelMessage {
@@ -14,6 +26,8 @@ pub struct ModelMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ModelToolCall>>,
+    #[serde(skip)]
+    pub responses_reasoning: Option<ReasoningItems>,
 }
 
 /// Assistant-side tool call in the OpenAI wire format.
@@ -158,6 +172,7 @@ pub fn fit_messages_for_compaction(
                 images: Vec::new(),
                 tool_call_id: msg.tool_call_id.clone(),
                 tool_calls: msg.tool_calls.clone(),
+                responses_reasoning: None,
             });
             remaining = remaining.saturating_sub(trimmed_len);
         }
@@ -346,6 +361,7 @@ pub fn compaction_context_messages(
             images: Vec::new(),
             tool_call_id: None,
             tool_calls: None,
+            responses_reasoning: None,
         },
         ModelMessage {
             role: Role::Assistant,
@@ -353,6 +369,7 @@ pub fn compaction_context_messages(
             images: Vec::new(),
             tool_call_id: None,
             tool_calls: None,
+            responses_reasoning: None,
         },
     ]
 }
@@ -405,6 +422,20 @@ pub fn build_model_messages_with_parts<F>(
 where
     F: Fn(&Message) -> (String, Vec<String>),
 {
+    build_model_messages_with_reasoning(messages, compaction, format_parts, |_| None, exclude_id)
+}
+
+pub fn build_model_messages_with_reasoning<F, R>(
+    messages: &[Message],
+    compaction: Option<&CompactionState>,
+    format_parts: F,
+    reasoning_for: R,
+    exclude_id: Option<&str>,
+) -> Vec<ModelMessage>
+where
+    F: Fn(&Message) -> (String, Vec<String>),
+    R: Fn(&Message) -> Option<ReasoningItems>,
+{
     let split_index = compaction_split_index(messages, compaction);
 
     // If a boundary was removed by an import, retry, or older version, send
@@ -444,12 +475,17 @@ where
                         .collect()
                 });
             let (content, images) = format_parts(m);
+            let responses_reasoning = (m.role == Role::Assistant)
+                .then(|| reasoning_for(m))
+                .flatten()
+                .filter(|items| !items.0.is_empty());
             ModelMessage {
                 role: m.role,
                 content,
                 images,
                 tool_call_id: m.tool_call_id.clone(),
                 tool_calls,
+                responses_reasoning,
             }
         })
         .filter(|m| {
@@ -558,6 +594,7 @@ mod regression_tests {
                     call("same", "two"),
                     call(" ", "three"),
                 ]),
+                responses_reasoning: None,
             },
             ModelMessage {
                 role: Role::Tool,
@@ -565,6 +602,7 @@ mod regression_tests {
                 images: Vec::new(),
                 tool_call_id: Some(" same ".into()),
                 tool_calls: None,
+                responses_reasoning: None,
             },
             ModelMessage {
                 role: Role::Tool,
@@ -572,6 +610,7 @@ mod regression_tests {
                 images: Vec::new(),
                 tool_call_id: Some("same".into()),
                 tool_calls: None,
+                responses_reasoning: None,
             },
         ];
         let out = sanitize_tool_pairing(messages);

@@ -1,18 +1,19 @@
 use crate::app_text::Notice;
 use crate::book::{BOOK_SCOUT_SYSTEM_PROMPT, BookScoutResult, parse_book_scout_response};
 use crate::compaction::{
-    COMPACTION_SYSTEM_PROMPT, MAX_COMPACT_INPUT_CHARS, ModelMessage,
+    COMPACTION_SYSTEM_PROMPT, MAX_COMPACT_INPUT_CHARS, ModelMessage, ReasoningItems,
     format_transcript_for_compaction, strip_inline_thinking,
 };
 use crate::model_filter::{
     EffortTier, effective_temperature, is_subq_savant_model, is_unsupported_effort_value,
     is_unsupported_reasoning_param, is_unsupported_temperature_param,
     is_unsupported_web_search_tool_param, mark_model_allowed_efforts,
-    mark_model_effort_unsupported, mark_model_without_native_web_search,
-    mark_model_without_prompt_cache_key, mark_model_without_reasoning,
-    mark_model_without_stream_options, mark_model_without_temperature,
-    parse_supported_efforts_from_error, resolve_effort_for_model, supports_native_web_search,
-    supports_prompt_cache_key, supports_stream_options, supports_temperature,
+    mark_model_effort_unsupported, mark_model_without_encrypted_reasoning,
+    mark_model_without_native_web_search, mark_model_without_prompt_cache_key,
+    mark_model_without_reasoning, mark_model_without_stream_options,
+    mark_model_without_temperature, parse_supported_efforts_from_error, resolve_effort_for_model,
+    supports_encrypted_reasoning, supports_native_web_search, supports_prompt_cache_key,
+    supports_stream_options, supports_temperature,
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
@@ -49,6 +50,8 @@ pub enum StreamEvent {
     Usage(Usage),
     Quota(Box<crate::usage::ProviderQuotaSnapshot>),
     ToolCall(ToolCallData),
+    ReasoningItems(ReasoningItems),
+    CodexTurnState(String),
     AuthRefreshed(Box<ChatGptAuth>),
     Error(Notice),
     Incomplete(Notice),
@@ -133,6 +136,12 @@ pub struct ChatRequestParams {
     pub tool_choice: Option<String>,
     pub protocol: ApiProtocol,
     pub chatgpt_auth: Option<ChatGptAuth>,
+    /// Conversation-scoped prompt-cache & sticky-routing key (independent of
+    /// whether Predictive Typing is enabled).
+    pub cache_key: Option<String>,
+    /// Same-turn Codex sticky-routing token (`x-codex-turn-state`) captured
+    /// from an earlier round in this turn.
+    pub codex_turn_state: Option<String>,
 }
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
@@ -577,6 +586,52 @@ pub fn build_api_messages(system_prompt: &str, messages: &[ModelMessage]) -> Val
     Value::Array(api_messages)
 }
 
+fn is_replayable_reasoning_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("reasoning")
+        && item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn sanitize_replayable_reasoning_item(item: &Value) -> Option<Value> {
+    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    let encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), json!("reasoning"));
+    if let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("id".into(), json!(id));
+    }
+    let summary = item
+        .get("summary")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    obj.insert("summary".into(), Value::Array(summary));
+    obj.insert("encrypted_content".into(), json!(encrypted));
+    Some(Value::Object(obj))
+}
+
+fn strip_reasoning_input_items(payload: &mut Value) -> bool {
+    let Some(input) = payload.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = input.len();
+    input.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+    input.len() < before
+}
+
 pub fn build_responses_input(messages: &[ModelMessage]) -> Value {
     let mut input: Vec<Value> = Vec::with_capacity(messages.len());
     for m in messages {
@@ -624,7 +679,17 @@ pub fn build_responses_input(messages: &[ModelMessage]) -> Value {
             }
             Role::Assistant => {
                 let has_calls = m.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
-                if !m.content.is_empty() || !has_calls {
+                let has_message = !m.content.is_empty() || !has_calls;
+                if (has_message || has_calls)
+                    && let Some(items) = m.responses_reasoning.as_ref()
+                {
+                    for item in &items.0 {
+                        if is_replayable_reasoning_item(item) {
+                            input.push(item.clone());
+                        }
+                    }
+                }
+                if has_message {
                     input.push(json!({
                         "type": "message",
                         "role": "assistant",
@@ -828,7 +893,12 @@ struct Completion<'a> {
     gemini: gemini::State,
     web_citations: Vec<(String, String)>,
     streamed_text: String,
+    responses_reasoning_items: Vec<Value>,
+    responses_reasoning_bytes: usize,
 }
+
+const MAX_REPLAY_REASONING_ITEMS: usize = 16;
+const MAX_REPLAY_REASONING_BYTES: usize = 2 * 1024 * 1024;
 
 fn local_web_search_responses_tool() -> Option<Value> {
     let schemas = crate::harness::shared_default_registry()
@@ -893,6 +963,34 @@ fn collect_url_citations(annotations: &[Value], out: &mut Vec<(String, String)>)
 }
 
 impl Completion<'_> {
+    fn record_responses_reasoning_item(&mut self, item: &Value) {
+        if self.drop_reasoning || self.responses_reasoning_items.len() >= MAX_REPLAY_REASONING_ITEMS
+        {
+            return;
+        }
+        let Some(clean) = sanitize_replayable_reasoning_item(item) else {
+            return;
+        };
+        let new_id = clean.get("id").and_then(Value::as_str);
+        if self.responses_reasoning_items.iter().any(|existing| {
+            new_id.is_some() && existing.get("id").and_then(Value::as_str) == new_id
+                || existing == &clean
+        }) {
+            return;
+        }
+        let approx_bytes = clean
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        if self.responses_reasoning_bytes.saturating_add(approx_bytes) > MAX_REPLAY_REASONING_BYTES
+        {
+            return;
+        }
+        self.responses_reasoning_bytes =
+            self.responses_reasoning_bytes.saturating_add(approx_bytes);
+        self.responses_reasoning_items.push(clean);
+    }
+
     fn record_streamed_text(&mut self, chunk: &str) {
         if self.streamed_text.len() < 128 * 1024 {
             let take = (128 * 1024 - self.streamed_text.len()).min(chunk.len());
@@ -989,6 +1087,9 @@ impl Completion<'_> {
                                     }
                                 }
                             }
+                        }
+                        Some("reasoning") => {
+                            self.record_responses_reasoning_item(item);
                         }
                         Some("function_call") => {
                             let key = item
@@ -1125,6 +1226,9 @@ impl Completion<'_> {
                                 }
                             }
                         }
+                        Some("reasoning") if kind == "response.output_item.done" => {
+                            self.record_responses_reasoning_item(item);
+                        }
                         Some("function_call") => {
                             let key = item
                                 .get("id")
@@ -1209,6 +1313,13 @@ impl Completion<'_> {
                     {
                         self.last_model = Some(model.to_string());
                         let _ = tx.send(StreamEvent::Model(model.into())).await;
+                    }
+                    if let Some(output) = resp_obj.get("output").and_then(Value::as_array) {
+                        for item in output {
+                            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                                self.record_responses_reasoning_item(item);
+                            }
+                        }
                     }
                     if let Some(usage) = resp_obj.get("usage").and_then(parse_responses_usage) {
                         self.output.emit(StreamEvent::Usage(usage)).await;
@@ -1542,7 +1653,17 @@ impl Completion<'_> {
             ApiProtocol::OpenAiResponses => responses::request(&mut params),
         };
         drop(params.messages);
-        let cache_key = snapshot.as_ref().map(|(key, _)| key.as_str());
+        let cache_key = params
+            .cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| snapshot.as_ref().map(|(key, _)| key.as_str()));
+        let turn_state = params
+            .codex_turn_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if matches!(
             params.protocol,
             ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
@@ -1554,6 +1675,12 @@ impl Completion<'_> {
 
         let mut transient_retries = 0u8;
         let mut auth_retried = false;
+        let mut stripped_replay_reasoning = false;
+        let routing = (cache_key.is_some() || turn_state.is_some()).then_some(RequestRouting {
+            cache_key,
+            session_id: cache_key,
+            turn_state,
+        });
         let resp = loop {
             let resp = post_for(
                 client,
@@ -1562,7 +1689,7 @@ impl Completion<'_> {
                 &params.api_key,
                 Some(&params.model),
                 &payload,
-                cache_key.map(|key| (key, key)),
+                routing,
             )
             .await?;
             let quota_label =
@@ -1637,6 +1764,32 @@ impl Completion<'_> {
             {
                 mark_model_without_prompt_cache_key(&params.base_url, &params.model);
                 payload.as_object_mut().unwrap().remove("prompt_cache_key");
+                continue;
+            }
+            if params.protocol == ApiProtocol::OpenAiResponses
+                && matches!(status, 400 | 422)
+                && payload.get("include").is_some()
+                && {
+                    let lower = raw_detail.to_ascii_lowercase();
+                    lower.contains("encrypted_content") || lower.contains("include")
+                }
+            {
+                mark_model_without_encrypted_reasoning(&params.base_url, &params.model);
+                payload.as_object_mut().unwrap().remove("include");
+                continue;
+            }
+            if params.protocol == ApiProtocol::OpenAiResponses
+                && matches!(status, 400 | 422)
+                && !stripped_replay_reasoning
+                && {
+                    let lower = raw_detail.to_ascii_lowercase();
+                    lower.contains("reasoning")
+                        || lower.contains("encrypted_content")
+                        || lower.contains("rs_")
+                }
+                && strip_reasoning_input_items(&mut payload)
+            {
+                stripped_replay_reasoning = true;
                 continue;
             }
             if matches!(status, 400 | 422)
@@ -1768,6 +1921,9 @@ impl Completion<'_> {
                 }
                 mark_model_without_reasoning(&params.base_url, &params.model);
                 set_payload_effort(&mut payload, params.protocol, None);
+                if params.protocol == ApiProtocol::OpenAiResponses {
+                    payload.as_object_mut().unwrap().remove("include");
+                }
                 continue;
             }
             if (payload.get("reasoning_effort").is_some() || payload.get("reasoning").is_some())
@@ -1777,6 +1933,9 @@ impl Completion<'_> {
                 let obj = payload.as_object_mut().unwrap();
                 obj.remove("reasoning_effort");
                 obj.remove("reasoning");
+                if params.protocol == ApiProtocol::OpenAiResponses {
+                    obj.remove("include");
+                }
                 continue;
             }
             let cleaned_detail = parsed_err
@@ -1799,7 +1958,7 @@ impl Completion<'_> {
                     &params.api_key,
                     Some(&params.model),
                     &payload,
-                    cache_key.map(|key| (key, key)),
+                    routing,
                 )
                 .await
                 {
@@ -1819,19 +1978,25 @@ impl Completion<'_> {
                 detail: diagnostic_prefix(&cleaned_detail, MAX_PROVIDER_DETAIL_CHARS).into(),
             }));
         };
+        let response_turn_state = if params.protocol == ApiProtocol::OpenAiResponses {
+            resp.headers()
+                .get("x-codex-turn-state")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 2048)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(ref ts) = response_turn_state {
+            self.output
+                .emit(StreamEvent::CodexTurnState(ts.clone()))
+                .await;
+        }
+        let effective_turn_state = response_turn_state.or(params.codex_turn_state);
         let protocol = params.protocol;
-        let prefix = snapshot.map(move |(cache_key, sender)| {
-            (
-                sender,
-                PredictionPrefix {
-                    url,
-                    api_key: params.api_key,
-                    payload,
-                    cache_key,
-                    protocol,
-                },
-            )
-        });
+        let base_url = params.base_url;
+        let api_key = params.api_key;
         self.read_response(resp).await?;
         // A settings change during streaming cannot authorize an unsolicited
         // batch. Keep any text, but neither dispatch calls nor predict from it.
@@ -1839,8 +2004,17 @@ impl Completion<'_> {
             self.tools.clear();
             return Ok(());
         }
-        if let Some((sender, prefix)) = prefix {
-            let _ = sender.send(prefix);
+        if let Some((cache_key, sender)) = snapshot {
+            let _ = sender.send(PredictionPrefix {
+                url,
+                base_url,
+                api_key,
+                payload,
+                cache_key,
+                turn_state: effective_turn_state,
+                parent_reasoning: self.responses_reasoning_items.clone(),
+                protocol,
+            });
         }
         Ok(())
     }
@@ -1902,6 +2076,13 @@ impl Completion<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RequestRouting<'a> {
+    pub cache_key: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub turn_state: Option<&'a str>,
+}
+
 async fn post_for(
     client: &reqwest::Client,
     url: &str,
@@ -1909,7 +2090,7 @@ async fn post_for(
     api_key: &str,
     model: Option<&str>,
     payload: &Value,
-    routing: Option<(&str, &str)>,
+    routing: Option<RequestRouting<'_>>,
 ) -> Result<reqwest::Response, StreamEvent> {
     let body = serde_json::to_vec(payload)
         .map_err(|_| StreamEvent::Error(Notice::ProviderRequestFailed))?;
@@ -1925,14 +2106,33 @@ async fn post_for(
         let base_url = url.strip_suffix("/responses").unwrap_or(url);
         req = apply_codex_headers(req, base_url, api_key, Some(model));
     }
-    if let Some((key, session)) = routing {
-        if matches!(
-            protocol,
-            ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
-        ) {
-            req = req
-                .header("X-Prompt-Cache-Key", key)
-                .header("X-Session-Id", session);
+    if let Some(routing) = routing {
+        if let Some(key) = routing.cache_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let session = routing
+                .session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key);
+            if matches!(
+                protocol,
+                ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
+            ) {
+                req = req
+                    .header("X-Prompt-Cache-Key", key)
+                    .header("X-Session-Id", session);
+            }
+            if protocol == ApiProtocol::OpenAiResponses {
+                // Codex and OpenAI Responses backends route prompt-cache affinity by
+                // `session_id` and `conversation_id`. Using `key` keeps normal turns,
+                // tool rounds, and stateless (`store: false`) side predictions pinned
+                // to the same warm KV-cache replica.
+                req = req.header("session_id", key).header("conversation_id", key);
+            }
+        }
+        if protocol == ApiProtocol::OpenAiResponses
+            && let Some(ts) = routing.turn_state.map(str::trim).filter(|s| !s.is_empty())
+        {
+            req = req.header("x-codex-turn-state", ts);
         }
         // Re-poll cancellation after serializing a potentially large prefix
         // and before initiating a billed request.
@@ -1952,12 +2152,15 @@ async fn post_for(
 
 pub(crate) async fn stream_parent(
     client: reqwest::Client,
-    params: ChatRequestParams,
+    mut params: ChatRequestParams,
     cancel: Arc<AtomicBool>,
     tx: Sender<StreamEvent>,
     cache_key: String,
     snapshot: oneshot::Sender<PredictionPrefix>,
 ) {
+    if params.cache_key.is_none() {
+        params.cache_key = Some(cache_key.clone());
+    }
     stream(client, params, cancel, tx, Some((cache_key, snapshot))).await;
 }
 
@@ -1991,6 +2194,8 @@ async fn stream(
         gemini: Default::default(),
         web_citations: Vec::new(),
         streamed_text: String::new(),
+        responses_reasoning_items: Vec::new(),
+        responses_reasoning_bytes: 0,
     };
     let result = tokio::select! {
         biased;
@@ -2003,14 +2208,21 @@ async fn stream(
             Some(Err(error)) => {
                 let _ = tx.send(error).await;
             }
-            Some(Ok(())) if !completion.tools.is_empty() => {
-                // Commit the validated batch only after all data and trailers
-                // have been accepted, outside the network deadline.
-                for call in flush_tool_calls(&mut completion.tools) {
-                    if cancel.load(Ordering::Relaxed)
-                        || tx.send(StreamEvent::ToolCall(call)).await.is_err()
-                    {
-                        break;
+            Some(Ok(())) => {
+                if !completion.responses_reasoning_items.is_empty() {
+                    let items =
+                        ReasoningItems(std::mem::take(&mut completion.responses_reasoning_items));
+                    let _ = tx.send(StreamEvent::ReasoningItems(items)).await;
+                }
+                if !completion.tools.is_empty() {
+                    // Commit the validated batch only after all data and trailers
+                    // have been accepted, outside the network deadline.
+                    for call in flush_tool_calls(&mut completion.tools) {
+                        if cancel.load(Ordering::Relaxed)
+                            || tx.send(StreamEvent::ToolCall(call)).await.is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -2114,6 +2326,8 @@ async fn collect_responses_oneshot(
         gemini: Default::default(),
         web_citations: Vec::new(),
         streamed_text: String::new(),
+        responses_reasoning_items: Vec::new(),
+        responses_reasoning_bytes: 0,
     };
     completion
         .read_response(resp)
@@ -2255,6 +2469,8 @@ async fn collect_protocol_oneshot(
             gemini: Default::default(),
             web_citations: Vec::new(),
             streamed_text: String::new(),
+            responses_reasoning_items: Vec::new(),
+            responses_reasoning_bytes: 0,
         };
         completion
             .read_response(resp)
@@ -2287,6 +2503,7 @@ fn oneshot_params(
             images: Vec::new(),
             tool_calls: None,
             tool_call_id: None,
+            responses_reasoning: None,
         }],
         system_prompt: instructions.to_string(),
         temperature: 0.2,
@@ -2297,6 +2514,8 @@ fn oneshot_params(
         tool_choice: None,
         protocol,
         chatgpt_auth: None,
+        cache_key: None,
+        codex_turn_state: None,
     }
 }
 
@@ -2791,6 +3010,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Be concise.".into(),
             temperature: 0.7,
@@ -2808,6 +3028,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2924,6 +3146,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -2934,6 +3157,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let task = tokio::spawn(stream_chat(
@@ -2978,6 +3203,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -2988,6 +3214,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let task = tokio::spawn(stream_chat(
@@ -3061,6 +3289,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -3071,6 +3300,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -3191,6 +3422,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Be helpful".into(),
             temperature: 0.7,
@@ -3204,6 +3436,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
@@ -3309,6 +3543,7 @@ mod responses_api_tests {
                         images: Vec::new(),
                         tool_calls: None,
                         tool_call_id: None,
+                        responses_reasoning: None,
                     }],
                     None,
                     ApiProtocol::Anthropic,
@@ -3390,6 +3625,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Research".into(),
             temperature: 0.7,
@@ -3411,6 +3647,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
@@ -3498,6 +3736,7 @@ mod responses_api_tests {
                         images: Vec::new(),
                         tool_calls: None,
                         tool_call_id: None,
+                        responses_reasoning: None,
                     }],
                     None,
                     ApiProtocol::Gemini,
@@ -3590,6 +3829,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -3604,6 +3844,7 @@ mod responses_api_tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -3611,6 +3852,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("toolu_1".into()),
+                    responses_reasoning: None,
                 },
             ],
             system_prompt: "Helpful".into(),
@@ -3624,6 +3866,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let (prefix_tx, prefix_rx) = oneshot::channel();
@@ -3716,6 +3960,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -3726,6 +3971,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx_r, mut rx_r) = tokio::sync::mpsc::channel(16);
         let task_r = tokio::spawn(stream_chat(
@@ -3839,6 +4086,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Agent".into(),
             temperature: 0.5,
@@ -3856,6 +4104,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
         let t1 = tokio::spawn(stream_chat(
@@ -3931,6 +4181,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -3945,6 +4196,7 @@ mod responses_api_tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -3952,6 +4204,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some(call.id.clone()),
+                    responses_reasoning: None,
                 },
             ],
             system_prompt: "Agent".into(),
@@ -3963,6 +4216,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
         let (prefix_tx, prefix_rx) = oneshot::channel();
@@ -4040,6 +4295,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.5,
@@ -4050,6 +4306,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx_e, mut rx_e) = tokio::sync::mpsc::channel(8);
         let te = tokio::spawn(stream_chat(
@@ -4132,6 +4390,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -4142,6 +4401,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
         let t1 = tokio::spawn(stream_chat(
@@ -4234,6 +4495,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -4244,6 +4506,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx3, mut rx3) = tokio::sync::mpsc::channel(16);
         let t3 = tokio::spawn(stream_chat(
@@ -4306,5 +4570,348 @@ mod responses_api_tests {
         drop(s4);
         while rx4.recv().await.is_some() {}
         t4.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn responses_api_sends_codex_affinity_without_predictions_and_replays_encrypted_reasoning()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        // Round 1: `stream_chat` (no Predictive Typing snapshot) still sends
+        // `prompt_cache_key`, `session_id`, `conversation_id`, and `include`.
+        let params1 = ChatRequestParams {
+            api_key: "oauth-tok".into(),
+            base_url: base_url.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Inspect Cargo.toml".into(),
+                images: Vec::new(),
+                tool_call_id: None,
+                tool_calls: None,
+                responses_reasoning: None,
+            }],
+            system_prompt: "Stable system prefix".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            })]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some("chat-99".into()),
+            codex_turn_state: None,
+        };
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(32);
+        let t1 = tokio::spawn(stream_chat(
+            client.clone(),
+            params1,
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        ));
+
+        let (mut s1, h1, b1) = read_http_request(&listener).await;
+        let h1_lower = h1.to_ascii_lowercase();
+        assert!(h1_lower.contains("session_id: chat-99\r\n"), "{h1_lower}");
+        assert!(
+            h1_lower.contains("conversation_id: chat-99\r\n"),
+            "{h1_lower}"
+        );
+        assert!(
+            h1_lower.contains("x-prompt-cache-key: chat-99\r\n"),
+            "{h1_lower}"
+        );
+        assert_eq!(b1["prompt_cache_key"], "chat-99");
+        assert_eq!(b1["include"], json!(["reasoning.encrypted_content"]));
+
+        // Return reasoning item in both `output_item.done` and `response.completed` to verify dedup.
+        let sse1 = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: ts_round_1\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_abc\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Check file\"}],\"encrypted_content\":\"SECRET_ENCRYPTED_BLOB\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_abc\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Check file\"}],\"encrypted_content\":\"SECRET_ENCRYPTED_BLOB\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120}}}\n\n"
+        );
+        s1.write_all(sse1.as_bytes()).await.unwrap();
+        drop(s1);
+
+        let mut captured_turn_state = None;
+        let mut captured_reasoning = None;
+        let mut captured_calls = Vec::new();
+        while let Some(ev) = rx1.recv().await {
+            match ev {
+                StreamEvent::CodexTurnState(ts) => captured_turn_state = Some(ts),
+                StreamEvent::ReasoningItems(items) => captured_reasoning = Some(items),
+                StreamEvent::ToolCall(c) => captured_calls.push(c),
+                StreamEvent::Error(e) | StreamEvent::Incomplete(e) => {
+                    panic!("unexpected error: {e:?}")
+                }
+                _ => {}
+            }
+        }
+        t1.await.unwrap();
+
+        assert_eq!(captured_turn_state.as_deref(), Some("ts_round_1"));
+        let reasoning_items = captured_reasoning.expect("encrypted reasoning items");
+        assert_eq!(reasoning_items.0.len(), 1);
+        let debug_str = format!("{reasoning_items:?}");
+        assert!(
+            !debug_str.contains("SECRET_ENCRYPTED_BLOB"),
+            "Debug must redact encrypted reasoning: {debug_str}"
+        );
+        assert_eq!(captured_calls.len(), 1);
+
+        // Round 2: replays encrypted reasoning before function_call and echoes `x-codex-turn-state`.
+        let params2 = ChatRequestParams {
+            api_key: "oauth-tok".into(),
+            base_url: base_url.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages: vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "Inspect Cargo.toml".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: Some(vec![crate::compaction::ModelToolCall {
+                        id: "call_1".into(),
+                        call_type: "function".into(),
+                        function: crate::compaction::ModelToolFunction {
+                            name: "read_file".into(),
+                            arguments: "{\"path\":\"Cargo.toml\"}".into(),
+                        },
+                    }]),
+                    responses_reasoning: Some(reasoning_items),
+                },
+                ModelMessage {
+                    role: Role::Tool,
+                    content: "[package]\nname = \"utter\"".into(),
+                    images: Vec::new(),
+                    tool_call_id: Some("call_1".into()),
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+            ],
+            system_prompt: "Stable system prefix".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            })]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some("chat-99".into()),
+            codex_turn_state: captured_turn_state,
+        };
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(32);
+        let t2 = tokio::spawn(stream_chat(
+            client,
+            params2,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        ));
+
+        let (mut s2, h2, b2) = read_http_request(&listener).await;
+        let h2_lower = h2.to_ascii_lowercase();
+        assert!(h2_lower.contains("session_id: chat-99\r\n"), "{h2_lower}");
+        assert!(
+            h2_lower.contains("conversation_id: chat-99\r\n"),
+            "{h2_lower}"
+        );
+        assert!(
+            h2_lower.contains("x-codex-turn-state: ts_round_1\r\n"),
+            "{h2_lower}"
+        );
+        let input2 = b2["input"].as_array().unwrap();
+        assert_eq!(input2.len(), 4, "{input2:?}");
+        assert_eq!(input2[0]["role"], "user");
+        assert_eq!(input2[1]["type"], "reasoning");
+        assert_eq!(input2[1]["id"], "rs_abc");
+        assert_eq!(input2[1]["encrypted_content"], "SECRET_ENCRYPTED_BLOB");
+        assert_eq!(input2[2]["type"], "function_call");
+        assert_eq!(input2[3]["type"], "function_call_output");
+
+        let sse2 = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"All good.\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":140,\"input_tokens_details\":{\"cached_tokens\":100},\"output_tokens\":5,\"total_tokens\":145}}}\n\n"
+        );
+        s2.write_all(sse2.as_bytes()).await.unwrap();
+        drop(s2);
+
+        let mut text = String::new();
+        while let Some(ev) = rx2.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                text.push_str(&d);
+            }
+        }
+        t2.await.unwrap();
+        assert_eq!(text, "All good.");
+    }
+
+    #[tokio::test]
+    async fn responses_api_falls_back_on_rejected_include_and_stale_replayed_reasoning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        // 1) Proxy rejects `include: ["reasoning.encrypted_content"]` -> retries without it and remembers.
+        let make_params = |model: &str, replayed: Option<ReasoningItems>| ChatRequestParams {
+            api_key: "tok".into(),
+            base_url: base_url.clone(),
+            model: model.into(),
+            messages: vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "Hi".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: "Hello".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: replayed,
+                },
+                ModelMessage {
+                    role: Role::User,
+                    content: "Next".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+            ],
+            system_prompt: "Sys".into(),
+            temperature: 0.5,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some("c1".into()),
+            codex_turn_state: None,
+        };
+
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+        let t1 = tokio::spawn(stream_chat(
+            client.clone(),
+            make_params("strict-no-include-model", None),
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        ));
+        let (mut s1a, _, b1a) = read_http_request(&listener).await;
+        assert_eq!(b1a["include"], json!(["reasoning.encrypted_content"]));
+        let err_inc = r#"{"error":{"message":"Unknown parameter: 'include'"}}"#;
+        s1a.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_inc}",
+                err_inc.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1a);
+
+        let (mut s1b, _, b1b) = read_http_request(&listener).await;
+        assert!(b1b.get("include").is_none(), "{b1b}");
+        assert_eq!(b1b["reasoning"]["effort"], "high");
+        let ok_sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        s1b.write_all(ok_sse.as_bytes()).await.unwrap();
+        drop(s1b);
+        while rx1.recv().await.is_some() {}
+        t1.await.unwrap();
+        assert!(!supports_encrypted_reasoning(
+            &base_url,
+            "strict-no-include-model"
+        ));
+
+        // 2) Stale replayed reasoning item rejected -> stripped from input while keeping `reasoning.effort` intact.
+        let stale = ReasoningItems(vec![json!({
+            "type": "reasoning",
+            "id": "rs_stale",
+            "summary": [],
+            "encrypted_content": "stale_blob"
+        })]);
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        let t2 = tokio::spawn(stream_chat(
+            client,
+            make_params("model-with-stale-reasoning", Some(stale)),
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        ));
+        let (mut s2a, _, b2a) = read_http_request(&listener).await;
+        assert!(
+            b2a["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning")
+        );
+        let err_stale = r#"{"error":{"message":"Invalid reasoning item 'rs_stale' in input"}}"#;
+        s2a.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_stale}",
+                err_stale.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s2a);
+
+        let (mut s2b, _, b2b) = read_http_request(&listener).await;
+        assert!(
+            !b2b["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"),
+            "{b2b}"
+        );
+        assert_eq!(b2b["reasoning"]["effort"], "high");
+        s2b.write_all(ok_sse.as_bytes()).await.unwrap();
+        drop(s2b);
+        while rx2.recv().await.is_some() {}
+        t2.await.unwrap();
+        assert!(crate::model_filter::supports_reasoning_effort(
+            &base_url,
+            "model-with-stale-reasoning"
+        ));
     }
 }

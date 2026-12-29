@@ -584,6 +584,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("call_1".into()),
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::User,
@@ -591,6 +592,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
             ],
             system_prompt: String::new(),
@@ -602,6 +604,8 @@ mod tests {
             tool_choice: None,
             protocol: crate::provider::ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (_, body) = request(&params).unwrap();
         let max_tokens = body["max_tokens"].as_u64().unwrap();
@@ -634,6 +638,8 @@ mod tests {
                     tool_choice: None,
                     protocol: crate::provider::ApiProtocol::Anthropic,
                     chatgpt_auth: None,
+                    cache_key: None,
+                    codex_turn_state: None,
                 }
             };
 
@@ -650,6 +656,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -664,6 +671,7 @@ mod tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -671,6 +679,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("read\u{1f}abc\u{1f}sig+=/".into()),
+                    responses_reasoning: None,
                 },
             ],
         ))
@@ -695,6 +704,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -709,6 +719,7 @@ mod tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -716,6 +727,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("toolu_1".into()),
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -723,6 +735,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::User,
@@ -730,6 +743,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
             ],
         ))
@@ -747,6 +761,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
         ))
         .unwrap();
@@ -765,6 +780,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
         ))
         .unwrap();
@@ -783,6 +799,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
         ))
         .unwrap();

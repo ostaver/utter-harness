@@ -217,36 +217,88 @@ impl UtterApp {
         let tool_choice = harness_tools.as_ref().map(|_| "auto".to_string());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(128);
         let (prefix_tx, mut prefix_rx) = tokio::sync::oneshot::channel();
-        let cache_key =
-            (self.settings.composer.predictions && !goal_active).then(|| chat_id.clone());
+        let capture_prediction = self.settings.composer.predictions && !goal_active;
+        let codex_turn_state = self
+            .generations
+            .get(&chat_id)
+            .and_then(|run| run.codex_turn_state.clone());
         let (input_tx, mut input_rx) = tokio::sync::oneshot::channel();
+        let (turn_ctx_tx, mut turn_ctx_rx) =
+            tokio::sync::oneshot::channel::<(String, Option<String>)>();
+
+        let normalized_endpoint = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let mut reasoning_snapshot: std::collections::HashMap<
+            String,
+            crate::compaction::ReasoningItems,
+        > = std::collections::HashMap::new();
+        if protocol == crate::provider::ApiProtocol::OpenAiResponses {
+            for m in &chat_snapshot.messages {
+                if m.role == Role::Assistant
+                    && let Some(cached) = self.responses_reasoning.get(&m.id)
+                    && cached.endpoint == normalized_endpoint
+                    && cached.model == model
+                {
+                    reasoning_snapshot.insert(m.id.clone(), cached.items.clone());
+                }
+            }
+        }
+        let mut turn_contexts_snapshot: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        for m in &chat_snapshot.messages {
+            if m.role == Role::User
+                && let Some(cached) = self.turn_on_demand_contexts.get(&m.id)
+            {
+                turn_contexts_snapshot.insert(m.id.clone(), cached.clone());
+            }
+        }
+        let last_user_id = chat_snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.id.clone());
 
         let forced_skills = overrides.forced_skills;
+        let need_turn_on_demand = !forced_skills.is_empty()
+            || last_user_id
+                .as_deref()
+                .is_some_and(|uid| !turn_contexts_snapshot.contains_key(uid));
+        let chat_id_for_stream = chat_id.clone();
         rt.spawn(async move {
-            // Progressive-disclosure skill metadata + on-demand context
-            // (explicitly invoked /skill:<name> packs, matched SKILL.md bodies,
-            // and live Aside CLI/MCP probe), run off the UI thread so GPUI stays responsive.
-            let mut recent_user_texts: Vec<String> = chat_snapshot
-                .messages
-                .iter()
-                .rev()
-                .filter(|m| m.role == Role::User)
-                .take(3)
-                .map(|m| m.content.clone())
-                .collect();
-            if !raw_user_query.trim().is_empty() {
-                recent_user_texts.push(raw_user_query.clone());
+            // Progressive-disclosure skill metadata + project context stay in
+            // the system prompt (byte-identical across turns for prompt caching).
+            // Per-turn on-demand context (`/skill:<name>`, mentioned skills, and
+            // live Aside probes) attaches to the triggering user message instead.
+            let active_slice = match crate::compaction::compaction_split_index(
+                &chat_snapshot.messages,
+                chat_snapshot.compaction.as_ref(),
+            ) {
+                Some(idx) => &chat_snapshot.messages[idx + 1..],
+                None => &chat_snapshot.messages[..],
+            };
+            let mut already_injected_skills: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut already_injected_aside = false;
+            for m in active_slice {
+                if m.role == Role::User
+                    && last_user_id.as_deref() != Some(m.id.as_str())
+                    && let Some(Some(ctx)) = turn_contexts_snapshot.get(&m.id)
+                {
+                    let (skills, aside) = crate::harness::on_demand::extract_injected_topics(ctx);
+                    already_injected_skills.extend(skills);
+                    already_injected_aside |= aside;
+                }
             }
-            if local_harness_enabled
-                || !forced_skills.is_empty()
-                || recent_user_texts
-                    .iter()
-                    .any(|t| crate::harness::on_demand::mentions_aside(t))
-            {
+            let should_build_context = local_harness_enabled
+                || (need_turn_on_demand
+                    && (!forced_skills.is_empty()
+                        || crate::harness::on_demand::mentions_aside(&raw_user_query)));
+            if should_build_context {
                 let mcp_for_probe = mcp_snapshot.clone();
-                if let Ok(Some(extra)) = tokio::task::spawn_blocking(move || {
-                    let refs: Vec<&str> = recent_user_texts.iter().map(String::as_str).collect();
-                    crate::harness::on_demand::build_turn_dynamic_context(
+                let current_query = raw_user_query.clone();
+                if let Ok(split) = tokio::task::spawn_blocking(move || {
+                    let refs = [current_query.as_str()];
+                    crate::harness::on_demand::build_split_turn_context(
                         &refs,
                         local_harness_enabled,
                         shell_available,
@@ -254,14 +306,49 @@ impl UtterApp {
                         &active_roots,
                         &mcp_for_probe,
                         &forced_skills,
+                        need_turn_on_demand,
+                        &already_injected_skills,
+                        already_injected_aside,
                     )
                 })
                 .await
                 {
-                    system_prompt.push_str("\n\n");
-                    system_prompt.push_str(&extra);
+                    if let Some(static_ctx) = split.static_session_context {
+                        system_prompt.push_str("\n\n");
+                        system_prompt.push_str(&static_ctx);
+                    }
+                    if need_turn_on_demand && let Some(uid) = last_user_id.clone() {
+                        let merged = match (
+                            turn_contexts_snapshot.get(&uid).and_then(|v| v.as_deref()),
+                            split.turn_on_demand_context,
+                        ) {
+                            (Some(prev), Some(next)) => Some(format!("{prev}\n\n{next}")),
+                            (Some(prev), None) => Some(prev.to_string()),
+                            (None, next) => next,
+                        };
+                        turn_contexts_snapshot.insert(uid.clone(), merged.clone());
+                        let _ = turn_ctx_tx.send((uid, merged));
+                    }
                 }
+            } else if need_turn_on_demand && let Some(uid) = last_user_id.clone() {
+                turn_contexts_snapshot.entry(uid.clone()).or_insert(None);
+                let _ = turn_ctx_tx.send((uid, None));
             }
+
+            let format_user_parts = |m: &Message, is_book: bool| -> (String, Vec<String>) {
+                let (mut content, images) = crate::attachments::message_parts_for_model(m, is_book);
+                if m.role == Role::User
+                    && let Some(Some(ctx)) = turn_contexts_snapshot.get(&m.id)
+                {
+                    if content.trim().is_empty() {
+                        content = ctx.clone();
+                    } else {
+                        content.push_str("\n\n");
+                        content.push_str(ctx);
+                    }
+                }
+                (content, images)
+            };
 
             let mut effective_reasoning = reasoning_effort.clone();
             let mut outgoing = if let Some(job) = turn_books {
@@ -346,25 +433,40 @@ impl UtterApp {
                     );
                     let selection =
                         select_book_context(&books, &raw_user_query, budget, scout.as_ref());
-                    build_book_model_messages(
+                    let mut msgs = build_book_model_messages(
                         &chat_snapshot.messages,
                         chat_snapshot.compaction.as_ref(),
                         &selection,
                         replace_id.as_deref(),
-                    )
+                    );
+                    if let Some(uid) = last_user_id.as_deref()
+                        && let Some(Some(ctx)) = turn_contexts_snapshot.get(uid)
+                        && let Some(last_user) =
+                            msgs.iter_mut().rev().find(|m| m.role == Role::User)
+                    {
+                        if last_user.content.trim().is_empty() {
+                            last_user.content = ctx.clone();
+                        } else {
+                            last_user.content.push_str("\n\n");
+                            last_user.content.push_str(ctx);
+                        }
+                    }
+                    msgs
                 } else {
-                    crate::compaction::build_model_messages_with_parts(
+                    crate::compaction::build_model_messages_with_reasoning(
                         &chat_snapshot.messages,
                         chat_snapshot.compaction.as_ref(),
-                        |m| crate::attachments::message_parts_for_model(m, true),
+                        |m| format_user_parts(m, true),
+                        |m| reasoning_snapshot.get(&m.id).cloned(),
                         replace_id.as_deref(),
                     )
                 }
             } else {
-                crate::compaction::build_model_messages_with_parts(
+                crate::compaction::build_model_messages_with_reasoning(
                     &chat_snapshot.messages,
                     chat_snapshot.compaction.as_ref(),
-                    |m| crate::attachments::message_parts_for_model(m, book_mode),
+                    |m| format_user_parts(m, book_mode),
+                    |m| reasoning_snapshot.get(&m.id).cloned(),
                     replace_id.as_deref(),
                 )
             };
@@ -406,10 +508,12 @@ impl UtterApp {
                 tool_choice,
                 protocol,
                 chatgpt_auth,
+                cache_key: Some(chat_id_for_stream.clone()),
+                codex_turn_state,
             };
 
-            if let Some(key) = cache_key {
-                stream_parent(client, params, cancel, tx, key, prefix_tx).await;
+            if capture_prediction {
+                stream_parent(client, params, cancel, tx, chat_id_for_stream, prefix_tx).await;
             } else {
                 stream_chat(client, params, cancel, tx).await;
             }
@@ -434,6 +538,21 @@ impl UtterApp {
                     .update(cx, |this, cx| {
                         if !this.is_current(&chat_id, &stream_gen) {
                             return false;
+                        }
+                        if let Ok((uid, ctx)) = turn_ctx_rx.try_recv() {
+                            if this.turn_on_demand_contexts.len() >= 512 {
+                                let live: std::collections::HashSet<&str> = this
+                                    .chats
+                                    .iter()
+                                    .flat_map(|c| c.messages.iter().map(|m| m.id.as_str()))
+                                    .collect();
+                                this.turn_on_demand_contexts
+                                    .retain(|id, _| live.contains(id.as_str()));
+                                if this.turn_on_demand_contexts.len() >= 512 {
+                                    this.turn_on_demand_contexts.clear();
+                                }
+                            }
+                            this.turn_on_demand_contexts.insert(uid, ctx);
                         }
                         let find_tail =
                             this.thread_find
@@ -509,6 +628,42 @@ impl UtterApp {
                                 }
                                 StreamEvent::Quota(quota) => {
                                     this.record_quota_headers(&route, *quota);
+                                }
+                                StreamEvent::CodexTurnState(ts) => {
+                                    if let Some(run) = this.generations.get_mut(&chat_id) {
+                                        run.codex_turn_state = Some(ts);
+                                    }
+                                }
+                                StreamEvent::ReasoningItems(items) => {
+                                    if !items.0.is_empty() {
+                                        if this.responses_reasoning.len() >= 256 {
+                                            let live: std::collections::HashSet<&str> = this
+                                                .chats
+                                                .iter()
+                                                .flat_map(|c| {
+                                                    c.messages.iter().map(|m| m.id.as_str())
+                                                })
+                                                .collect();
+                                            this.responses_reasoning
+                                                .retain(|id, _| live.contains(id.as_str()));
+                                            if this.responses_reasoning.len() >= 256 {
+                                                this.responses_reasoning.clear();
+                                            }
+                                        }
+                                        let endpoint = route
+                                            .base_url
+                                            .trim()
+                                            .trim_end_matches('/')
+                                            .to_ascii_lowercase();
+                                        this.responses_reasoning.insert(
+                                            assistant_id.clone(),
+                                            super::app::CachedReasoning {
+                                                endpoint,
+                                                model: route.model.clone(),
+                                                items,
+                                            },
+                                        );
+                                    }
                                 }
                                 StreamEvent::ToolCall(call) => {
                                     calls.push(call);

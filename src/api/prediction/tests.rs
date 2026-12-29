@@ -61,6 +61,8 @@ async fn prediction_replays_successful_retry_with_new_lineage_and_collects_usage
         tool_choice: None,
         protocol: ApiProtocol::ChatCompletions,
         chatgpt_auth: None,
+        cache_key: None,
+        codex_turn_state: None,
     };
     let (tx, mut events) = tokio::sync::mpsc::channel(4);
     let (snapshot, mut rx) = oneshot::channel();
@@ -135,10 +137,17 @@ data: [DONE]
 }
 
 fn prefix(url: String, effort: &str) -> PredictionPrefix {
+    let base_url = url
+        .strip_suffix("/chat/completions")
+        .unwrap_or(&url)
+        .to_string();
     PredictionPrefix {
         url,
+        base_url,
         api_key: "fixture".into(),
         cache_key: "parent".into(),
+        turn_state: None,
+        parent_reasoning: Vec::new(),
         payload: json!({"model":"fixture", "reasoning_effort":effort, "messages":[], "stream":true}),
         protocol: ApiProtocol::ChatCompletions,
     }
@@ -209,4 +218,152 @@ async fn prediction_cancellation_and_timeout_close_unfinished_streams() {
         let read = timeout(GUARD, side.read(&mut [0])).await.unwrap();
         assert!(matches!(read, Ok(0) | Err(_)));
     }
+}
+
+#[tokio::test]
+async fn responses_prediction_clamps_effort_strips_include_and_reuses_codex_affinity() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let params = ChatRequestParams {
+        api_key: "fixture".into(),
+        base_url,
+        model: "gpt-6.3-astra".into(),
+        messages: vec![crate::compaction::ModelMessage {
+            role: crate::models::Role::User,
+            content: "hello".into(),
+            images: Vec::new(),
+            tool_call_id: None,
+            tool_calls: None,
+            responses_reasoning: None,
+        }],
+        system_prompt: "instructions".into(),
+        temperature: 0.2,
+        reasoning_effort: "xhigh".into(),
+        stream_include_usage: true,
+        timeout_ms: 10_000,
+        tools: None,
+        tool_choice: None,
+        protocol: ApiProtocol::OpenAiResponses,
+        chatgpt_auth: None,
+        cache_key: Some("chat-42".into()),
+        codex_turn_state: None,
+    };
+    let (tx, mut events) = tokio::sync::mpsc::channel(16);
+    let (snapshot, mut rx) = oneshot::channel();
+    let parent = tokio::spawn(stream_parent(
+        client(),
+        params,
+        Default::default(),
+        tx,
+        "chat-42".into(),
+        snapshot,
+    ));
+
+    async fn accept_responses(listener: &TcpListener) -> (TcpStream, String, Value) {
+        timeout(GUARD, async {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            loop {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                if headers.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.starts_with("post /v1/responses "));
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap();
+            let mut body = vec![0; length.parse().unwrap()];
+            stream.read_exact(&mut body).await.unwrap();
+            (
+                stream.into_inner(),
+                headers,
+                serde_json::from_slice::<Value>(&body).unwrap(),
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    let (mut first, headers, body) = accept_responses(&listener).await;
+    assert!(headers.contains("session_id: chat-42\r\n"), "{headers}");
+    assert!(
+        headers.contains("conversation_id: chat-42\r\n"),
+        "{headers}"
+    );
+    assert_eq!(body["prompt_cache_key"], "chat-42");
+    assert_eq!(body["reasoning"]["effort"], "xhigh");
+    assert_eq!(body["reasoning"]["summary"], "auto");
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    let parent_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: turn_tok_7\r\nConnection: close\r\n\r\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"step\"}],\"encrypted_content\":\"enc_blob_1\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"total_tokens\":60}}}\n\n"
+    );
+    first.write_all(parent_sse.as_bytes()).await.unwrap();
+    drop(first);
+
+    let mut saw_turn_state = false;
+    let mut saw_reasoning = false;
+    while let Some(ev) = timeout(GUARD, events.recv()).await.unwrap() {
+        match ev {
+            StreamEvent::CodexTurnState(ts) if ts == "turn_tok_7" => saw_turn_state = true,
+            StreamEvent::ReasoningItems(r) if r.0.len() == 1 => saw_reasoning = true,
+            StreamEvent::Done => break,
+            _ => {}
+        }
+    }
+    assert!(saw_turn_state);
+    assert!(saw_reasoning);
+    let prefix = rx.try_recv().unwrap();
+    parent.await.unwrap();
+
+    let (_cancel, cancel_rx) = oneshot::channel();
+    let task = tokio::spawn(run_ephemeral_turn(
+        client(),
+        prefix,
+        "done".into(),
+        "predict".into(),
+        10_000,
+        cancel_rx,
+    ));
+    let (mut side, side_headers, side_body) = accept_responses(&listener).await;
+    assert!(
+        side_headers.contains("session_id: chat-42\r\n"),
+        "{side_headers}"
+    );
+    assert!(
+        side_headers.contains("conversation_id: chat-42\r\n"),
+        "{side_headers}"
+    );
+    assert!(
+        side_headers.contains("x-codex-turn-state: turn_tok_7\r\n"),
+        "{side_headers}"
+    );
+    assert!(side_headers.contains("x-session-id: chat-42:side:"));
+    assert_eq!(side_body["prompt_cache_key"], "chat-42");
+    assert_eq!(side_body["reasoning"]["effort"], "low");
+    assert!(side_body["reasoning"].get("summary").is_none());
+    assert!(side_body.get("include").is_none());
+    let input = side_body["input"].as_array().unwrap();
+    assert_eq!(input[1]["type"], "reasoning");
+    assert_eq!(input[1]["encrypted_content"], "enc_blob_1");
+    assert_eq!(input[2]["role"], "assistant");
+    assert_eq!(input[3]["role"], "user");
+
+    let side_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Run tests\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":60,\"input_tokens_details\":{\"cached_tokens\":48},\"output_tokens\":4,\"total_tokens\":64}}}\n\n"
+    );
+    side.write_all(side_sse.as_bytes()).await.unwrap();
+    drop(side);
+
+    let result = timeout(GUARD, task).await.unwrap().unwrap();
+    assert_eq!(result.stop_reason, "stop");
+    assert_eq!(result.reply, "Run tests");
+    assert_eq!(result.usage.unwrap().cached_tokens, Some(48));
 }

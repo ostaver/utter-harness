@@ -8,9 +8,12 @@ use tokio::time::Instant;
 /// Single-use, in-memory handoff. Never serialize or debug the route or payload.
 pub(crate) struct PredictionPrefix {
     pub(super) url: String,
+    pub(super) base_url: String,
     pub(super) api_key: String,
     pub(super) payload: Value,
     pub(super) cache_key: String,
+    pub(super) turn_state: Option<String>,
+    pub(super) parent_reasoning: Vec<Value>,
     pub(super) protocol: ApiProtocol,
 }
 
@@ -61,7 +64,44 @@ impl PredictionPrefix {
                 }
             }
             ApiProtocol::OpenAiResponses => {
+                // Ephemeral predictions discard reasoning output: omit encrypted
+                // reasoning/summaries and clamp heavy efforts down to the lightest
+                // supported tier so suggestions don't burn reasoning tokens.
+                if let Some(obj) = self.payload.as_object_mut() {
+                    obj.remove("include");
+                }
+                let model = self.payload["model"].as_str().unwrap_or("").to_string();
+                if let Some(reasoning) = self
+                    .payload
+                    .get_mut("reasoning")
+                    .and_then(Value::as_object_mut)
+                {
+                    reasoning.remove("summary");
+                    let current = reasoning
+                        .get("effort")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let already_light = matches!(
+                        current.trim().to_ascii_lowercase().as_str(),
+                        "none" | "off" | "disabled" | "minimal" | "min" | "low"
+                    );
+                    if !already_light
+                        && let Some(light) = crate::model_filter::resolve_effort_for_model(
+                            &self.base_url,
+                            &model,
+                            "low",
+                            true,
+                        )
+                    {
+                        reasoning.insert("effort".into(), Value::String(light.into()));
+                    }
+                }
                 let input = self.payload["input"].as_array_mut().unwrap();
+                for item in self.parent_reasoning.drain(..) {
+                    if super::is_replayable_reasoning_item(&item) {
+                        input.push(item);
+                    }
+                }
                 input.push(serde_json::json!({
                     "type": "message",
                     "role": "assistant",
@@ -89,6 +129,11 @@ impl PredictionPrefix {
         let session = format!("{}:side:{}", self.cache_key, uuid::Uuid::new_v4());
         let protocol = self.protocol;
         let model = self.payload["model"].as_str();
+        let routing = Some(super::RequestRouting {
+            cache_key: Some(&self.cache_key),
+            session_id: Some(&session),
+            turn_state: self.turn_state.as_deref(),
+        });
         let mut response = super::post_for(
             client,
             &self.url,
@@ -96,7 +141,7 @@ impl PredictionPrefix {
             &self.api_key,
             model,
             &self.payload,
-            Some((&self.cache_key, &session)),
+            routing,
         )
         .await?;
         if matches!(response.status().as_u16(), 400 | 422)
@@ -115,7 +160,7 @@ impl PredictionPrefix {
                     &self.api_key,
                     model,
                     &self.payload,
-                    Some((&self.cache_key, &session)),
+                    routing,
                 )
                 .await?;
             } else {
@@ -147,6 +192,8 @@ impl PredictionPrefix {
             gemini: Default::default(),
             web_citations: Vec::new(),
             streamed_text: String::new(),
+            responses_reasoning_items: Vec::new(),
+            responses_reasoning_bytes: 0,
         };
         completion.read_response(response).await?;
         if !completion.tools.is_empty() {

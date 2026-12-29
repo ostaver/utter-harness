@@ -615,6 +615,13 @@ fn context_tokens(chat: &Conversation, skip: Option<&str>, replace: Option<&str>
     (estimate_tokens(chars), false)
 }
 
+#[derive(Clone)]
+pub(super) struct CachedReasoning {
+    pub endpoint: String,
+    pub model: String,
+    pub items: crate::compaction::ReasoningItems,
+}
+
 pub struct UtterApp {
     /// Cloneable task handle; the owned runtime is shut down explicitly in Drop.
     pub rt: Handle,
@@ -756,6 +763,13 @@ pub struct UtterApp {
     pub(super) chatgpt_sign_in_url: Option<String>,
     pub(super) chatgpt_sign_in_error: Option<String>,
     pub(super) generations: HashMap<String, super::generation::Generation>,
+    /// Ephemeral OpenAI Responses encrypted reasoning items keyed by assistant
+    /// message ID, bound to the originating endpoint/model. Never written to disk.
+    pub(super) responses_reasoning: HashMap<String, CachedReasoning>,
+    /// Cached per-user-message `<on_demand_context>` blocks keyed by user message ID
+    /// (`None` means evaluated with no on-demand context) so system prompts remain
+    /// byte-identical for provider prompt caching across tool rounds and turns.
+    pub(super) turn_on_demand_contexts: HashMap<String, Option<String>>,
     pub(super) tool_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) pending_restore: Option<super::harness::PendingRestore>,
     pub persist_dirty_at: Option<Instant>,
@@ -1696,6 +1710,8 @@ impl UtterApp {
             chatgpt_sign_in_url: None,
             chatgpt_sign_in_error: None,
             generations: HashMap::new(),
+            responses_reasoning: HashMap::new(),
+            turn_on_demand_contexts: HashMap::new(),
             tool_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_restore: None,
             persist_dirty_at: None,
@@ -5101,6 +5117,14 @@ impl UtterApp {
             let Some(additions) = self.take_submission_files(cx) else {
                 return;
             };
+            let evicted_ids: Vec<String> = self
+                .active_chat()
+                .map(|chat| chat.messages[pos..].iter().map(|m| m.id.clone()).collect())
+                .unwrap_or_default();
+            for id in &evicted_ids {
+                self.turn_on_demand_contexts.remove(id);
+                self.responses_reasoning.remove(id);
+            }
             let rejected_images = if let Some(chat) = self.active_chat_mut() {
                 apply_message_edit(chat, pos, prompt, additions)
             } else {

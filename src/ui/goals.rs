@@ -62,6 +62,7 @@ fn user_message(content: String) -> ModelMessage {
         images: Vec::new(),
         tool_call_id: None,
         tool_calls: None,
+        responses_reasoning: None,
     }
 }
 
@@ -337,6 +338,8 @@ impl UtterApp {
             tool_choice: None,
             system_prompt: pass.prompt().into(),
             messages: Vec::new(),
+            cache_key: Some(format!("{id}:goal-review")),
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let (size_tx, size_rx) = tokio::sync::oneshot::channel();
@@ -393,6 +396,7 @@ impl UtterApp {
                             }
                         });
                     }
+                    StreamEvent::CodexTurnState(_) | StreamEvent::ReasoningItems(_) => {}
                     _ => error = true,
                 }
             }

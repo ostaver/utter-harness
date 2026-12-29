@@ -132,10 +132,50 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Builds progressive-disclosure skill metadata and any on-demand context
-/// blocks triggered by the user's message(s). Returns `None` when no skills
-/// exist and no optional integration was mentioned (zero overhead).
-pub fn build_turn_dynamic_context(
+/// Result of splitting session-stable workspace/skill metadata from turn-scoped
+/// on-demand blocks so the system prompt prefix stays byte-identical across turns.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SplitTurnContext {
+    /// Stable across turns in a session (workspace project instructions +
+    /// sorted skill metadata index). Safe to place in the system prompt.
+    pub static_session_context: Option<String>,
+    /// Turn-scoped on-demand blocks (explicit `/skill:<name>` bodies,
+    /// mentioned `SKILL.md` bodies, and live Aside probe). Attach to the
+    /// triggering user message rather than mutating the system prompt.
+    pub turn_on_demand_context: Option<String>,
+}
+
+/// Extracts already-injected skill names (lowercased) and whether an Aside
+/// probe block is already present in an existing `<on_demand_context>` string.
+pub fn extract_injected_topics(context: &str) -> (Vec<String>, bool) {
+    let mut skills = Vec::new();
+    let mut has_aside = false;
+    let marker = "<on_demand_context topic=\"";
+    let mut rest = context;
+    while let Some(pos) = rest.find(marker) {
+        rest = &rest[pos + marker.len()..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        let topic = &rest[..end];
+        if topic == "aside" {
+            has_aside = true;
+        } else if let Some(skill) = topic.strip_prefix("skill:") {
+            let lower = skill.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                skills.push(lower);
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    (skills, has_aside)
+}
+
+/// Builds session-stable metadata (for the system prompt) separately from
+/// turn-scoped on-demand context (for the triggering user message) so provider
+/// prompt caches are never invalidated by per-turn mentions or `/skill:` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn build_split_turn_context(
     user_texts: &[&str],
     local_harness_enabled: bool,
     shell_available: bool,
@@ -143,15 +183,19 @@ pub fn build_turn_dynamic_context(
     active_roots: &[PathBuf],
     mcp: &McpStatusSnapshot,
     forced_skills: &[crate::harness::skills_discovery::DiscoveredSkill],
-) -> Option<String> {
-    let mut sections: Vec<String> = Vec::new();
+    compute_turn_on_demand: bool,
+    already_injected_skills: &std::collections::HashSet<String>,
+    already_injected_aside: bool,
+) -> SplitTurnContext {
+    let mut static_sections: Vec<String> = Vec::new();
+    let mut dynamic_sections: Vec<String> = Vec::new();
 
     // 0. Workspace project context files (AGENTS.md / CLAUDE.md / RULES.md) from active trusted roots.
     if local_harness_enabled
         && !active_roots.is_empty()
         && let Some(project_ctx) = load_workspace_project_context(active_roots)
     {
-        sections.push(project_ctx);
+        static_sections.push(project_ctx);
     }
 
     let discovered_skills = if local_harness_enabled {
@@ -172,40 +216,24 @@ pub fn build_turn_dynamic_context(
             }
         }
         idx.push_str("</available_skills>");
-        sections.push(idx);
+        static_sections.push(idx);
     }
 
-    // 2. Pull full SKILL.md bodies explicitly selected via `/skill:<name>` or
-    //    mentioned in the user's message(s), deduplicated by skill name.
-    let mut injected_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut forced_mentions_aside = false;
-    for skill in forced_skills {
-        let key = skill.name.to_ascii_lowercase();
-        if !injected_names.insert(key.clone()) {
-            continue;
-        }
-        if key.contains("aside") {
-            forced_mentions_aside = true;
-        }
-        if let Ok(body) = crate::harness::skills_discovery::load_skill_body(skill) {
-            sections.push(format!(
-                "<on_demand_context topic=\"skill:{}\" path=\"{}\">\n{}\n</on_demand_context>",
-                skill.name,
-                skill.path.display(),
-                body
-            ));
-        }
-    }
-
-    if !discovered_skills.is_empty() {
-        for skill in
-            crate::harness::skills_discovery::match_mentioned_skills(&discovered_skills, user_texts)
-                .into_iter()
-                .filter(|s| injected_names.insert(s.name.to_ascii_lowercase()))
-                .take(2)
-        {
+    if compute_turn_on_demand {
+        // 2. Pull full SKILL.md bodies explicitly selected via `/skill:<name>` or
+        //    mentioned in the user's message(s), deduplicated by skill name.
+        let mut injected_names: std::collections::HashSet<String> = already_injected_skills.clone();
+        let mut forced_mentions_aside = false;
+        for skill in forced_skills {
+            let key = skill.name.to_ascii_lowercase();
+            if key.contains("aside") {
+                forced_mentions_aside = true;
+            }
+            if !injected_names.insert(key) {
+                continue;
+            }
             if let Ok(body) = crate::harness::skills_discovery::load_skill_body(skill) {
-                sections.push(format!(
+                dynamic_sections.push(format!(
                     "<on_demand_context topic=\"skill:{}\" path=\"{}\">\n{}\n</on_demand_context>",
                     skill.name,
                     skill.path.display(),
@@ -213,19 +241,74 @@ pub fn build_turn_dynamic_context(
                 ));
             }
         }
+
+        if !discovered_skills.is_empty() {
+            for skill in crate::harness::skills_discovery::match_mentioned_skills(
+                &discovered_skills,
+                user_texts,
+            )
+            .into_iter()
+            .filter(|s| injected_names.insert(s.name.to_ascii_lowercase()))
+            .take(2)
+            {
+                if let Ok(body) = crate::harness::skills_discovery::load_skill_body(skill) {
+                    dynamic_sections.push(format!(
+                        "<on_demand_context topic=\"skill:{}\" path=\"{}\">\n{}\n</on_demand_context>",
+                        skill.name,
+                        skill.path.display(),
+                        body
+                    ));
+                }
+            }
+        }
+
+        // 3. Live Aside CLI/app/MCP probe when the user explicitly mentions Aside
+        //    or invokes an Aside skill (unless already injected in this conversation).
+        if !already_injected_aside
+            && (forced_mentions_aside || user_texts.iter().any(|t| mentions_aside(t)))
+        {
+            let probe = probe_aside(shell_available, mcp);
+            dynamic_sections.push(render_aside_context(&probe, shell_available));
+        }
     }
 
-    // 3. Live Aside CLI/app/MCP probe when the user explicitly mentions Aside
-    //    or invokes an Aside skill.
-    if forced_mentions_aside || user_texts.iter().any(|t| mentions_aside(t)) {
-        let probe = probe_aside(shell_available, mcp);
-        sections.push(render_aside_context(&probe, shell_available));
+    SplitTurnContext {
+        static_session_context: (!static_sections.is_empty()).then(|| static_sections.join("\n\n")),
+        turn_on_demand_context: (!dynamic_sections.is_empty())
+            .then(|| dynamic_sections.join("\n\n")),
     }
+}
 
-    if sections.is_empty() {
-        None
-    } else {
-        Some(sections.join("\n\n"))
+/// Builds progressive-disclosure skill metadata and any on-demand context
+/// blocks triggered by the user's message(s). Returns `None` when no skills
+/// exist and no optional integration was mentioned (zero overhead).
+#[cfg(test)]
+pub fn build_turn_dynamic_context(
+    user_texts: &[&str],
+    local_harness_enabled: bool,
+    shell_available: bool,
+    read_skill_available: bool,
+    active_roots: &[PathBuf],
+    mcp: &McpStatusSnapshot,
+    forced_skills: &[crate::harness::skills_discovery::DiscoveredSkill],
+) -> Option<String> {
+    let split = build_split_turn_context(
+        user_texts,
+        local_harness_enabled,
+        shell_available,
+        read_skill_available,
+        active_roots,
+        mcp,
+        forced_skills,
+        true,
+        &std::collections::HashSet::new(),
+        false,
+    );
+    match (split.static_session_context, split.turn_on_demand_context) {
+        (Some(s), Some(d)) => Some(format!("{s}\n\n{d}")),
+        (Some(s), None) => Some(s),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
     }
 }
 
@@ -685,6 +768,97 @@ mod tests {
         .expect("forced skill context");
         assert!(rendered.contains("<on_demand_context topic=\"skill:mistral-text-to-speech\""));
         assert!(rendered.contains("Use [pause] tags."));
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn split_turn_context_keeps_static_system_prefix_stable_and_deduplicates_topics() {
+        let base = std::env::temp_dir().join(format!(
+            "utter-split-ctx-test-{}",
+            crate::harness::test_unique_id()
+        ));
+        let skill_dir = base.join(".utter/skills/deploy");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let canonical = dunce::canonicalize(&base).unwrap();
+        std::fs::write(canonical.join("AGENTS.md"), "# Rules\nKeep prefix stable.").unwrap();
+        let skill_file = canonical.join(".utter/skills/deploy/SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: deploy-helper\ndescription: Release checklist\n---\n# Deploy\nRun checks first.",
+        )
+        .unwrap();
+
+        let mcp = McpStatusSnapshot::empty(canonical.join("mcp.json"));
+        let forced = vec![crate::harness::skills_discovery::DiscoveredSkill {
+            name: "deploy-helper".into(),
+            description: "Release checklist".into(),
+            source: "workspace".into(),
+            path: skill_file,
+        }];
+
+        // Turn 1: forced skill lands ONLY in `turn_on_demand_context`, not in `static_session_context`.
+        let turn1 = build_split_turn_context(
+            &["Ship release"],
+            true,
+            true,
+            true,
+            std::slice::from_ref(&canonical),
+            &mcp,
+            &forced,
+            true,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        let static1 = turn1.static_session_context.expect("static context");
+        assert!(static1.contains("<project_context>"));
+        assert!(static1.contains("<available_skills>"));
+        assert!(!static1.contains("<on_demand_context"));
+        let dyn1 = turn1.turn_on_demand_context.expect("dynamic context");
+        assert!(dyn1.contains("<on_demand_context topic=\"skill:deploy-helper\""));
+        assert!(dyn1.contains("Run checks first."));
+
+        // Tool-loop continuation (`compute_turn_on_demand: false`) keeps exact static prefix and emits no extra dynamic block.
+        let round2 = build_split_turn_context(
+            &["Ship release"],
+            true,
+            true,
+            true,
+            std::slice::from_ref(&canonical),
+            &mcp,
+            &[],
+            false,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert_eq!(
+            round2.static_session_context.as_deref(),
+            Some(static1.as_str())
+        );
+        assert!(round2.turn_on_demand_context.is_none());
+
+        // Turn 2 mentioning the same skill deduplicates via `extract_injected_topics` and keeps `static_session_context` byte-identical.
+        let (skills, aside) = extract_injected_topics(&dyn1);
+        assert_eq!(skills, vec!["deploy-helper".to_string()]);
+        assert!(!aside);
+        let already: std::collections::HashSet<String> = skills.into_iter().collect();
+        let turn2 = build_split_turn_context(
+            &["Please run deploy-helper again"],
+            true,
+            true,
+            true,
+            std::slice::from_ref(&canonical),
+            &mcp,
+            &[],
+            true,
+            &already,
+            aside,
+        );
+        assert_eq!(
+            turn2.static_session_context.as_deref(),
+            Some(static1.as_str())
+        );
+        assert!(turn2.turn_on_demand_context.is_none());
 
         let _ = std::fs::remove_dir_all(base);
     }
