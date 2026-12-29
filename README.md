@@ -36,14 +36,18 @@ Windows, macOS and Linux are built and tested in [CI](.github/workflows/check.ym
 | Send / insert a newline | `Enter` / `Shift+Enter`. With **Send on Enter** off, use `Ctrl+Enter` to send. |
 | Start a chat / close a tab | `Ctrl+K` or `Ctrl+T` / `Ctrl+W`. Closing removes the tab while keeping its history and any active background run. |
 | Switch tabs | `Ctrl+Tab` / `Ctrl+Shift+Tab`, or `Ctrl+1`–`Ctrl+9`. Other tabs can keep streaming. |
-| Search | Sidebar searches chat titles, messages, thinking, attachment names and tool details; `Ctrl+F` filters the current thread by the same fields. Neither searches file bodies. |
+| Command palette & Quick Composer | `Ctrl+Shift+P` switches chats, runs slash commands, toggles themes/contrast, or jumps to Settings. `Alt+Space` (Windows) or `Option+Space` (macOS) opens the Quick Composer overlay. |
+| Search & organize | Sidebar supports pinned chats, folders/tags, and searching chat titles, messages, thinking, attachment names, tool details, and optionally indexed `/book` document bodies; `Ctrl+F` filters the current thread. |
+| Branch a conversation | Fork a thread from any message to try a different prompt or model without losing the original branch. |
 | Study a document | Enter `/book` **before** attaching a PDF, EPUB, DOCX, PPTX or text file (`/book off` leaves book mode). **Book Index** shows whether your documents are indexing, ready or need a retry. You can send an ordinary question while indexing; Study and Quiz require a ready index. |
 | Run a [verified goal](docs/HARNESS.md#goals) | `/goal <objective>` plans checks, works and reviews the evidence. Use `/goal` to inspect, `/goal pause`, `/goal resume`, `/goal edit`, `/goal verify`, `/goal budget 200k` or `/goal off`. |
 | Switch model or effort | `/switch [model\|reset]` switches the model for the current session only without changing Settings (or opens the model picker with no args). `/effort [auto\|low\|medium\|high\|max]` sets or cycles reasoning effort. |
 | Recover an answer | Continue a partial response or Retry. A failed retry keeps the original answer. |
 | Start a chat | **Settings → General → Chat Starters** shows editable ideas from the [local library](docs/FRONTEND.md#lists-search-and-rendering). **Personalized starters** favors recurring tasks without a model request. |
 | Predict the next message | **Settings → General → Predictive Typing** is on by default. After a reply, an empty composer can trigger another **billable** request to the same provider. Press **Tab** or **Right** to insert the dim suggestion without sending. Enable alternatives for up to four choices; press **Tab** again to switch. `/stats` opens reported token totals. |
-| Check context and usage | Below the composer, `40.1%/272K` means about 40.1% of a 272,000-token context window is in use. If the provider doesn't list a window size, you'll see a token count instead. `/usage` (or `/stats`) shows chat, all-chat and provider usage (`/usage accounts` opens Providers). |
+| Check context and usage | Click the three-bar context meter (`///`) in the composer to open the context window and provider usage popover; click outside or press `Esc` to close. `/usage` (or `/stats`) opens the full usage and 53-week activity dashboard (`/usage accounts` opens Providers). |
+| Invoke local skills | Type `/` in the composer to query discovered local `SKILL.md` files alongside slash commands and inject the selected skill directly into context. |
+| Check for updates | Open **Settings** to check GitHub Releases and apply verified updates in-app. Non-official source builds show a `DEVELOPMENT` badge in the header. |
 | Make room in context | `/compact [focus]` asks the provider to summarize earlier turns. It doesn't delete the local transcript. |
 | Manage a chat | `/new`, `/rename [title]`, `/export` (Markdown). Deleting a chat offers Undo for six seconds; hovering over the notice pauses the countdown. |
 | Change appearance | `/theme light`, `dark`, `midnight` or `auto`. **Settings → General → Contrast → On** adds hairline edges, dividers and focus rings; **Off** (default) separates surfaces by fill and shadow only. In **Settings → General → Motion**, choose **Full** for all effects, **Balanced** for shorter, quieter transitions, or **None** for instant changes and steady carets. |
@@ -51,7 +55,7 @@ Windows, macOS and Linux are built and tested in [CI](.github/workflows/check.ym
 
 English is the default. **Settings → General → Language → DevTerms** shows stable message keys and named placeholders for translation work. Language-pack downloads are not available yet.
 
-The composer is shared across tabs. **Check the draft and attachment chips before sending.** While files load, keep typing or press `Esc` to cancel the batch after closing overlays. Your prior draft stays intact. When loading finishes, send explicitly.
+Drafts and staged attachment chips are stored per tab. While files load, keep typing or press `Esc` to cancel the batch after closing overlays. Your prior draft stays intact. When loading finishes, send explicitly.
 
 The composer shows remaining text capacity. **Partial** means only the beginning of that file is included. Empty files and files with no space left are skipped; successful files stay attached. To include more text, remove the affected files, enter `/book`, then reattach them. If a mode change would shorten a staged file, Send keeps the draft and asks you to switch back or remove files.
 

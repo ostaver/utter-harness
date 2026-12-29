@@ -11,16 +11,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **Local model support**: select **Local** during setup or in **Settings → Providers** to discover Ollama and llama.cpp models, chat without an API key over loopback, and track the active context window after loading.
-- **Minimize to tray & Quick Composer**: system tray integration with background idle trimming and a global Quick Composer overlay (`Alt+Space` on Windows, `Option+Space` on macOS).
-- **In-app updater & build badge**: check for GitHub Releases, verify SHA-256 checksums, atomically replace the app binary (deferring restarts during active turns), and display a `DEVELOPMENT` badge on non-official source builds.
-- **Chat & composer UX**: per-tab composer drafts and staged attachments, conversation branching/forking from any message, Command Palette (`Ctrl+Shift+P`), sidebar pinning/folders/tags and `/book` body search, click-to-open composer context meter popover, per-chat approval mode menu, and local `SKILL.md` querying in the `/` slash menu with direct `<on_demand_context>` injection.
+- **In-app updater & build badge**: check for GitHub Releases in **Settings**, verify SHA-256 checksums, atomically replace the app binary (deferring restarts during active turns), and display a `DEVELOPMENT` header badge on non-official source builds.
+- **Chat & composer UX**: per-tab composer drafts and staged attachments, conversation branching/forking from any message, Command Palette (`Ctrl+Shift+P`), sidebar pinning/folders/tags and optional `/book` document-body search, click-to-open composer context meter (`///`) popover, per-chat approval mode menu, and local `SKILL.md` querying in the `/` slash menu with direct `<on_demand_context>` injection.
 - **Multi-provider registry & pricing catalog**: compiled provider manifests (`assets/providers/`) with native OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini GenerateContent protocols, bundled offline model catalog with automated weekly metadata checks, and per-request context/rate pinning separating reported, estimated, and unknown costs.
-- **Provider quota probing & rate-limit headers**: account-scoped quota probing and caching, comprehensive provider rate-limit header parsing (OpenAI, Anthropic, Groq, Cerebras, Mistral, Fireworks, Together, IETF `RateLimit-*`), and separate quota vs. local activity reporting.
+- **Provider quota probing & rate-limit headers**: account-scoped quota probing and caching, provider rate-limit header parsing (OpenAI, Anthropic, Groq, Cerebras, Mistral, Fireworks, Together, IETF `RateLimit-*`), and separate quota vs. local activity reporting.
 - **Process metrics**: Windows private working set RAM reporting in the performance metrics strip.
 
 ### Changed
 
-- Standardized typography, spacing, and contrast tokens across views, separated local Chat Starters (`assets/chat-start-suggestions.json`) from Predictive Typing, and refined window controls.
+- Updated **Sign in with ChatGPT** to connect through the ChatGPT Codex Responses endpoint (`chatgpt.com/backend-api/codex`) with `wham/usage` quota checks and model discovery.
+
+## [0.4.1] - 2026-12-26
+
+### Added
+
+- **Minimize to tray & Quick Composer**: system tray integration with background idle trimming and a global Quick Composer overlay (`Alt+Space` on Windows, `Option+Space` on macOS).
+
+### Changed
+
+- Standardized typography, spacing, and contrast tokens across views, added theme presets, consolidated Chat Starters into `assets/chat-start-suggestions.json` separate from Predictive Typing, moved bundled system assets under `assets/system`, and refined window controls.
 - Scoped GitHub Actions platform checks to `main` pushes, PRs to `main`, and manual dispatches.
 
 ## [0.4.0] - 2026-12-25
@@ -69,7 +78,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Windows, macOS (selectable runner and architecture), and Linux packaging workflows and desktop scripts.
 
 [Unreleased]: https://github.com/ostaver/utter-harness/compare/v0.5.0...HEAD
-[0.5.0]: https://github.com/ostaver/utter-harness/compare/v0.4.0...v0.5.0
+[0.5.0]: https://github.com/ostaver/utter-harness/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/ostaver/utter-harness/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ostaver/utter-harness/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ostaver/utter-harness/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/ostaver/utter-harness/releases/tag/v0.2.1
