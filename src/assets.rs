@@ -214,6 +214,18 @@ fn icon_parts(name: &str) -> Option<(&'static str, &'static str)> {
             r#"<rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M17 13h.01M9.5 14.5h5"/>"#,
             "2.3",
         ),
+        "lock" => (
+            r#"<rect x="4.5" y="10" width="15" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v1.5"/>"#,
+            "2.3",
+        ),
+        "shield-alert" => (
+            r#"<path d="M12 3 5 6v5.5c0 4.6 3 8.1 7 9.5 4-1.4 7-4.9 7-9.5V6l-7-3Zm0 5v4m0 3v.1"/>"#,
+            "2.3",
+        ),
+        "info" => (
+            r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.1"/>"#,
+            "2.3",
+        ),
         "shield" => (
             r#"<path d="M12 3 5 6v5.5c0 4.6 3 8.1 7 9.5 4-1.4 7-4.9 7-9.5V6l-7-3Z"/>"#,
             "2.4",

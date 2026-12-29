@@ -22,6 +22,8 @@ Use HTTPS for remote providers. [Settings keys](../src/models.rs) are bound to s
 
 ## Tool approvals and workspace access
 
+The [composer approval menu](HARNESS.md#permission-order) overrides auto-approval for one chat for this session. **Turbo** can run destructive commands without a prompt. **Request Review** does not create a sandbox. On restart, chats follow Settings again.
+
 [Sidebar projects](FRONTEND.md#lists-search-and-rendering) trust the selected directory for chats assigned to that project, not for the whole app. Moving a chat changes which workspace it can use on its next turn. Removing a project returns its chats to the usual trusted folders from Settings. Project paths are stored in your local profile. Imports discard project assignments so a matching name cannot grant project access.
 
 Approvals are a confirmation boundary, **not** an operating-system sandbox. Once a call runs — approved, auto-approved or allowed by a rule — it has your account’s filesystem and network access; trusted folders constrain path arguments and the shell’s starting directory, not what a shell command may touch. A read can expose secrets to the model and provider.

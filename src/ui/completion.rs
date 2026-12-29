@@ -142,7 +142,6 @@ impl UtterApp {
         self.generations.get_mut(&chat_id).unwrap().replace_id = replace_id.clone();
         let cancel = stream_gen.clone();
         if self.active_id.as_deref() == Some(&chat_id) {
-            self.done_pill_state = None;
             self.star_border.set_hovered(false);
             self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
             if self.generations[&chat_id].work_started.is_none() {
@@ -200,7 +199,7 @@ impl UtterApp {
         let session_manifest = crate::harness::SessionCapabilityManifest::from_runtime(
             harness_tools.as_deref(),
             local_harness_enabled,
-            self.settings.harness_auto_approve,
+            self.chat_auto_approve(Some(&chat_id)),
             &active_roots,
             mcp_snapshot.clone(),
         );
@@ -659,22 +658,15 @@ impl UtterApp {
                                             }
                                         } else if success
                                             && this.active_id.as_deref() == Some(&chat_id)
+                                            && calls.is_empty()
+                                            && let Ok(prefix) = prefix_rx.try_recv()
                                         {
-                                            this.done_pill_state = Some((
-                                                assistant_id.clone(),
-                                                Instant::now(),
-                                                elapsed_f32,
-                                            ));
-                                            if calls.is_empty()
-                                                && let Ok(prefix) = prefix_rx.try_recv()
-                                            {
-                                                this.request_prediction(
-                                                    prefix,
-                                                    &route,
-                                                    &assistant_id,
-                                                    cx,
-                                                );
-                                            }
+                                            this.request_prediction(
+                                                prefix,
+                                                &route,
+                                                &assistant_id,
+                                                cx,
+                                            );
                                         }
                                     }
                                     this.persist();

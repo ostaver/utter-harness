@@ -1,6 +1,7 @@
 pub mod animations;
 pub mod app;
 mod book_cache;
+mod chat_permissions;
 mod chat_start_suggestions;
 pub mod command_palette;
 mod completion;

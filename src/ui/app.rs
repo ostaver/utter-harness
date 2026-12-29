@@ -25,7 +25,7 @@ use crate::theme::{
 use crate::title::title_from;
 use crate::ui::animations::{
     BALANCED_DECOR_INTERVAL, DecorClock, DecorPacer, DnaHelixView, HoverSet, MotionCue,
-    StarBorderState, render_chrome_gradient, render_slant_backdrop, render_stage_gradient,
+    StarBorderState, render_chrome_gradient, render_stage_gradient,
 };
 use crate::ui::intro::IntroState;
 use crate::ui::settings::{
@@ -48,7 +48,6 @@ use tokio::runtime::{Handle, Runtime};
 use uuid::Uuid;
 
 const COPIED_FEEDBACK_TTL: Duration = Duration::from_millis(1200);
-const DONE_PILL_TTL: Duration = Duration::from_millis(850);
 const MAX_TOKIO_WORKERS: usize = 2;
 const MARKDOWN_RECENT_CHAT_WINDOW: usize = 3;
 
@@ -680,7 +679,7 @@ pub struct UtterApp {
     sidebar_track: Option<crate::ui::animations::MotionTrack>,
     pub search_anim: f32, // 1.0 = open, 0.0 = closed
     pub scroll_btn_anim: f32,
-    pub pill_tooltip_anim: f32,
+    pub(super) approvals: super::chat_permissions::ChatApprovals,
     pub(super) composer_focus_anim: f32,
     pub(super) sidebar_search_focus_anim: f32,
     pub(super) book_search_focus_anim: f32,
@@ -706,8 +705,6 @@ pub struct UtterApp {
     /// Entrance-only effects at or before this event have already been settled.
     motion_settled_at: Option<Instant>,
     pub copied_feedback: Option<(String, Instant)>,
-    pub hovered_pill: Option<&'static str>,
-    pub last_hovered_pill: Option<&'static str>,
     pub scrollbar_dragging: bool,
     pub scrollbar_drag_offset: f32,
     tail_glide: Option<TailGlide>,
@@ -720,7 +717,7 @@ pub struct UtterApp {
     pub(super) activity_rows: super::thought_line::ActivityRows,
     pub(super) expanded_groups: HashSet<String>,
     pub collapsed_messages: HashSet<String>,
-    pub collapsed_live_work: HashSet<String>,
+    pub(super) expanded_live_work: HashSet<String>,
     pub(super) timeline_hovered: Option<usize>,
     pub(super) timeline_last_hovered: Option<usize>,
     pub(super) timeline_hover_anim: f32,
@@ -736,7 +733,6 @@ pub struct UtterApp {
     pub(super) prompt_jump_highlight: Option<(String, Instant)>,
     pub(super) regen_settled: Option<(String, Instant)>,
     pub(super) regen_restored: Option<(String, Instant)>,
-    pub done_pill_state: Option<(String, Instant, f32)>,
     /// Eased per-element hover transitions (replaces instant `.hover()` flips).
     pub hovers: Entity<HoverSet>,
     /// The actual painted palette when the latest theme change occurred.
@@ -1500,22 +1496,12 @@ impl UtterApp {
                     last_approval_second = approval_second;
 
                     // Wake at the semantic expiry, not repeatedly during the hold.
-                    for (started, ttl) in [
-                        (
-                            this.copied_feedback.as_ref().map(|(_, time)| *time),
-                            COPIED_FEEDBACK_TTL,
-                        ),
-                        (
-                            this.done_pill_state.as_ref().map(|(_, time, _)| *time),
-                            DONE_PILL_TTL,
-                        ),
-                    ] {
-                        if let Some(started) = started {
-                            let remaining = (started + ttl).saturating_duration_since(now);
-                            should_notify |= remaining.is_zero();
-                            if !remaining.is_zero() {
-                                next_wait = next_wait.min(remaining);
-                            }
+                    if let Some((_, started)) = &this.copied_feedback {
+                        let remaining =
+                            (*started + COPIED_FEEDBACK_TTL).saturating_duration_since(now);
+                        should_notify |= remaining.is_zero();
+                        if !remaining.is_zero() {
+                            next_wait = next_wait.min(remaining);
                         }
                     }
                     if let Some(toast) = &this.toast
@@ -1617,7 +1603,7 @@ impl UtterApp {
             sidebar_track: None,
             search_anim: 0.0,
             scroll_btn_anim: 0.0,
-            pill_tooltip_anim: 0.0,
+            approvals: Default::default(),
             composer_focus_anim: 0.0,
             composer_motion: Default::default(),
             slash_palette: Default::default(),
@@ -1638,8 +1624,6 @@ impl UtterApp {
             popover_exit: None,
             motion_settled_at: (!motion.animated()).then_some(now),
             copied_feedback: None,
-            hovered_pill: None,
-            last_hovered_pill: None,
             scrollbar_dragging: false,
             scrollbar_drag_offset: 0.0,
             tail_glide: None,
@@ -1652,7 +1636,7 @@ impl UtterApp {
             activity_rows: Default::default(),
             expanded_groups: HashSet::new(),
             collapsed_messages: HashSet::new(),
-            collapsed_live_work: HashSet::new(),
+            expanded_live_work: HashSet::new(),
             timeline_hovered: None,
             timeline_last_hovered: None,
             timeline_hover_anim: 0.0,
@@ -1668,7 +1652,6 @@ impl UtterApp {
             prompt_jump_highlight: None,
             regen_settled: None,
             regen_restored: None,
-            done_pill_state: None,
             hovers,
             theme_from: initial_theme,
             theme_anim: 1.0,
@@ -1861,7 +1844,6 @@ impl UtterApp {
         });
         transitioning |= self.advance_tail_glide(now);
         transitioning |= self.advance_prompt_glide(now);
-        let tip_target = self.hovered_pill.is_some();
         let scrolled_up = self.is_scrolled_up();
         let composer_focused = self.composer_input.read(cx).focus_handle.is_focused(window);
         let sidebar_search_focused =
@@ -1911,7 +1893,6 @@ impl UtterApp {
             (&mut self.search_anim, self.search_open, Search),
             (&mut self.thread_find_anim, self.thread_find_open, Search),
             (&mut self.scroll_btn_anim, scrolled_up, ScrollButton),
-            (&mut self.pill_tooltip_anim, tip_target, Tooltip),
             (&mut self.sticky_prompt_anim, sticky_target, StickyPrompt),
             (
                 &mut self.timeline_hover_anim,
@@ -1935,9 +1916,6 @@ impl UtterApp {
             ),
         ] {
             transitioning |= motion.approach(cue, value, target, dt);
-        }
-        if self.pill_tooltip_anim == 0.0 && !tip_target {
-            self.last_hovered_pill = None;
         }
         if self.timeline_hover_anim == 0.0 && !timeline_tip_target {
             self.timeline_last_hovered = None;
@@ -1990,13 +1968,6 @@ impl UtterApp {
             .is_some_and(|(_, at)| now >= *at + COPIED_FEEDBACK_TTL)
         {
             self.copied_feedback = None;
-        }
-        if self
-            .done_pill_state
-            .as_ref()
-            .is_some_and(|(_, at, _)| now >= *at + DONE_PILL_TTL)
-        {
-            self.done_pill_state = None;
         }
         if self
             .toast
@@ -2065,6 +2036,10 @@ impl UtterApp {
                 || self.book_index_anim.is_some()
                 || self.import_anim.is_some()
                 || self.usage_bars_opened_at.is_some()
+                || self
+                    .approvals
+                    .opened
+                    .is_some_and(|at| motion.progress(PopoverIn, self.motion_age(at)) < 1.0)
                 || self.tab_context_menu.as_ref().is_some_and(|m| {
                     motion.progress(PopoverIn, self.motion_age(m.opened_at)) < 1.0
                 })
@@ -2092,12 +2067,6 @@ impl UtterApp {
             .toast
             .as_ref()
             .is_some_and(|toast| toast.clock.animating(now, motion));
-        let done_animating = decor_live
-            && motion.expressive()
-            && self
-                .done_pill_state
-                .as_ref()
-                .is_some_and(|(_, at, _)| self.motion_age(*at) < DONE_PILL_TTL.as_secs_f32());
 
         let revealing = self.advance_reply(now);
         self.thinking_panel
@@ -2134,7 +2103,7 @@ impl UtterApp {
                         || toast_animating)));
         // Sidebar helix animates inside its own `DnaHelixView` child entity so
         // idle frames do not rebuild the full root `UtterApp` tree.
-        let decor = decor_live && body_visible && (streaming || star_live || done_animating);
+        let decor = decor_live && body_visible && (streaming || star_live);
         // GPUI already paces inactive windows at 30 Hz. Don't stack the Balanced
         // pacer on top of it or a slightly early platform tick can cost a frame.
         if functional || (decor && (motion.expressive() || !window.is_window_active())) {
@@ -2294,8 +2263,7 @@ impl UtterApp {
         self.frame_was_animating = false;
         self.dna_helix.update(cx, |helix, _| helix.pause());
         self.hovers.update(cx, |h, _| *h = HoverSet::default());
-        self.hovered_pill = None;
-        self.last_hovered_pill = None;
+        self.approvals.opened = None;
         self.timeline_hovered = None;
         self.timeline_pressed = None;
         self.tab_context_menu = None;
@@ -2303,7 +2271,6 @@ impl UtterApp {
         self.prompt_glide = None;
         self.starter_flight = None;
         self.copied_feedback = None;
-        self.done_pill_state = None;
         self.usage_activity_cache = None;
         self.cancel_prediction();
         self.chat_start_suggestions.release();
@@ -3234,7 +3201,8 @@ impl UtterApp {
             std::mem::discriminant(&s).hash(&mut hasher);
         }
         self.settings.harness_enabled.hash(&mut hasher);
-        self.settings.harness_auto_approve.hash(&mut hasher);
+        let auto_approve = self.chat_auto_approve(self.active_id.as_deref());
+        auto_approve.hash(&mut hasher);
         project.hash(&mut hasher);
         if project.is_none() {
             self.permission_engine.roots().hash(&mut hasher);
@@ -3278,7 +3246,7 @@ impl UtterApp {
         let manifest = crate::harness::SessionCapabilityManifest::from_runtime(
             harness_tools.as_deref(),
             self.settings.harness_enabled,
-            self.settings.harness_auto_approve,
+            auto_approve,
             roots,
             mcp_snapshot,
         );
@@ -3919,6 +3887,7 @@ impl UtterApp {
             .update(cx, |ti, cx| ti.clear(cx));
         self.session_model_override = None;
         self.permission_engine.clear_session_rules();
+        self.approvals = Default::default();
         self.sync_engine_from_settings();
         if previous_harness_enabled != self.settings.harness_enabled {
             self.reload_mcp_servers(cx);
@@ -4109,6 +4078,18 @@ impl UtterApp {
     ) {
         self.cancel_prediction();
         self.stop_all_generations(cx);
+        // A replacement must not inherit a session-only grant from its old ID.
+        for chat in &list {
+            if self.approvals.by_chat.get(&chat.id) == Some(&true)
+                && (policy != ImportConflictPolicy::KeepNewer
+                    || !self
+                        .chats
+                        .iter()
+                        .any(|c| c.id == chat.id && c.updated_at >= chat.updated_at))
+            {
+                self.approvals.by_chat.remove(&chat.id);
+            }
+        }
         let outcome = merge_imported_conversations_with_policy(&mut self.chats, list, policy);
         if outcome.duplicate_ids > 0 {
             let msg = self.settings.language.toast_import_failed().to_string();
@@ -5086,6 +5067,7 @@ impl UtterApp {
                 forked_from: None,
                 unloaded_meta: None,
             };
+            self.approvals.start_chat(&new_id);
             self.chats.insert(0, Arc::new(conv));
             self.chats_rev += 1;
             self.active_id = Some(new_id.clone());
@@ -5878,6 +5860,8 @@ impl UtterApp {
             self.close_book_index_modal(cx);
         } else if self.tab_context_menu.take().is_some() || self.sidebar_chat_menu.take().is_some()
         {
+        } else if self.approvals.opened.take().is_some() {
+            self.pending_composer_focus = true;
         } else if self.prediction_ui.is_open() {
             self.prediction_ui.close();
         } else if self.slash_palette.is_open() {
@@ -6001,6 +5985,16 @@ impl UtterApp {
             return;
         }
         if self.handle_intro_key(ks.key.as_str(), cx) {
+            return;
+        }
+        if self.approvals.opened.is_some()
+            && !self.has_blocking_modal()
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && self.approval_key(ks.key.as_str(), cx)
+        {
+            cx.stop_propagation();
             return;
         }
         let ctrl = (ks.modifiers.control || ks.modifiers.platform)
@@ -6204,6 +6198,16 @@ fn motion_start_at(now: Instant, progress: f32, duration: f32) -> Instant {
 impl Render for UtterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::frame(cx);
+        if self.approvals.opened.is_some()
+            && (self.streaming()
+                || self.has_blocking_modal()
+                || self.slash_palette.is_open()
+                || self.prediction_ui.is_open()
+                || self.tab_context_menu.is_some()
+                || self.sidebar_chat_menu.is_some())
+        {
+            self.approvals.opened = None;
+        }
         self.sync_predictions();
         if self.chat_start_suggestions.in_use()
             && self.starter_flight.is_none()
@@ -6356,11 +6360,6 @@ impl Render for UtterApp {
                                         .when(theme.has_gradient(), |el| {
                                             el.child(render_stage_gradient(theme))
                                         })
-                                        .when(
-                                            self.active_chat()
-                                                .is_some_and(|chat| !chat.messages.is_empty()),
-                                            |el| el.child(render_slant_backdrop(theme)),
-                                        )
                                         // Header
                                         .child(self.render_header(window, cx))
                                         // Scrollable chat area (empty state or messages)
@@ -6411,6 +6410,9 @@ impl Render for UtterApp {
                                     }),
                                 ),
                         )
+                    })
+                    .when_some(self.approvals.opened, |el, at| {
+                        el.child(self.render_approval_menu(at, cx))
                     })
                     // Header popover (Details) anchored above the catcher.
                     .when(

@@ -808,10 +808,6 @@ pub fn render_chrome_gradient(theme: UtterTheme) -> impl IntoElement {
 /// Crisp `-9deg` architectural slant lines backdrop (`.slant-backdrop` in `global.css`),
 /// fading smoothly from 85% opacity at top to 42% at 34% height and 0% at 68% height.
 pub fn render_slant_backdrop(theme: UtterTheme) -> impl IntoElement {
-    render_slant_backdrop_inset(theme, 56.0)
-}
-
-pub fn render_slant_backdrop_inset(theme: UtterTheme, top_inset: f32) -> impl IntoElement {
     let col_a = theme.slant_line_a;
     let col_b = theme.slant_line_b;
     canvas(
@@ -867,7 +863,7 @@ pub fn render_slant_backdrop_inset(theme: UtterTheme, top_inset: f32) -> impl In
         },
     )
     .absolute()
-    .top(px(top_inset))
+    .top_0()
     .left(px(1.5))
     .right(px(1.5))
     .bottom(px(18.0))
@@ -1346,6 +1342,80 @@ pub fn render_dna_helix(theme: UtterTheme, dna: &DnaState) -> impl IntoElement {
     .flex_shrink_0()
 }
 
+/// One tiny view per visible placement. Background turns need not animate the
+/// selected conversation or keep the entire sidebar and tab strip rendering.
+#[derive(Default)]
+pub(super) struct RunMarker(std::cell::OnceCell<Entity<RunTiles>>);
+
+struct RunTiles {
+    clock: DecorClock,
+    motion: MotionMode,
+    ink: Rgba,
+    pacer: Rc<DecorPacer>,
+}
+
+impl RunMarker {
+    pub(super) fn element(
+        &self,
+        app: &super::app::UtterApp,
+        ink: Rgba,
+        cx: &mut Context<super::app::UtterApp>,
+    ) -> AnyElement {
+        let clock = app.decor_clock;
+        let motion = app.settings.motion;
+        let view = self.0.get_or_init(|| {
+            cx.new(|_| RunTiles {
+                clock,
+                motion,
+                ink,
+                pacer: Rc::default(),
+            })
+        });
+        view.update(cx, |tiles, _| {
+            tiles.clock = clock;
+            tiles.motion = motion;
+            tiles.ink = ink;
+        });
+        view.clone().into_any_element()
+    }
+}
+
+impl Render for RunTiles {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let animate =
+            self.motion.animated() && self.clock.resumed_at.is_some() && window.is_visible();
+        let phase = if animate {
+            let interval = if self.motion.expressive() && window.is_window_active() {
+                Duration::from_millis(16)
+            } else {
+                BALANCED_DECOR_INTERVAL
+            };
+            self.pacer.schedule(window, cx.entity_id(), now, interval);
+            self.clock.now_s(now) * self.motion.travel(1.0, 0.72)
+        } else {
+            self.pacer.cancel();
+            0.0
+        };
+        let ink = self.ink;
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let (sin, cos) = (phase * TAU).sin_cos();
+                for (x, y, wave) in [(0., 0., cos), (7., 0., sin), (7., 7., -cos), (0., 7., -sin)] {
+                    let origin = bounds.origin + point(px(x), px(y));
+                    let tile = Bounds::new(origin, size(px(5.), px(5.)));
+                    window.paint_quad(
+                        fill(tile, with_alpha(ink, 0.60 + 0.38 * wave)).corner_radii(px(1.5)),
+                    );
+                }
+            },
+        )
+        .size(px(12.0))
+        .flex_shrink_0()
+    }
+}
+
 /// Self-contained GPUI view for the sidebar DNA helix so its idle ambient
 /// animation repaints only this 40×22 px widget instead of rebuilding the
 /// entire `UtterApp` root tree on every display refresh.
@@ -1667,24 +1737,29 @@ pub(super) struct ThinkingPanel {
     pub height: Rc<Cell<Pixels>>,
 }
 
-/// Truncated to tenths so a running clock never rounds ahead of itself.
-pub(super) fn thought_time(seconds: f32) -> String {
-    let ds = (seconds.max(0.0) * 10.0) as u64;
-    if ds < 600 {
-        format!("{}.{}s", ds / 10, ds % 10)
-    } else {
-        format!("{}m {}.{}s", ds / 600, ds % 600 / 10, ds % 10)
+/// The live clock uses whole seconds; retain subsecond precision in the history.
+pub(super) fn thought_time(elapsed: Duration, live: bool) -> String {
+    let secs = elapsed.as_secs();
+    let minutes = secs / 60;
+    let seconds = secs % 60;
+    match (minutes, live) {
+        (0, true) => format!("{seconds}s"),
+        (_, true) => format!("{minutes}m {seconds}s"),
+        (0, false) => format!("{seconds}.{}s", elapsed.subsec_millis() / 100),
+        (_, false) => format!("{minutes}m {seconds}.{}s", elapsed.subsec_millis() / 100),
     }
 }
 
-/// Keep the sweep visible even during short reasoning phases.
-pub(super) fn shimmer_label(label: &str, age: f32, base: Rgba, peak: Rgba) -> StyledText {
-    let center = lerp(-0.28, 1.28, (age / 1.35).rem_euclid(1.0));
+/// A narrow highlight crosses the text, then clears it before the next pass.
+/// The shared phase clock already pauses when hidden and slows in Balanced.
+pub(super) fn shimmer_label(label: SharedString, age: f32, base: Rgba, peak: Rgba) -> StyledText {
     let count = label.chars().count().max(1) as f32;
-    StyledText::new(label.to_owned()).with_highlights(label.char_indices().enumerate().map(
+    let radius = (count * 0.28).clamp(2.5, 8.0);
+    let center = lerp(-radius, count + radius, (age / 1.45).fract() * 1.4);
+    StyledText::new(label.clone()).with_highlights(label.char_indices().enumerate().map(
         |(i, (offset, ch))| {
-            let distance = ((i as f32 + 0.5) / count - center).abs();
-            let glow = smoothstep((1.0 - distance / 0.35).max(0.0));
+            let distance = (i as f32 + 0.5 - center).abs();
+            let glow = smoothstep((1.0 - distance / radius).max(0.0));
             (
                 offset..offset + ch.len_utf8(),
                 HighlightStyle {
@@ -1696,20 +1771,19 @@ pub(super) fn shimmer_label(label: &str, age: f32, base: Rgba, peak: Rgba) -> St
     ))
 }
 
-pub(super) fn matrix_grid(
+fn matrix_grid(
     theme: UtterTheme,
     phase: AgentPhase,
     phase_elapsed_s: f32,
     dot: Hsla,
-    scale: f32,
 ) -> impl IntoElement {
     let idle_dot = theme.matrix_dot_idle.into();
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let cell = px(3.0 * scale);
-            let step = px(4.5 * scale);
-            let pad = px(2.0 * scale);
+            let cell = px(3.0);
+            let step = px(4.5);
+            let pad = px(2.0);
             for row in 0..7 {
                 for col in 0..7 {
                     let intensity = matrix_intensity(phase, row, col, phase_elapsed_s);
@@ -1725,13 +1799,13 @@ pub(super) fn matrix_grid(
                     let y = bounds.origin.y + pad + step * row as f32;
                     window.paint_quad(
                         fill(Bounds::new(point(x, y), size(cell, cell)), color)
-                            .corner_radii(px(scale)),
+                            .corner_radii(px(1.0)),
                     );
                 }
             }
         },
     )
-    .size(px(34.0 * scale))
+    .size(px(34.0))
     .flex_shrink_0()
 }
 
@@ -1768,7 +1842,7 @@ pub fn render_matrix_pill(
     let dot_rgb = to_rgb(dot_c);
 
     let dot = hsla_from_rgb(dot_rgb[0], dot_rgb[1], dot_rgb[2], 1.0);
-    let grid = matrix_grid(theme, phase, phase_elapsed_s, dot, 1.0);
+    let grid = matrix_grid(theme, phase, phase_elapsed_s, dot);
 
     let label_el = div()
         .text_size(typography::MD)
@@ -1778,7 +1852,7 @@ pub fn render_matrix_pill(
             StyledText::new(label.to_owned())
         } else {
             shimmer_label(
-                label,
+                label.to_owned().into(),
                 phase_elapsed_s,
                 with_alpha(theme.fg, lerp(0.78, 0.72, df)).into(),
                 theme.fg,
@@ -2269,9 +2343,12 @@ mod motion_tests {
 
     #[test]
     fn thought_time_respects_minute_boundaries() {
-        assert_eq!(super::thought_time(4.27), "4.2s");
-        assert_eq!(super::thought_time(59.99), "59.9s");
-        assert_eq!(super::thought_time(64.25), "1m 4.2s");
+        let elapsed = std::time::Duration::from_millis;
+        assert_eq!(super::thought_time(elapsed(59_990), true), "59s");
+        assert_eq!(super::thought_time(elapsed(60_000), true), "1m 0s");
+        assert_eq!(super::thought_time(elapsed(4_270), false), "4.2s");
+        assert_eq!(super::thought_time(elapsed(59_990), false), "59.9s");
+        assert_eq!(super::thought_time(elapsed(64_250), false), "1m 4.2s");
     }
 
     #[test]

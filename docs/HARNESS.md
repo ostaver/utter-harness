@@ -47,6 +47,8 @@ A chat in a sidebar project uses only that project's selected directory for work
 
 When agent tools are enabled, **YOLO auto-approval** is on by default. It allows tool calls without a matching rule, including complex, guarded or destructive shell commands. Turn it off in **Settings → Agent Harness** to review unmatched calls. Turning it on does not override explicit `Deny`/`Ask` rules, trust boundaries or restore consent.
 
+The shield in the composer changes approvals for **this conversation until you quit Utter**. **Auto** follows the current setting. **Request Review** turns auto-approval off for this chat; **Turbo** turns it on. Choose before sending; the control is locked while the chat runs. These choices do not enable disabled tools or change trusted folders. Explicit rules and session grants still apply. A new chat or fork starts on Auto.
+
 Persist `raw_roots()` even when offline (Settings → Agent Harness marks unresolvable roots `(offline)`, shows Allow/Deny/Ask rule badges and lets you remove individual session rules); authorize only against canonical `roots()`. Relative paths and omitted optional paths or `cwd` use the first root. Resolve existing parents for new paths; fail closed on dangling links. On Windows, `is_reparse_or_symlink` rejects name-surrogate reparse points (`IsReparseTagNameSurrogate`), allowing OneDrive/CompactOS/ProjFS workspaces while blocking symlinks and junctions. Reject NUL everywhere; Windows also rejects drive-relative paths, alternate streams, trailing dots/spaces and DOS devices.
 
 1. Invalid or escaped targets and any matching `Deny` win.

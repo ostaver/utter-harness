@@ -267,7 +267,18 @@ labels! {
     greeting_clock => "greeting.clock", "Time-of-day greeting";
     greeting_clock_desc => "greeting.clock.description", "Use the local time to choose a greeting in new chats.";
     empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
-    message_placeholder => "composer.placeholder", "Message Utter…";
+    message_placeholder => "composer.placeholder", "Ask anything, / for actions";
+    chat_permissions => "chat.permissions", "This Conversation";
+    chat_permissions_hint => "chat.permissions.hint", "Tool approvals for this chat until you quit Utter";
+    chat_review => "chat.review", "Request Review";
+    chat_review_hint => "chat.review.hint", "Ask before unmatched calls and guarded commands.";
+    chat_auto => "chat.auto", "Auto";
+    chat_auto_review => "chat.auto.review", "Ask before unmatched calls, as set in Settings.";
+    chat_auto_turbo => "chat.auto.turbo", "Auto-approve unmatched calls, as set in Settings.";
+    chat_from_settings => "chat.from_settings", "From settings";
+    chat_turbo => "chat.turbo", "Turbo";
+    chat_turbo_hint => "chat.turbo.hint", "Auto-approve unmatched calls, even destructive commands.";
+    message_just_now => "message.just_now", "just now";
     deep_think => "deep.think", "Deep Think";
     attach_tooltip => "attach.tooltip", "Attach PDF, EPUB, DOCX, PPTX, images, Markdown, or text";
     commands_tooltip => "commands.tooltip", "Slash commands & skills (/)";
@@ -279,8 +290,7 @@ labels! {
     edit => "edit", "Edit";
     regenerate => "regenerate", "Regenerate";
     thinking => "thinking", "Thinking";
-    thinking_working => "thinking.working", "Thinking…";
-    work_live => "work.live", "Working…";
+    work_live => "work.live", "Working";
     work_history => "work.history", "Work history";
     work_reasoning => "work.reasoning", "Model reasoning";
     done_thinking => "thinking.done", "Done thinking";
@@ -795,6 +805,21 @@ impl Language {
             "⌘+Enter"
         } else {
             "Ctrl+Enter"
+        }
+    }
+
+    pub fn message_age(self, minutes: i64) -> String {
+        match minutes {
+            ..=0 => self.message_just_now().to_owned(),
+            1..60 => phrase!(self, "message.minutes_ago", "{minutes}m ago", minutes),
+            60..1440 => {
+                let hours = minutes / 60;
+                phrase!(self, "message.hours_ago", "{hours}h ago", hours)
+            }
+            _ => {
+                let days = minutes / 1440;
+                phrase!(self, "message.days_ago", "{days}d ago", days)
+            }
         }
     }
 

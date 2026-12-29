@@ -24,6 +24,7 @@ pub(super) struct Starters {
 
 struct Request {
     engine: Option<PermissionEngine>,
+    auto_approve: bool,
     project_root: Option<String>,
     language: Language,
     personalized: bool,
@@ -103,6 +104,7 @@ impl UtterApp {
             && (project_root.is_some() || !self.permission_engine.roots().is_empty()))
         .then_some(&self.permission_engine);
         let language = self.settings.language;
+        let auto_approve = self.chat_auto_approve(self.active_id.as_deref());
         let fresh = self.chat_start_suggestions.opened != Some(self.empty_opened_at);
         let personalized = self.settings.personalized_starters;
         if !fresh
@@ -112,6 +114,7 @@ impl UtterApp {
                 .as_ref()
                 .is_some_and(|req| {
                     req.engine.as_ref() == engine
+                        && req.auto_approve == auto_approve
                         && req.project_root.as_deref() == project_root
                         && req.language == language
                         && req.personalized == personalized
@@ -127,6 +130,7 @@ impl UtterApp {
         self.chat_start_suggestions.release();
         let key = Arc::new(Request {
             engine: engine.cloned(),
+            auto_approve,
             project_root,
             language,
             personalized,
@@ -141,14 +145,8 @@ impl UtterApp {
         };
         let job = self.rt.spawn_blocking(move || {
             let project = key.engine.as_ref().and_then(|engine| {
-                let scoped;
-                let engine = if let Some(root) = &key.project_root {
-                    scoped = engine.for_project(root);
-                    &scoped
-                } else {
-                    engine
-                };
-                (!engine.roots().is_empty()).then(|| detect_project(engine))
+                let engine = engine.for_chat(key.project_root.as_deref(), key.auto_approve);
+                (!engine.roots().is_empty()).then(|| detect_project(&engine))
             });
             (
                 key,

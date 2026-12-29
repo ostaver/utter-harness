@@ -34,8 +34,6 @@ pub(super) struct ConversationTimeline {
     /// True when an assistant/system row directly follows another agent row
     /// (no intervening user prompt), indicating consecutive agent turns.
     pub consecutive_agent_row: Vec<bool>,
-    /// True when a user row starts a new exchange after an earlier row.
-    pub new_exchange_row: Vec<bool>,
 }
 
 impl ConversationTimeline {
@@ -47,7 +45,6 @@ impl ConversationTimeline {
             prompts: Vec::new(),
             row_to_prompt: Vec::with_capacity(row_count),
             consecutive_agent_row: Vec::with_capacity(row_count),
-            new_exchange_row: Vec::with_capacity(row_count),
         };
         let mut current_prompt: Option<usize> = None;
         let mut prev_was_agent = false;
@@ -56,13 +53,11 @@ impl ConversationTimeline {
             let Some(range) = rows.range(row) else {
                 timeline.row_to_prompt.push(current_prompt);
                 timeline.consecutive_agent_row.push(false);
-                timeline.new_exchange_row.push(false);
                 continue;
             };
             let Some(turn) = messages.get(range) else {
                 timeline.row_to_prompt.push(current_prompt);
                 timeline.consecutive_agent_row.push(false);
-                timeline.new_exchange_row.push(false);
                 continue;
             };
             let first = &turn[0];
@@ -93,7 +88,6 @@ impl ConversationTimeline {
                     current_prompt = Some(prompt_index);
                     timeline.row_to_prompt.push(current_prompt);
                     timeline.consecutive_agent_row.push(false);
-                    timeline.new_exchange_row.push(row > 0);
                     prev_was_agent = false;
                 }
                 Role::Assistant | Role::System => {
@@ -116,13 +110,11 @@ impl ConversationTimeline {
                     }
                     timeline.row_to_prompt.push(current_prompt);
                     timeline.consecutive_agent_row.push(prev_was_agent);
-                    timeline.new_exchange_row.push(false);
                     prev_was_agent = true;
                 }
                 Role::Tool => {
                     timeline.row_to_prompt.push(current_prompt);
                     timeline.consecutive_agent_row.push(false);
-                    timeline.new_exchange_row.push(false);
                     prev_was_agent = true;
                 }
             }
@@ -368,7 +360,6 @@ mod tests {
             tl.consecutive_agent_row,
             vec![false, false, true, false, false]
         );
-        assert_eq!(tl.new_exchange_row, vec![false, false, false, true, false]);
     }
 
     #[test]

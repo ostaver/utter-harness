@@ -59,7 +59,7 @@ impl Icon {
             Self::Slash => "icons/slash.svg",
             Self::Atom => "icons/atom.svg",
             Self::Bolt => "icons/bolt.svg",
-            Self::Send => "icons/send-arrow.svg",
+            Self::Send => "icons/arrow-right.svg",
             Self::Stop => "icons/stop-square.svg",
             Self::ScrollDown => "icons/arrow-down.svg",
             Self::Fork => "icons/git-branch.svg",
@@ -129,17 +129,17 @@ impl Icon {
                         path.close();
                     }
                     Self::Send | Self::ScrollDown => {
-                        let direction = if matches!(self, Self::Send) {
-                            -1.0
-                        } else {
-                            1.0
+                        let arrow = |x, y| match self {
+                            Self::Send => p(y, x),
+                            _ => p(x, y),
                         };
-                        let tip = 12.0 + direction * (7.0 + 2.0 * t);
-                        let wing = tip - direction * (6.0 + 0.5 * t);
-                        line(&mut path, 12.0, tip - direction * 14.0, 12.0, tip);
-                        path.move_to(p(6.0 - t, wing));
-                        path.line_to(p(12.0, tip));
-                        path.line_to(p(18.0 + t, wing));
+                        let tip = 19.0 + 2.0 * t;
+                        let wing = tip - (6.0 + 0.5 * t);
+                        path.move_to(arrow(12.0, tip - 14.0));
+                        path.line_to(arrow(12.0, tip));
+                        path.move_to(arrow(6.0 - t, wing));
+                        path.line_to(arrow(12.0, tip));
+                        path.line_to(arrow(18.0 + t, wing));
                     }
                     Self::Stop => icon_motion::rounded_square(&mut path, p, 6.0 - t, 2.0 + 1.5 * t),
                     Self::Close => {

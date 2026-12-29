@@ -824,6 +824,21 @@ impl PermissionEngine {
         }
     }
 
+    pub(crate) fn for_chat(
+        &self,
+        project: Option<&str>,
+        auto_approve: bool,
+    ) -> std::borrow::Cow<'_, Self> {
+        let mut engine = match project {
+            Some(root) => std::borrow::Cow::Owned(self.for_project(root)),
+            None => std::borrow::Cow::Borrowed(self),
+        };
+        if auto_approve != self.auto_approve {
+            engine.to_mut().set_auto_approve(auto_approve);
+        }
+        engine
+    }
+
     pub fn set_auto_approve(&mut self, auto_approve: bool) {
         self.auto_approve = auto_approve;
     }
@@ -1424,6 +1439,26 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn conversation_overrides_are_isolated_and_preserve_project_rules() {
+        let mut global = engine();
+        let root = global.roots()[0].to_str().unwrap().to_owned();
+        global.add_session_rule(Rule::new("bash", "git clean*", Effect::Deny));
+        let command = json!({"command": "git status"});
+        let turbo = global.for_chat(Some(&root), true);
+        assert_eq!(turbo.decide("bash", &command), Decision::Allow);
+        assert_eq!(
+            turbo.decide("bash", &json!({"command": "git clean -fd"})),
+            Decision::Deny
+        );
+        assert_eq!(global.decide("bash", &command), Decision::Ask);
+        global.set_auto_approve(true);
+        let review = global.for_chat(None, false);
+        let guarded = json!({"command": "git reset --hard"});
+        assert_eq!(review.decide("bash", &guarded), Decision::Ask);
+        assert_eq!(global.decide("bash", &guarded), Decision::Allow);
     }
 
     #[test]

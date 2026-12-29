@@ -33,6 +33,8 @@ impl GenerationStatus {
 }
 
 pub(super) struct Generation {
+    pub tab_marker: super::animations::RunMarker,
+    pub sidebar_marker: super::animations::RunMarker,
     pub cancel: Arc<AtomicBool>,
     pub status: GenerationStatus,
     pub phase: AgentPhase,
@@ -53,6 +55,8 @@ impl Generation {
     pub fn new(phase: AgentPhase, status: GenerationStatus, assistant_id: Option<String>) -> Self {
         let started = Instant::now();
         Self {
+            tab_marker: Default::default(),
+            sidebar_marker: Default::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             status,
             phase,

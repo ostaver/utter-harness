@@ -255,6 +255,7 @@ pub(super) fn close_all_tabs_in_lists(
 
 impl UtterApp {
     fn reset_chat_motion(&mut self) {
+        self.approvals.opened = None;
         self.reply_reveal = None;
         self.thinking_panel = None;
         self.timeline_hovered = None;
@@ -368,6 +369,7 @@ impl UtterApp {
             cx.notify();
             return;
         }
+        self.approvals.pending = None;
         let active_still_open = self
             .active_id
             .as_deref()
@@ -605,6 +607,7 @@ impl UtterApp {
     /// Ctrl+W: closes the active tab (or the pending "New chat" pseudo-tab).
     pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         if self.new_tab_pending {
+            self.approvals.pending = None;
             self.pending_project = None;
             self.clear_current_composer_draft(cx);
             self.tab_drafts.remove(&TabDraftKey::Pending);
@@ -684,6 +687,7 @@ impl UtterApp {
                 self.renaming_chat_id = None;
             }
             let removed = self.chats.remove(pos);
+            self.approvals.by_chat.remove(id);
             self.chats_rev += 1;
             self.recent_chats.retain(|cid| cid != id);
             self.settings

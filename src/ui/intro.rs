@@ -423,9 +423,7 @@ impl UtterApp {
             .occlude()
             .bg(theme.sidebar)
             .opacity(1.0 - close)
-            .child(crate::ui::animations::render_slant_backdrop_inset(
-                theme, 0.0,
-            ))
+            .child(crate::ui::animations::render_slant_backdrop(theme))
             .when_some(splash, |el, splash| el.child(splash))
             .when_some(card, |el, card| el.child(card))
             .when(closing, |el| el.child(div().absolute().inset_0().occlude()))
@@ -744,9 +742,7 @@ impl UtterApp {
                 el.border_r(px(1.5)).border_color(theme.line)
             })
             .overflow_hidden()
-            .child(crate::ui::animations::render_slant_backdrop_inset(
-                theme, 0.0,
-            ))
+            .child(crate::ui::animations::render_slant_backdrop(theme))
             .child(
                 div()
                     .absolute()

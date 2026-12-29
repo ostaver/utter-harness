@@ -29,10 +29,8 @@ impl UtterApp {
         &self,
         chat_id: Option<&str>,
     ) -> std::borrow::Cow<'_, PermissionEngine> {
-        match self.project_root(chat_id) {
-            Some(root) => std::borrow::Cow::Owned(self.permission_engine.for_project(root)),
-            None => std::borrow::Cow::Borrowed(&self.permission_engine),
-        }
+        self.permission_engine
+            .for_chat(self.project_root(chat_id), self.chat_auto_approve(chat_id))
     }
 
     // ===== Settings sync =====

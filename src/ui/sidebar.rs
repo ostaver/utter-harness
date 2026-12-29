@@ -1674,6 +1674,15 @@ impl UtterApp {
                                     })
                                 }),
                         )
+                        .when_some(self.generations.get(&id), |el, run| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .mr_3()
+                                    .child(run.sidebar_marker.element(self, theme.fg, cx)),
+                            )
+                        })
                         .when_some(title_rename, |el, title_rename| {
                             let lang = self.settings.language;
                             let id_pin = id.clone();

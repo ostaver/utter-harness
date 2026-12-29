@@ -1,4 +1,4 @@
-use super::thought_line::{action_icon, requests_tools};
+use super::thought_line::{action_args, action_icon, requests_tools};
 use super::timeline::{ConversationTimeline, collapsed_message_summary, format_message_timestamp};
 use crate::app_text::{Language, Notice, term};
 use crate::assets::FONT_MONO;
@@ -6,8 +6,7 @@ use crate::models::{AgentPhase, Message, Role};
 use crate::theme::{UtterTheme, ease_glide, hover_mix, radius, spacing, typography, with_alpha};
 use crate::ui::animations::{
     HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack, ThinkingPanel,
-    TimelineCubeVisual, render_dashed_rule, render_matrix_pill, render_ruled_scrollbar,
-    render_timeline_rail_canvas,
+    TimelineCubeVisual, render_dashed_rule, render_ruled_scrollbar, render_timeline_rail_canvas,
 };
 use crate::ui::app::{CompletionOverrides, UtterApp};
 use crate::ui::icons::Icon;
@@ -294,40 +293,27 @@ impl UtterApp {
                                 .as_ref()
                                 .and_then(|tl| tl.consecutive_agent_row.get(row).copied())
                                 .unwrap_or(false);
-                            let new_exchange = timeline_for_rows
-                                .as_ref()
-                                .and_then(|tl| tl.new_exchange_row.get(row).copied())
-                                .unwrap_or(false);
                             div()
                                 .w_full()
-                                .child(
-                                    div()
-                                        .mx_auto()
-                                        .max_w(px(768.))
-                                        .w_full()
-                                        .pl(if needs_rail_clearance {
-                                            spacing::LOOSE
-                                        } else {
-                                            spacing::XXXL
-                                        })
-                                        .pr_6()
-                                        .when(row == 0, |el| el.pt_8())
-                                        .pb(if row + 1 == count {
-                                            px(96.0)
-                                        } else {
-                                            spacing::XXXL
-                                        })
-                                        .child(this.render_message_row(
-                                            range,
-                                            is_filtered,
-                                            active_idx,
-                                            split_index,
-                                            consecutive_agent,
-                                            new_exchange,
-                                            now_local,
-                                            cx,
-                                        )),
-                                )
+                                .pl(if needs_rail_clearance {
+                                    spacing::LOOSE
+                                } else {
+                                    spacing::XXXL
+                                })
+                                .pr_6()
+                                .when(row == 0, |el| el.pt_8())
+                                .when(row + 1 == count, |el| el.pb(px(64.0)))
+                                .child(div().mx_auto().max_w(px(768.0)).w_full().child(
+                                    this.render_message_row(
+                                        range,
+                                        is_filtered,
+                                        active_idx,
+                                        split_index,
+                                        consecutive_agent,
+                                        now_local,
+                                        cx,
+                                    ),
+                                ))
                                 .into_any_element()
                         })
                         .unwrap_or_else(|_| div().into_any_element())
@@ -432,8 +418,14 @@ impl UtterApp {
                     (p < 1.0).then_some((ridx, p))
                 });
 
+                let rail_hp = self.hover_p("chat:timeline", HOVER_CONTROL, cx);
                 let mut rail = div()
                     .id("conversation-timeline-rail")
+                    .opacity(if theme.contrast {
+                        1.0
+                    } else {
+                        0.3 + 0.7 * rail_hp
+                    })
                     .absolute()
                     .left(px(5.0))
                     .top(px(48.0))
@@ -444,6 +436,7 @@ impl UtterApp {
                     .items_center()
                     .justify_center()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.set_hover("chat:timeline", *hovered, cx);
                         if !*hovered {
                             let mut changed = false;
                             if this.timeline_hovered.is_some() {
@@ -1378,7 +1371,6 @@ impl UtterApp {
         active_idx: Option<usize>,
         split_index: Option<usize>,
         consecutive_agent: bool,
-        new_exchange: bool,
         now_local: chrono::DateTime<chrono::Local>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1419,17 +1411,22 @@ impl UtterApp {
             .flex()
             .flex_col()
             .gap_6()
+            .pb(if first.role == Role::User {
+                spacing::MD
+            } else {
+                spacing::SECTION
+            })
             .w_full();
         {
             let is_last = idx + 1 == msg_count;
             let is_compacted = split_index.is_some_and(|si| idx <= si);
             // Paint only: changing a row's geometry on every frame would disturb ListState's anchor.
-            let (enter_alpha, enter_rest) = if mode.animated()
+            let enter_alpha = if mode.animated()
                 && let Some(&stamp) = self.message_appeared_at.get(&first.id)
             {
-                mode.reveal(MotionCue::Message, self.motion_age(stamp))
+                mode.reveal(MotionCue::Message, self.motion_age(stamp)).0
             } else {
-                (1.0, 0.0)
+                1.0
             };
             let enter_p = 1.0 - (1.0 - enter_alpha) * mode.travel(0.70, 0.17);
             let copy_key = format!("msg-{msg_id}");
@@ -1464,24 +1461,20 @@ impl UtterApp {
                     let collapsed_card_key = format!("msg:{msg_id}:collapsed");
                     let collapsed_card_hp = get_hover(&collapsed_card_key, HOVER_CONTROL, cx);
                     let bubble_border = hover_mix(
-                        if theme.contrast {
-                            theme.line_strong
-                        } else {
-                            theme.hairline()
-                        },
+                        hover_mix(theme.border_strong(), theme.line_strong, 0.5),
                         theme.accent,
                         jump_pulse,
                     );
-                    let bubble_bg =
-                        hover_mix(theme.surface_2, theme.accent_soft, jump_pulse * 0.45);
-                    if new_exchange {
-                        list = list.child(
-                            div()
-                                .w_full()
-                                .h(px(theme.border_width()))
-                                .bg(with_alpha(theme.hairline(), 0.55)),
-                        );
-                    }
+                    let bubble_bg = hover_mix(
+                        hover_mix(theme.surface, theme.surface_2, 0.4),
+                        theme.accent_soft,
+                        jump_pulse * 0.45,
+                    );
+                    let controls = if is_last && run.is_none() {
+                        1.0
+                    } else {
+                        row_hp
+                    };
                     list = list.child(
                         div()
                             .id("msg-row-user")
@@ -1499,6 +1492,7 @@ impl UtterApp {
                             .child(
                                 div()
                                     .max_w(px(620.0))
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .items_end()
@@ -1586,7 +1580,7 @@ impl UtterApp {
                                             .border_color(bubble_border)
                                             .bg(bubble_bg)
                                             .px_4()
-                                            .py_2p5()
+                                            .py_2()
                                             .shadow(theme.shadow_sm())
                                             .flex()
                                             .flex_col()
@@ -1651,13 +1645,12 @@ impl UtterApp {
                                             })
                                             .into_any_element()
                                     })
-                                    // User icon actions: Timestamp on hover + Copy + Edit + Collapse
+                                    // Keep the hover target stable; keyboard focus reveals each action too.
                                     .child(
                                         div()
-                                            .mt_1p5()
+                                            .mt_1()
                                             .flex()
                                             .items_center()
-                                            .gap_0p5()
                                             .when_some(hover_timestamp, |el, ts| {
                                                 el.child(
                                                     div()
@@ -1671,6 +1664,7 @@ impl UtterApp {
                                             })
                                             .child(icon_action_btn(
                                                 "copy-user",
+                                                if copied_now { 1.0 } else { controls },
                                                 keyboard_enabled,
                                                 if copied_now {
                                                     text.copied()
@@ -1712,6 +1706,7 @@ impl UtterApp {
                                             ))
                                             .child(icon_action_btn(
                                                 "edit-user",
+                                                controls,
                                                 keyboard_enabled,
                                                 text.edit(),
                                                 "icons/edit.svg",
@@ -1742,6 +1737,7 @@ impl UtterApp {
                                             .when(run.is_none(), |el| {
                                                 el.child(icon_action_btn(
                                                     "fork-user",
+                                                    controls,
                                                     keyboard_enabled,
                                                     text.fork_from_message(),
                                                     "icons/git-branch.svg",
@@ -1797,7 +1793,7 @@ impl UtterApp {
                                                             theme.accent_soft,
                                                             gen_hp,
                                                         ))
-                                                        .text_size(px(11.0))
+                                                        .text_size(typography::CAPTION)
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(hover_mix(
                                                             theme.fg,
@@ -1822,6 +1818,7 @@ impl UtterApp {
                                             })
                                             .child(icon_action_btn(
                                                 "collapse-user",
+                                                controls,
                                                 keyboard_enabled,
                                                 if row_collapsed {
                                                     text.expand_message()
@@ -1917,7 +1914,6 @@ impl UtterApp {
                     if consecutive_agent && !is_replacing_out {
                         list = list.child(
                             div()
-                                .pl_12()
                                 .w_full()
                                 .flex()
                                 .items_center()
@@ -2059,54 +2055,11 @@ impl UtterApp {
                                 ),
                         );
                     } else {
-                        // Keep the live status and streamed text readable during a message entrance.
-                        let expressive_decor = mode.expressive() && self.decor_live;
                         let waiting = is_streaming_here
                             && !is_err
                             && msg.interruption.is_none()
                             && (visible.is_empty()
                                 || run.is_some_and(|r| r.phase == AgentPhase::Reasoning));
-                        let separate_status = !tools && reasoning.is_none() && !waiting;
-                        if let Some(run) = run.filter(|_| is_streaming_here && separate_status) {
-                            let elapsed = run.started.elapsed().as_secs_f32();
-                            let phase_age = self.pill_phase_s();
-                            body = body.child(render_matrix_pill(
-                                theme,
-                                run.phase,
-                                text.phase(run.phase),
-                                phase_age,
-                                if mode.animated() {
-                                    elapsed
-                                } else {
-                                    elapsed.floor()
-                                },
-                                1.0,
-                                expressive_decor,
-                            ));
-                        } else if separate_status
-                            && let Some((done_id, done_at, final_elapsed)) = &self.done_pill_state
-                            && done_id == msg_id
-                        {
-                            let age = done_at.elapsed().as_secs_f32();
-                            if age < 0.85 {
-                                let animated = expressive_decor && self.motion_age(*done_at) < 0.85;
-                                let fade = if animated {
-                                    (1.0 - (age - 0.60) / 0.25).clamp(0.0, 1.0)
-                                } else {
-                                    1.0
-                                };
-                                body = body.child(render_matrix_pill(
-                                    theme,
-                                    AgentPhase::Done,
-                                    text.phase(AgentPhase::Done),
-                                    if animated { age } else { 1.0 },
-                                    *final_elapsed,
-                                    fade,
-                                    false,
-                                ));
-                            }
-                        }
-
                         if tools || waiting || reasoning.is_some() {
                             let live = run.filter(|r| {
                                 if tools {
@@ -2167,7 +2120,6 @@ impl UtterApp {
                             }
                         }
 
-                        // Action bar + monospace meta
                         if let Some(reason) = &msg.interruption {
                             let reason = msg.notice.as_ref().map_or_else(
                                 || reason.clone(),
@@ -2244,6 +2196,9 @@ impl UtterApp {
                         }
                         if !presenting {
                             let mut meta_parts = Vec::new();
+                            if let Some(ts) = hover_timestamp {
+                                meta_parts.push(ts);
+                            }
                             if let Some(m) = &msg.model {
                                 meta_parts.push(m.clone());
                             }
@@ -2272,15 +2227,17 @@ impl UtterApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .gap_3()
+                                    .mt_1()
+                                    .pl_1()
+                                    .gap_2()
                                     .child(
                                         div()
+                                            .flex_none()
                                             .flex()
                                             .items_center()
-                                            .gap_0p5()
                                             .child(icon_action_btn(
                                                 "copy-asst",
+                                                1.0,
                                                 keyboard_enabled,
                                                 if copied_now {
                                                     text.copied()
@@ -2329,6 +2286,7 @@ impl UtterApp {
                                                 |el| {
                                                     el.child(icon_action_btn(
                                                         "regen-asst",
+                                                        1.0,
                                                         keyboard_enabled,
                                                         text.regenerate(),
                                                         "icons/regenerate.svg",
@@ -2358,6 +2316,7 @@ impl UtterApp {
                                             .when(run.is_none(), |el| {
                                                 el.child(icon_action_btn(
                                                     "fork-asst",
+                                                    1.0,
                                                     keyboard_enabled,
                                                     text.fork_from_message(),
                                                     "icons/git-branch.svg",
@@ -2387,6 +2346,7 @@ impl UtterApp {
                                             })
                                             .child(icon_action_btn(
                                                 "collapse-asst",
+                                                1.0,
                                                 keyboard_enabled,
                                                 text.collapse_message(),
                                                 "icons/chevron-up.svg",
@@ -2412,36 +2372,28 @@ impl UtterApp {
                                                 cx,
                                             )),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .when_some(hover_timestamp.clone(), |el, ts| {
-                                                let label = if meta_parts.is_empty() {
-                                                    ts
-                                                } else {
-                                                    format!("{ts} ·")
-                                                };
-                                                el.child(
-                                                    div()
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(typography::CAPTION)
-                                                        .text_color(theme.muted)
-                                                        .opacity(row_hp)
-                                                        .child(label),
-                                                )
-                                            })
-                                            .when(!meta_parts.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(typography::CAPTION)
-                                                        .text_color(theme.muted)
-                                                        .child(meta_parts.join(" · ")),
-                                                )
-                                            }),
-                                    ),
+                                    .when_some(msg.created_at.or(first.created_at), |el, ms| {
+                                        let age = now_local.timestamp_millis().saturating_sub(ms);
+                                        el.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(typography::SM)
+                                                .text_color(theme.muted)
+                                                .child(text.message_age(age.max(0) / 60_000)),
+                                        )
+                                    })
+                                    .when(!meta_parts.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .text_size(typography::CAPTION)
+                                                .text_color(theme.muted)
+                                                .opacity(row_hp)
+                                                .child(meta_parts.join(" · ")),
+                                        )
+                                    }),
                             );
                         }
                         // Top-right quick collapse affordance on long responses (hover-revealed)
@@ -2449,33 +2401,28 @@ impl UtterApp {
                             let collapse_top_id = first.id.clone();
                             let top_col_key = format!("msg:{msg_id}:collapse-top");
                             let top_col_hp = get_hover(&top_col_key, HOVER_ICON, cx);
-                            body = body.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .opacity(row_hp.max(top_col_hp))
-                                    .child(icon_action_btn(
-                                        "collapse-asst-top",
-                                        keyboard_enabled,
-                                        text.collapse_message(),
-                                        "icons/chevron-up.svg",
-                                        false,
-                                        top_col_hp,
-                                        theme,
-                                        cx.listener(move |this, hovered: &bool, _, cx| {
-                                            this.set_hover(&top_col_key, *hovered, cx)
-                                        }),
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.toggle_collapse_message(&collapse_top_id, cx);
-                                        }),
-                                        cx,
-                                    )),
-                            );
+                            body = body.child(div().absolute().top_0().right_0().child(
+                                icon_action_btn(
+                                    "collapse-asst-top",
+                                    row_hp.max(top_col_hp),
+                                    keyboard_enabled,
+                                    text.collapse_message(),
+                                    "icons/chevron-up.svg",
+                                    false,
+                                    top_col_hp,
+                                    theme,
+                                    cx.listener(move |this, hovered: &bool, _, cx| {
+                                        this.set_hover(&top_col_key, *hovered, cx)
+                                    }),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_collapse_message(&collapse_top_id, cx);
+                                    }),
+                                    cx,
+                                ),
+                            ));
                         }
                     }
 
-                    // Row with real Utter avatar on the left (`size-8 rounded-ui-lg`)
                     let settle_shift = mode.travel(4.0, 2.0) * settle_pulse;
                     list = list.child(
                         div()
@@ -2484,44 +2431,11 @@ impl UtterApp {
                             .top(px(settle_shift))
                             .flex()
                             .items_start()
-                            .gap_4()
                             .w_full()
-                            .opacity(row_opacity)
+                            .opacity(row_opacity * enter_p)
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 this.set_hover(&row_key, *hovered, cx);
                             }))
-                            .child(
-                                div()
-                                    .mt_0p5()
-                                    .size(px(32.0))
-                                    .flex_shrink_0()
-                                    .opacity(enter_p)
-                                    .rounded(radius::MD)
-                                    .when(theme.contrast || settle_pulse > 0.02, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            theme.violet_60().into(),
-                                            theme.accent,
-                                            settle_pulse,
-                                        ))
-                                    })
-                                    .bg(theme.accent)
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .path("utter-swirl.svg")
-                                            .size_full()
-                                            .text_color(theme.on_accent)
-                                            .when(mode.expressive() && enter_rest > 0.0, |el| {
-                                                let scale = 1.0 - enter_rest * 0.12;
-                                                el.with_transformation(Transformation::scale(size(
-                                                    scale, scale,
-                                                )))
-                                            }),
-                                    ),
-                            )
                             .child(body),
                     );
                 }
@@ -2701,6 +2615,7 @@ impl UtterApp {
 #[allow(clippy::too_many_arguments)]
 fn icon_action_btn(
     id: impl Into<ElementId>,
+    visibility: f32,
     keyboard_enabled: bool,
     label: &'static str,
     icon_path: &'static str,
@@ -2715,11 +2630,12 @@ fn icon_action_btn(
     div()
         .id(id)
         .hint(label, cx)
+        .opacity(visibility)
         .when(keyboard_enabled, |el| el.tab_index(0))
         .role(gpui::Role::Button)
         .cursor_pointer()
         .flex()
-        .size(px(28.0))
+        .size(px(24.0))
         .items_center()
         .justify_center()
         .rounded(radius::SM)
@@ -2732,6 +2648,7 @@ fn icon_action_btn(
         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp))
         .active(|s| s.bg(theme.accent_soft))
         .focus_visible(|s| {
+            let s = s.opacity(1.0);
             if theme.contrast {
                 s.border_color(theme.accent)
             } else {
@@ -2741,11 +2658,11 @@ fn icon_action_btn(
         .on_hover(on_hover)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(on_click)
-        .child(svg().path(icon_path).size(px(15.0)).text_color(hover_mix(
+        .child(svg().path(icon_path).size(px(14.0)).text_color(hover_mix(
             if accented {
                 theme.accent_ink
             } else {
-                theme.muted
+                hover_mix(theme.muted, theme.fg, 0.6)
             },
             if accented { theme.accent_ink } else { theme.fg },
             hp,
@@ -2814,16 +2731,7 @@ fn render_tool_card(
     } else {
         hover_mix(theme.muted, theme.fg, card_hp)
     };
-    let args = match info.name.as_str() {
-        "read_file" | "list_dir" | "edit" | "write_file" => info
-            .args
-            .trim_end_matches(['/', '\\'])
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&info.args),
-        _ => &info.args,
-    };
+    let args = action_args(info);
     let label = if info.is_error {
         format!("{} {args}", info.name)
     } else {
