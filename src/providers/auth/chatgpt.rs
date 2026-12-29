@@ -1,6 +1,5 @@
-//! Official "Sign in with ChatGPT" OAuth 2.0 + PKCE flow with dynamic client
-//! registration for open-source desktop apps (`dynamic_agent_client` +
-//! `chatgpt.tokens.use.direct` plan-sharing scope).
+//! OpenAI Codex ChatGPT-plan OAuth 2.0 + PKCE flow matching oh-my-pi and the
+//! Codex CLI: fixed Codex OAuth client ID and allowlisted loopback callback.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -12,17 +11,20 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-pub const AUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
-pub const AUTH_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
-pub const CHATGPT_API_BASE_URL: &str = "https://api.openai.com/v1";
-pub const CHATGPT_RESOURCE: &str = "https://api.openai.com/v1";
-pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
-pub const AGENT_NAME_HINT: &str = "Utter Harness";
-pub const DEFAULT_CHATGPT_MODEL: &str = "luna-6";
-pub const DEFAULT_OPENAI_REASONING_EFFORT: &str = "medium";
-pub const REQUIRED_PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+pub const AUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+pub const AUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+use crate::providers::registry::OPENAI_CODEX;
+pub const CHATGPT_API_BASE_URL: &str = OPENAI_CODEX.base_url;
+pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_ORIGINATOR: &str = "omp";
+pub const CODEX_CLIENT_VERSION: &str = "0.172.0";
+pub const CODEX_CALLBACK_PATH: &str = "/auth/callback";
+pub const DEFAULT_CHATGPT_MODEL: &str = OPENAI_CODEX.default_model;
+pub const DEFAULT_CHATGPT_REASONING_EFFORT: &str = OPENAI_CODEX.reasoning_effort.unwrap();
+pub const REQUIRED_PLAN_SCOPE: &str = "api.connectors.invoke";
 pub const REQUESTED_SCOPES: &str =
-    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+    "openid profile email offline_access api.connectors.read api.connectors.invoke";
+const CODEX_CALLBACK_PORTS: [u16; 2] = [1455, 1457];
 
 /// Refresh access tokens before they expire so turns never fail mid-stream.
 const REFRESH_SKEW_SECS: i64 = 120;
@@ -34,7 +36,6 @@ const MAX_TOKEN_BODY_BYTES: usize = 512 * 1024;
 pub struct OAuthEndpoints {
     pub authorize_url: String,
     pub token_url: String,
-    pub resource: String,
 }
 
 impl Default for OAuthEndpoints {
@@ -42,7 +43,6 @@ impl Default for OAuthEndpoints {
         Self {
             authorize_url: AUTH_AUTHORIZE_URL.to_string(),
             token_url: AUTH_TOKEN_URL.to_string(),
-            resource: CHATGPT_RESOURCE.to_string(),
         }
     }
 }
@@ -85,7 +85,7 @@ impl ChatGptAuth {
     }
 
     pub fn can_refresh(&self) -> bool {
-        !self.refresh_token.trim().is_empty() && !self.client_id.trim().is_empty()
+        !self.refresh_token.trim().is_empty()
     }
 
     pub fn needs_refresh(&self, now_unix: i64) -> bool {
@@ -142,7 +142,6 @@ pub enum ChatGptAuthError {
     Cancelled,
     Timeout,
     AccessDenied(String),
-    PlanScopeMissing,
     InvalidCallback(String),
     TokenExchange(String),
     ListenerFailed(String),
@@ -157,11 +156,10 @@ impl std::fmt::Display for ChatGptAuthError {
                 write!(f, "ChatGPT sign-in was declined: {detail}")
             }
             Self::AccessDenied(_) => f.write_str("ChatGPT sign-in was declined."),
-            Self::PlanScopeMissing => f.write_str(
-                "ChatGPT plan usage permission was not granted. Approve plan access or use an API key.",
-            ),
             Self::InvalidCallback(detail) => write!(f, "Invalid sign-in callback: {detail}"),
-            Self::TokenExchange(detail) => write!(f, "Could not complete ChatGPT sign-in: {detail}"),
+            Self::TokenExchange(detail) => {
+                write!(f, "Could not complete ChatGPT sign-in: {detail}")
+            }
             Self::ListenerFailed(detail) => {
                 write!(f, "Could not start local sign-in listener: {detail}")
             }
@@ -249,12 +247,9 @@ pub fn pkce_challenge(verifier: &str) -> String {
 }
 
 pub struct AuthorizeParams<'a> {
-    pub client_id: &'a str,
     pub redirect_uri: &'a str,
     pub code_challenge: &'a str,
     pub state: &'a str,
-    pub nonce: &'a str,
-    pub host_id: &'a str,
 }
 
 pub fn build_authorize_url(
@@ -266,20 +261,15 @@ pub fn build_authorize_url(
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("response_type", "code");
-        pairs.append_pair("client_id", params.client_id);
+        pairs.append_pair("client_id", CODEX_CLIENT_ID);
         pairs.append_pair("redirect_uri", params.redirect_uri);
         pairs.append_pair("scope", REQUESTED_SCOPES);
         pairs.append_pair("code_challenge", params.code_challenge);
         pairs.append_pair("code_challenge_method", "S256");
         pairs.append_pair("state", params.state);
-        pairs.append_pair("nonce", params.nonce);
-        pairs.append_pair("resource", &endpoints.resource);
-        if !params.host_id.trim().is_empty() {
-            pairs.append_pair("ext_agent_host_id", params.host_id.trim());
-        }
-        if params.client_id == DYNAMIC_CLIENT_ID {
-            pairs.append_pair("agent_name_hint", AGENT_NAME_HINT);
-        }
+        pairs.append_pair("id_token_add_organizations", "true");
+        pairs.append_pair("codex_cli_simplified_flow", "true");
+        pairs.append_pair("originator", CODEX_ORIGINATOR);
     }
     Ok(url.into())
 }
@@ -306,7 +296,7 @@ pub fn parse_callback_request_line(request_line: &str) -> Result<CallbackParams,
     let dummy = format!("http://127.0.0.1{target}");
     let url = reqwest::Url::parse(&dummy)
         .map_err(|_| ChatGptAuthError::InvalidCallback("malformed callback URL".into()))?;
-    if url.path() != "/callback" {
+    if url.path() != CODEX_CALLBACK_PATH {
         return Err(ChatGptAuthError::InvalidCallback(
             "unexpected callback path".into(),
         ));
@@ -333,24 +323,83 @@ pub struct IdTokenClaims {
     pub nonce: Option<String>,
 }
 
-/// Decodes unverified JWT payload claims from the token endpoint's `id_token`.
-/// Trust is anchored by the direct HTTPS token exchange with OpenAI's token endpoint.
-pub fn parse_id_token_claims(id_token: &str) -> Option<IdTokenClaims> {
-    let payload_b64 = id_token.split('.').nth(1)?;
+fn jwt_payload(token: &str) -> Option<serde_json::Value> {
+    let payload_b64 = token.split('.').nth(1)?;
     let bytes = base64url_decode(payload_b64)?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let str_field = |k: &str| {
-        val.get(k)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn claim_string(val: &serde_json::Value, path: &[&str]) -> Option<String> {
+    let mut cur = val;
+    for key in path {
+        cur = cur.get(*key)?;
+    }
+    cur.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Decodes unverified JWT payload claims from an OIDC token. Trust is anchored
+/// by the direct HTTPS exchange with OpenAI's token endpoint.
+pub fn parse_id_token_claims(id_token: &str) -> Option<IdTokenClaims> {
+    let val = jwt_payload(id_token)?;
+    let str_field = |k: &str| claim_string(&val, &[k]);
     Some(IdTokenClaims {
-        email: str_field("email"),
-        name: str_field("name").or_else(|| str_field("preferred_username")),
+        email: str_field("email")
+            .or_else(|| claim_string(&val, &["https://api.openai.com/profile", "email"])),
+        name: str_field("name")
+            .or_else(|| str_field("preferred_username"))
+            .or_else(|| claim_string(&val, &["https://api.openai.com/profile", "name"])),
         nonce: str_field("nonce"),
     })
+}
+
+/// ChatGPT workspace/account ID carried by the Codex access token.
+pub fn codex_account_id(access_token: &str) -> Option<String> {
+    let val = jwt_payload(access_token)?;
+    claim_string(&val, &["https://api.openai.com/auth", "chatgpt_account_id"])
+        .or_else(|| claim_string(&val, &["chatgpt_account_id"]))
+}
+
+/// Region-pinned workspace residency claim, omitted for unconstrained accounts.
+pub fn codex_residency(access_token: &str) -> Option<String> {
+    let val = jwt_payload(access_token)?;
+    for key in ["chatgpt_data_residency", "chatgpt_compute_residency"] {
+        if let Some(claim) = claim_string(&val, &["https://api.openai.com/auth", key]) {
+            return (!claim.eq_ignore_ascii_case("no_constraint")).then_some(claim);
+        }
+    }
+    None
+}
+
+pub fn is_codex_base(base_url: &str) -> bool {
+    base_url.trim().trim_end_matches('/') == CHATGPT_API_BASE_URL.trim_end_matches('/')
+}
+
+/// Applies the Codex backend headers shared by chat, discovery and web search.
+pub fn apply_codex_headers(
+    request: reqwest::RequestBuilder,
+    base_url: &str,
+    access_token: &str,
+    model: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if !is_codex_base(base_url) {
+        return request;
+    }
+    let mut request = request
+        .header("originator", CODEX_ORIGINATOR)
+        .header("version", CODEX_CLIENT_VERSION);
+    if let Some(account_id) = codex_account_id(access_token) {
+        request = request.header("chatgpt-account-id", account_id);
+    }
+    if let Some(residency) = codex_residency(access_token) {
+        request = request.header("x-openai-internal-codex-residency", residency);
+    }
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        request = request.header("x-codex-routing-hint", format!("model={model}"));
+    }
+    request
 }
 
 #[derive(Deserialize)]
@@ -365,8 +414,6 @@ struct TokenEndpointResponse {
     expires_in: Option<i64>,
     #[serde(default)]
     scope: Option<String>,
-    #[serde(default)]
-    client_id: Option<String>,
 }
 
 fn extract_oauth_error(body: &[u8]) -> String {
@@ -414,19 +461,16 @@ async fn read_token_body(resp: reqwest::Response) -> Result<Vec<u8>, ChatGptAuth
 pub async fn exchange_code(
     client: &reqwest::Client,
     endpoints: &OAuthEndpoints,
-    client_id: &str,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
-    expected_nonce: &str,
 ) -> Result<ChatGptAuth, ChatGptAuthError> {
     let form = [
         ("grant_type", "authorization_code"),
-        ("client_id", client_id),
+        ("client_id", CODEX_CLIENT_ID),
         ("code", code),
         ("redirect_uri", redirect_uri),
         ("code_verifier", code_verifier),
-        ("resource", endpoints.resource.as_str()),
     ];
     let resp = client
         .post(&endpoints.token_url)
@@ -447,54 +491,41 @@ pub async fn exchange_code(
     }
     let parsed: TokenEndpointResponse = serde_json::from_slice(&body)
         .map_err(|_| ChatGptAuthError::TokenExchange("invalid JSON from token endpoint".into()))?;
-    if parsed.access_token.trim().is_empty() {
+    let access_token = parsed.access_token.trim().to_string();
+    if access_token.is_empty() {
         return Err(ChatGptAuthError::TokenExchange(
             "token endpoint did not return an access token".into(),
         ));
     }
+    let refresh_token = parsed
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ChatGptAuthError::TokenExchange("token endpoint did not return a refresh token".into())
+        })?;
     let claims = parsed
         .id_token
         .as_deref()
         .and_then(parse_id_token_claims)
+        .or_else(|| parse_id_token_claims(&access_token))
         .unwrap_or_default();
-    if let Some(nonce) = claims.nonce.as_deref()
-        && !expected_nonce.is_empty()
-        && nonce != expected_nonce
-    {
-        return Err(ChatGptAuthError::InvalidCallback(
-            "OIDC nonce mismatch".into(),
-        ));
-    }
-    let scope = parsed.scope.unwrap_or_default();
-    let effective_client_id = parsed
-        .client_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(client_id)
-        .to_string();
+    let scope = parsed.scope.unwrap_or_else(|| REQUESTED_SCOPES.to_string());
     let expires_at = parsed
         .expires_in
         .filter(|&secs| secs > 0)
         .map(|secs| Utc::now().timestamp().saturating_add(secs));
-    let auth = ChatGptAuth {
-        access_token: parsed.access_token.trim().to_string(),
-        refresh_token: parsed
-            .refresh_token
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string(),
-        client_id: effective_client_id,
+    Ok(ChatGptAuth {
+        access_token,
+        refresh_token,
+        client_id: CODEX_CLIENT_ID.to_string(),
         expires_at,
         scope,
         email: claims.email,
         name: claims.name,
-    };
-    if !auth.has_plan_scope() {
-        return Err(ChatGptAuthError::PlanScopeMissing);
-    }
-    Ok(auth)
+    })
 }
 
 pub async fn refresh_tokens(
@@ -502,16 +533,26 @@ pub async fn refresh_tokens(
     endpoints: &OAuthEndpoints,
     current: &ChatGptAuth,
 ) -> Result<ChatGptAuth, ChatGptAuthError> {
+    refresh_tokens_with_reason(client, endpoints, current, "proactive_expiry").await
+}
+
+pub async fn refresh_tokens_with_reason(
+    client: &reqwest::Client,
+    endpoints: &OAuthEndpoints,
+    current: &ChatGptAuth,
+    refresh_reason: &str,
+) -> Result<ChatGptAuth, ChatGptAuthError> {
     if !current.can_refresh() {
         return Err(ChatGptAuthError::TokenExchange(
-            "missing refresh token or client ID".into(),
+            "missing refresh token".into(),
         ));
     }
     let form = [
         ("grant_type", "refresh_token"),
-        ("client_id", current.client_id.trim()),
+        ("client_id", CODEX_CLIENT_ID),
         ("refresh_token", current.refresh_token.trim()),
-        ("resource", endpoints.resource.as_str()),
+        ("scope", REQUESTED_SCOPES),
+        ("refresh_reason", refresh_reason),
     ];
     let resp = client
         .post(&endpoints.token_url)
@@ -537,10 +578,12 @@ pub async fn refresh_tokens(
             "refresh did not return an access token".into(),
         ));
     }
+    let access_token = parsed.access_token.trim().to_string();
     let claims = parsed
         .id_token
         .as_deref()
         .and_then(parse_id_token_claims)
+        .or_else(|| parse_id_token_claims(&access_token))
         .unwrap_or_default();
     let expires_at = parsed
         .expires_in
@@ -560,17 +603,10 @@ pub async fn refresh_tokens(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| current.refresh_token.clone());
-    let client_id = parsed
-        .client_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| current.client_id.clone());
     Ok(ChatGptAuth {
-        access_token: parsed.access_token.trim().to_string(),
+        access_token,
         refresh_token,
-        client_id,
+        client_id: CODEX_CLIENT_ID.to_string(),
         expires_at,
         scope,
         email: claims.email.or_else(|| current.email.clone()),
@@ -596,43 +632,41 @@ pub struct PendingSignIn {
     listener: TcpListener,
     endpoints: OAuthEndpoints,
     redirect_uri: String,
-    initial_client_id: String,
     code_verifier: String,
     expected_state: String,
-    expected_nonce: String,
 }
 
 impl PendingSignIn {
-    pub async fn start(
-        endpoints: OAuthEndpoints,
-        existing_client_id: Option<&str>,
-        host_id: &str,
-    ) -> Result<Self, ChatGptAuthError> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| ChatGptAuthError::ListenerFailed(e.to_string()))?;
+    pub async fn start(endpoints: OAuthEndpoints) -> Result<Self, ChatGptAuthError> {
+        let mut last_error = String::new();
+        let mut listener = None;
+        for port in CODEX_CALLBACK_PORTS {
+            match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(bound) => {
+                    listener = Some(bound);
+                    break;
+                }
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        let listener = listener.ok_or_else(|| {
+            ChatGptAuthError::ListenerFailed(format!(
+                "Codex callback ports 1455 and 1457 are unavailable: {last_error}"
+            ))
+        })?;
         let port = listener
             .local_addr()
             .map_err(|e| ChatGptAuthError::ListenerFailed(e.to_string()))?
             .port();
-        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        let redirect_uri = format!("http://localhost:{port}{CODEX_CALLBACK_PATH}");
         let (code_verifier, code_challenge) = generate_pkce();
         let expected_state = random_token(2);
-        let expected_nonce = random_token(2);
-        let initial_client_id = existing_client_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != DYNAMIC_CLIENT_ID)
-            .unwrap_or(DYNAMIC_CLIENT_ID)
-            .to_string();
         let authorize_url = build_authorize_url(
             &endpoints,
             &AuthorizeParams {
-                client_id: &initial_client_id,
                 redirect_uri: &redirect_uri,
                 code_challenge: &code_challenge,
                 state: &expected_state,
-                nonce: &expected_nonce,
-                host_id,
             },
         )?;
         Ok(Self {
@@ -640,10 +674,8 @@ impl PendingSignIn {
             listener,
             endpoints,
             redirect_uri,
-            initial_client_id,
             code_verifier,
             expected_state,
-            expected_nonce,
         })
     }
 
@@ -682,7 +714,7 @@ impl PendingSignIn {
             let req_text = String::from_utf8_lossy(&buf[..n]);
             let first_line = req_text.lines().next().unwrap_or("");
             // Ignore browser favicon/preflight hits on the loopback port.
-            if !first_line.contains("/callback") {
+            if !first_line.contains(CODEX_CALLBACK_PATH) {
                 let _ = write_http_response(&mut stream, "404 Not Found", "Not found").await;
                 continue;
             }
@@ -735,25 +767,12 @@ impl PendingSignIn {
         let code = callback.code.ok_or_else(|| {
             ChatGptAuthError::InvalidCallback("missing authorization code".into())
         })?;
-        let issued_client_id = callback
-            .client_id
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != DYNAMIC_CLIENT_ID)
-            .unwrap_or(&self.initial_client_id);
-        if issued_client_id == DYNAMIC_CLIENT_ID {
-            return Err(ChatGptAuthError::InvalidCallback(
-                "missing issued client_id for dynamic registration".into(),
-            ));
-        }
-
         exchange_code(
             client,
             &self.endpoints,
-            issued_client_id,
             &code,
             &self.redirect_uri,
             &self.code_verifier,
-            &self.expected_nonce,
         )
         .await
     }
@@ -816,56 +835,55 @@ mod tests {
     }
 
     #[test]
-    fn authorize_url_sets_agent_hint_only_for_dynamic_registration() {
+    fn authorize_url_matches_codex_client_and_allowlisted_callback() {
         let endpoints = OAuthEndpoints::default();
-        let dyn_url = build_authorize_url(
+        let url = build_authorize_url(
             &endpoints,
             &AuthorizeParams {
-                client_id: DYNAMIC_CLIENT_ID,
-                redirect_uri: "http://127.0.0.1:43210/callback",
+                redirect_uri: "http://localhost:1455/auth/callback",
                 code_challenge: "chal",
                 state: "st",
-                nonce: "nn",
-                host_id: "urn:uuid:11111111-1111-4111-8111-111111111111",
             },
         )
         .unwrap();
-        let parsed = reqwest::Url::parse(&dyn_url).unwrap();
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        assert_eq!(
+            parsed.host_str(),
+            Some("auth.openai.com"),
+            "authorize endpoint"
+        );
+        assert_eq!(parsed.path(), "/oauth/authorize");
         let q: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
         assert_eq!(
             q.get("client_id").map(String::as_str),
-            Some(DYNAMIC_CLIENT_ID)
+            Some(CODEX_CLIENT_ID)
         );
         assert_eq!(
-            q.get("agent_name_hint").map(String::as_str),
-            Some(AGENT_NAME_HINT)
+            q.get("redirect_uri").map(String::as_str),
+            Some("http://localhost:1455/auth/callback")
+        );
+        assert_eq!(q.get("scope").map(String::as_str), Some(REQUESTED_SCOPES));
+        assert_eq!(
+            q.get("code_challenge_method").map(String::as_str),
+            Some("S256")
         );
         assert_eq!(
-            q.get("ext_agent_host_id").map(String::as_str),
-            Some("urn:uuid:11111111-1111-4111-8111-111111111111")
+            q.get("id_token_add_organizations").map(String::as_str),
+            Some("true")
         );
         assert_eq!(
-            q.get("resource").map(String::as_str),
-            Some(CHATGPT_RESOURCE)
+            q.get("codex_cli_simplified_flow").map(String::as_str),
+            Some("true")
         );
+        assert_eq!(
+            q.get("originator").map(String::as_str),
+            Some(CODEX_ORIGINATOR)
+        );
+        assert!(!q.contains_key("nonce"));
+        assert!(!q.contains_key("resource"));
+        assert!(!q.contains_key("agent_name_hint"));
+        assert!(!q.contains_key("ext_agent_host_id"));
         assert!(q.get("scope").unwrap().contains(REQUIRED_PLAN_SCOPE));
-
-        let existing_url = build_authorize_url(
-            &endpoints,
-            &AuthorizeParams {
-                client_id: "oaiapp_123",
-                redirect_uri: "http://127.0.0.1:43210/callback",
-                code_challenge: "chal",
-                state: "st",
-                nonce: "nn",
-                host_id: "urn:uuid:11111111-1111-4111-8111-111111111111",
-            },
-        )
-        .unwrap();
-        let parsed2 = reqwest::Url::parse(&existing_url).unwrap();
-        let q2: HashMap<String, String> = parsed2.query_pairs().into_owned().collect();
-        assert_eq!(q2.get("client_id").map(String::as_str), Some("oaiapp_123"));
-        assert!(!q2.contains_key("agent_name_hint"));
     }
 
     #[test]
@@ -887,16 +905,53 @@ mod tests {
         assert!(dbg.contains("has_plan_scope: true"));
     }
 
+    #[test]
+    fn codex_headers_carry_account_residency_and_routing_hint() {
+        let payload = base64url_encode(
+            br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_9","chatgpt_data_residency":"eu","chatgpt_compute_residency":"us"},"https://api.openai.com/profile":{"email":"user@example.com"}}"#,
+        );
+        let token = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
+        let req = apply_codex_headers(
+            reqwest::Client::new().get(CHATGPT_API_BASE_URL),
+            CHATGPT_API_BASE_URL,
+            &token,
+            Some("gpt-6.1-sol"),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(codex_account_id(&token).as_deref(), Some("acct_9"));
+        assert_eq!(codex_residency(&token).as_deref(), Some("eu"));
+        assert_eq!(req.headers().get("originator").unwrap(), CODEX_ORIGINATOR);
+        assert_eq!(req.headers().get("version").unwrap(), "0.172.0");
+        assert_eq!(req.headers().get("chatgpt-account-id").unwrap(), "acct_9");
+        assert_eq!(
+            req.headers()
+                .get("x-openai-internal-codex-residency")
+                .unwrap(),
+            "eu"
+        );
+        assert_eq!(
+            req.headers().get("x-codex-routing-hint").unwrap(),
+            "model=gpt-6.1-sol"
+        );
+        let other = apply_codex_headers(
+            reqwest::Client::new().get("https://api.openai.com/v1/responses"),
+            "https://api.openai.com/v1",
+            &token,
+            Some("gpt-6.1-sol"),
+        )
+        .build()
+        .unwrap();
+        assert!(other.headers().get("originator").is_none());
+    }
+
     #[tokio::test]
-    async fn loopback_dynamic_sign_in_and_refresh_flow() {
+    async fn loopback_codex_sign_in_and_refresh_flow() {
         // Start a mock token endpoint on loopback.
         let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let token_port = token_listener.local_addr().unwrap().port();
         let token_url = format!("http://127.0.0.1:{token_port}/oauth/token");
 
-        let jwt_payload = base64url_encode(
-            br#"{"email":"plus@example.com","name":"Plus User","nonce":"EXPECTED_NONCE"}"#,
-        );
         let mock_server = tokio::spawn(async move {
             for turn in 0..2 {
                 let (mut sock, _) = token_listener.accept().await.unwrap();
@@ -917,14 +972,24 @@ mod tests {
                     );
                     assert_eq!(
                         params.get("client_id").map(String::as_str),
-                        Some("oaiapp_dynamic_1")
+                        Some(CODEX_CLIENT_ID)
                     );
                     assert_eq!(params.get("code").map(String::as_str), Some("auth_code_42"));
-                    // Inject matching nonce? Use a token without nonce mismatch by returning no nonce here.
-                    let payload =
-                        base64url_encode(br#"{"email":"plus@example.com","name":"Plus User"}"#);
+                    assert!(
+                        params
+                            .get("redirect_uri")
+                            .is_some_and(|u| u.ends_with(CODEX_CALLBACK_PATH))
+                    );
+                    assert!(
+                        params
+                            .get("code_verifier")
+                            .is_some_and(|v| !v.trim().is_empty())
+                    );
+                    let payload = base64url_encode(
+                        br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_1"},"https://api.openai.com/profile":{"email":"plus@example.com"}}"#,
+                    );
                     serde_json::json!({
-                        "access_token": "at_first",
+                        "access_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
                         "refresh_token": "rt_first",
                         "id_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
                         "expires_in": 3600,
@@ -938,14 +1003,25 @@ mod tests {
                     );
                     assert_eq!(
                         params.get("client_id").map(String::as_str),
-                        Some("oaiapp_dynamic_1")
+                        Some(CODEX_CLIENT_ID)
                     );
                     assert_eq!(
                         params.get("refresh_token").map(String::as_str),
                         Some("rt_first")
                     );
+                    assert_eq!(
+                        params.get("scope").map(String::as_str),
+                        Some(REQUESTED_SCOPES)
+                    );
+                    assert_eq!(
+                        params.get("refresh_reason").map(String::as_str),
+                        Some("proactive_expiry")
+                    );
+                    let payload = base64url_encode(
+                        br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_1"},"https://api.openai.com/profile":{"email":"plus@example.com"}}"#,
+                    );
                     serde_json::json!({
-                        "access_token": "at_refreshed",
+                        "access_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
                         "refresh_token": "rt_second",
                         "expires_in": 3600,
                         "scope": REQUESTED_SCOPES,
@@ -960,19 +1036,19 @@ mod tests {
                 let _ = sock.shutdown().await;
             }
         });
-        let _ = jwt_payload;
 
         let endpoints = OAuthEndpoints {
-            authorize_url: "https://auth.example/authorize".into(),
+            authorize_url: "https://auth.example/oauth/authorize".into(),
             token_url,
-            resource: CHATGPT_RESOURCE.into(),
         };
-        let pending = PendingSignIn::start(endpoints.clone(), None, &generate_host_id())
-            .await
-            .unwrap();
+        let pending = PendingSignIn::start(endpoints.clone()).await.unwrap();
         let parsed = reqwest::Url::parse(&pending.authorize_url).unwrap();
         let q: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
         let redirect_uri = q.get("redirect_uri").unwrap().clone();
+        assert!(
+            redirect_uri == "http://localhost:1455/auth/callback"
+                || redirect_uri == "http://localhost:1457/auth/callback"
+        );
         let state = q.get("state").unwrap().clone();
 
         let client = crate::api::build_http_client();
@@ -982,23 +1058,31 @@ mod tests {
             tokio::spawn(async move { pending.wait_and_exchange(&client, cancel).await })
         };
 
-        // Simulate browser redirect back to loopback callback with dynamically issued client_id.
-        let cb_url =
-            format!("{redirect_uri}?code=auth_code_42&state={state}&client_id=oaiapp_dynamic_1");
+        // Simulate browser redirect back to the allowlisted loopback callback.
+        let cb_url = format!(
+            "{}?code=auth_code_42&state={state}",
+            redirect_uri.replace("localhost", "127.0.0.1")
+        );
         let cb_resp = client.get(&cb_url).send().await.unwrap();
         assert!(cb_resp.status().is_success());
 
         let auth = wait_task.await.unwrap().unwrap();
-        assert_eq!(auth.access_token, "at_first");
         assert_eq!(auth.refresh_token, "rt_first");
-        assert_eq!(auth.client_id, "oaiapp_dynamic_1");
+        assert_eq!(auth.client_id, CODEX_CLIENT_ID);
         assert_eq!(auth.email.as_deref(), Some("plus@example.com"));
+        assert_eq!(
+            codex_account_id(&auth.access_token).as_deref(),
+            Some("acct_1")
+        );
         assert!(auth.has_plan_scope());
 
         let refreshed = refresh_tokens(&client, &endpoints, &auth).await.unwrap();
-        assert_eq!(refreshed.access_token, "at_refreshed");
         assert_eq!(refreshed.refresh_token, "rt_second");
         assert_eq!(refreshed.email.as_deref(), Some("plus@example.com"));
+        assert_eq!(
+            codex_account_id(&refreshed.access_token).as_deref(),
+            Some("acct_1")
+        );
 
         mock_server.await.unwrap();
     }

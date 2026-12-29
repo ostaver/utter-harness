@@ -1,0 +1,10 @@
+{
+  "id": "ollama",
+  "name": "Ollama",
+  "order": 20,
+  "baseUrl": "http://localhost:11434/v1",
+  "protocol": "chat-completions",
+  "auth": "loopback",
+  "defaults": {},
+  "models": {}
+}

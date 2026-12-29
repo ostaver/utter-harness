@@ -9,8 +9,9 @@ use crate::theme::{
     mix_shadows, radius, reveal, scale_shadows, spacing, typography, with_alpha,
 };
 use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack};
-use crate::ui::app::UtterApp;
+use crate::ui::app::{UpdateState, UtterApp};
 use crate::ui::icons::Icon;
+use crate::ui::performance_metrics::PerformancePane;
 use crate::ui::text_input::TextInput;
 use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::tooltip::ControlHint;
@@ -35,6 +36,7 @@ pub enum SettingsTab {
     Providers,
     Harness,
     Usage,
+    Performance,
     Data,
 }
 
@@ -47,7 +49,7 @@ enum SettingsCategory {
 
 impl SettingsTab {
     /// All settings sections in left-sidebar display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
@@ -55,6 +57,7 @@ impl SettingsTab {
         Self::Providers,
         Self::Harness,
         Self::Usage,
+        Self::Performance,
         Self::Data,
     ];
 
@@ -71,6 +74,9 @@ impl SettingsTab {
             "harness" | "tools" | "tool" | "permissions" | "permission" | "mcp" | "folders"
             | "agent" => Some(Self::Harness),
             "usage" | "quota" | "activity" | "cost" => Some(Self::Usage),
+            "performance" | "performance & metrics" | "metrics" | "cpu" | "ram" | "gpu" => {
+                Some(Self::Performance)
+            }
             "data" | "reset" | "export" | "import" | "backup" => Some(Self::Data),
             _ => None,
         }
@@ -87,7 +93,7 @@ impl SettingsTab {
         match self {
             Self::General | Self::Appearance | Self::Shortcuts => SettingsCategory::Preferences,
             Self::Model | Self::Providers | Self::Harness | Self::Usage => SettingsCategory::Agent,
-            Self::Data => SettingsCategory::Workspace,
+            Self::Performance | Self::Data => SettingsCategory::Workspace,
         }
     }
 
@@ -100,6 +106,7 @@ impl SettingsTab {
             Self::Providers => "icons/globe.svg",
             Self::Harness => "icons/shield.svg",
             Self::Usage => "icons/chart.svg",
+            Self::Performance => "icons/monitor.svg",
             Self::Data => "icons/database.svg",
         }
     }
@@ -113,6 +120,7 @@ impl SettingsTab {
             Self::Providers => text.settings_tab_providers(),
             Self::Harness => text.settings_tab_harness(),
             Self::Usage => text.settings_tab_usage(),
+            Self::Performance => text.settings_tab_performance(),
             Self::Data => text.settings_tab_data(),
         }
     }
@@ -126,6 +134,7 @@ impl SettingsTab {
             Self::Providers => text.settings_sub_providers(),
             Self::Harness => text.settings_sub_harness(),
             Self::Usage => text.settings_sub_usage(),
+            Self::Performance => text.settings_sub_performance(),
             Self::Data => text.settings_sub_data(),
         }
     }
@@ -145,12 +154,13 @@ pub struct SettingsUiState {
     provider_body_opened_at: Option<Instant>,
     usage_bars_opened_at: Option<Instant>,
     nav_container_top: Rc<Cell<f32>>,
-    nav_rects: [NavRectCell; 8],
+    nav_rects: [NavRectCell; SettingsTab::ALL.len()],
     nav_pill_y: Option<MotionTrack>,
     nav_pill_h: Option<MotionTrack>,
     nav_pill_alpha: f32,
-    tab_active_p: [f32; 8],
-    tab_dim_p: [f32; 8],
+    tab_active_p: [f32; SettingsTab::ALL.len()],
+    tab_dim_p: [f32; SettingsTab::ALL.len()],
+    performance: Option<PerformancePane>,
     folders_dim_p: f32,
     search_mode_p: f32,
     search_clear_p: f32,
@@ -187,7 +197,7 @@ pub struct SettingsUiState {
 
 impl Default for SettingsUiState {
     fn default() -> Self {
-        let mut tab_active_p = [0.0; 8];
+        let mut tab_active_p = [0.0; SettingsTab::ALL.len()];
         tab_active_p[0] = 1.0;
         Self {
             active_tab: SettingsTab::default(),
@@ -205,7 +215,8 @@ impl Default for SettingsUiState {
             nav_pill_h: None,
             nav_pill_alpha: 1.0,
             tab_active_p,
-            tab_dim_p: [1.0; 8],
+            tab_dim_p: [1.0; SettingsTab::ALL.len()],
+            performance: None,
             folders_dim_p: 1.0,
             search_mode_p: 0.0,
             search_clear_p: 0.0,
@@ -266,7 +277,7 @@ impl SettingsUiState {
         for (i, v) in self.tab_active_p.iter_mut().enumerate() {
             *v = if i == active_idx { 1.0 } else { 0.0 };
         }
-        self.tab_dim_p = [1.0; 8];
+        self.tab_dim_p.fill(1.0);
         self.folders_dim_p = 1.0;
         self.search_mode_p = 0.0;
         self.search_clear_p = 0.0;
@@ -600,8 +611,18 @@ impl SettingsUiState {
         std::mem::replace(&mut self.confirm_reset, false)
     }
 
+    pub(super) fn sync_performance(&mut self, style: Option<(UtterTheme, Language)>, cx: &mut App) {
+        if let Some((theme, language)) = style {
+            self.performance
+                .get_or_insert_with(|| PerformancePane::new(theme, language, cx));
+        } else {
+            self.performance = None;
+        }
+    }
+
     /// Resets transient confirmation and animation state when Settings closes while preserving `active_tab`.
     pub fn on_close(&mut self) {
+        self.performance = None;
         self.confirm_reset = false;
         self.recording_quick_hotkey = false;
         self.quick_hotkey_record_hint = None;
@@ -826,8 +847,8 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             id: "version",
             tab: SettingsTab::General,
             title: text.settings_app_version(),
-            description: text.settings_shortcut_desc(),
-            keywords: "version about build release utter harness",
+            description: text.settings_updates_desc(),
+            keywords: "version update updates upgrade check latest release about build utter harness",
         },
         SettingsSearchEntry {
             id: "theme",
@@ -879,13 +900,6 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             keywords: "temperature sampling randomness creativity slider",
         },
         SettingsSearchEntry {
-            id: "abliterated-mode",
-            tab: SettingsTab::Model,
-            title: text.abliterated(),
-            description: text.settings_abliterated_desc(),
-            keywords: "abliterated uncensored bolt lightning model",
-        },
-        SettingsSearchEntry {
             id: "system-prompt",
             tab: SettingsTab::Model,
             title: text.system_prompt(),
@@ -897,14 +911,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Providers,
             title: text.provider_connection(),
             description: text.settings_sub_providers(),
-            keywords: "provider chatgpt oauth sign in api key openai mistral openrouter ollama base url preset",
-        },
-        SettingsSearchEntry {
-            id: "abliterated-provider",
-            tab: SettingsTab::Providers,
-            title: text.settings_group_abliterated(),
-            description: text.label_abl_base_url(),
-            keywords: "abliterated key base url endpoint model",
+            keywords: "provider chatgpt oauth sign in api key openai anthropic claude gemini google xai grok mistral openrouter deepseek groq moonshot zai minimax together fireworks cerebras nvidia github copilot opencode subq local ollama llama.cpp custom base url preset",
         },
         SettingsSearchEntry {
             id: "web-search",
@@ -960,7 +967,14 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Usage,
             title: text.settings_tab_usage(),
             description: text.settings_sub_usage(),
-            keywords: "usage tokens quota heatmap activity spend cost rolling 5h 7d",
+            keywords: "usage tokens quota balance rate limits heatmap activity spend cost rolling 5h 7d",
+        },
+        SettingsSearchEntry {
+            id: "performance",
+            tab: SettingsTab::Performance,
+            title: text.settings_tab_performance(),
+            description: text.settings_sub_performance(),
+            keywords: "performance metrics cpu ram memory gpu vram resource diagnostics",
         },
         SettingsSearchEntry {
             id: "export-import",
@@ -1252,11 +1266,7 @@ pub(super) fn settings_stagger_el(
         .into_any_element()
 }
 
-pub(super) fn bar_fill_progress(
-    opened_at: Option<Instant>,
-    index: usize,
-    motion: MotionMode,
-) -> f32 {
+fn bar_fill_progress(opened_at: Option<Instant>, index: usize, motion: MotionMode) -> f32 {
     if !motion.animated() {
         return 1.0;
     }
@@ -1273,7 +1283,7 @@ pub(super) fn bar_fill_progress(
 fn settings_sidebar_width(language: Language, modal_width_px: f32) -> f32 {
     let compact = modal_width_px < 840.0;
     match (language, compact) {
-        (Language::English, true) => 200.0,
+        (Language::English, true) => 216.0,
         (Language::English, false) => 222.0,
         (Language::DevTerms, true) => 214.0,
         (Language::DevTerms, false) => 244.0,
@@ -1446,6 +1456,7 @@ impl UtterApp {
         }
 
         let prov_mode = self.effective_provider_mode();
+        let usage_checking_active = self.usage_checking_active();
         let ui = &mut self.settings_ui;
         running |= mode.approach(
             MotionCue::SettingsNav,
@@ -1556,6 +1567,7 @@ impl UtterApp {
             ),
             ("motion:none", self.settings.motion == MotionMode::None),
             ("prov:chatgpt", prov_mode == ProviderMode::ChatGpt),
+            ("prov:local", prov_mode == ProviderMode::Local),
             ("prov:apikey", prov_mode == ProviderMode::ApiKey),
         ] {
             let entry = ui
@@ -1566,10 +1578,16 @@ impl UtterApp {
         }
 
         // Provider presets & Web search backend pills
-        let effective_base = self
-            .env
-            .effective_api_base_url(&self.settings)
-            .trim_end_matches('/');
+        let effective_base = self.env.effective_api_base_url(&self.settings);
+        let resolved_preset = crate::providers::registry::resolve(effective_base).map(|p| p.id);
+        for provider in crate::providers::registry::api_presets() {
+            let target = resolved_preset == Some(provider.id);
+            let entry = ui
+                .pill_active
+                .entry(provider.id)
+                .or_insert(if target { 1.0 } else { 0.0 });
+            running |= mode.approach(MotionCue::SettingsSelection, entry, target, dt);
+        }
         let active_web = self
             .settings
             .web_search_provider
@@ -1577,22 +1595,6 @@ impl UtterApp {
             .to_ascii_lowercase();
         let web_auto = active_web.is_empty() || active_web == "auto";
         for (key, target) in [
-            (
-                "preset:openai",
-                effective_base == "https://api.openai.com/v1",
-            ),
-            (
-                "preset:mistral",
-                effective_base == "https://api.mistral.ai/v1",
-            ),
-            (
-                "preset:openrouter",
-                effective_base == "https://openrouter.ai/api/v1",
-            ),
-            (
-                "preset:ollama",
-                effective_base == "http://localhost:11434/v1",
-            ),
             ("web:auto", web_auto),
             ("web:tavily", active_web == "tavily"),
             ("web:exa", active_web == "exa"),
@@ -1624,9 +1626,6 @@ impl UtterApp {
             ("input:sys_prompt", &self.system_prompt_input),
             ("input:api_url", &self.api_base_url_input),
             ("input:api_key", &self.api_key_input),
-            ("input:abl_url", &self.abl_base_url_input),
-            ("input:abl_key", &self.abl_key_input),
-            ("input:abl_model", &self.abl_model_input),
             ("input:searxng", &self.searxng_endpoint_input),
         ] {
             let focused = input.read(cx).focus_handle.is_focused(window);
@@ -1662,7 +1661,11 @@ impl UtterApp {
             || ui.provider_body_opened_at.is_some()
             || ui.usage_bars_opened_at.is_some()
             || !ui.value_pulses.is_empty()
-            || (self.usage_checking && ui.active_tab == SettingsTab::Usage);
+            || (usage_checking_active && ui.active_tab == SettingsTab::Usage)
+            || (matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Verifying | UpdateState::Installing
+            ) && ui.active_tab == SettingsTab::General);
 
         running || tracks_running
     }
@@ -2035,11 +2038,7 @@ impl UtterApp {
         let primary_key_reenter = self.effective_provider_mode() == ProviderMode::ApiKey
             && (!self.settings.api_key.is_empty() || !self.env.api_key.is_empty())
             && self.env.effective_api_key(&self.settings).is_empty();
-        let abl_key_reenter = (!self.settings.abl_api_key.is_empty()
-            || !self.env.abl_api_key.is_empty())
-            && self.env.effective_abl_key(&self.settings).is_empty();
-        let providers_attention =
-            self.settings.secrets_unavailable || primary_key_reenter || abl_key_reenter;
+        let providers_attention = self.settings.secrets_unavailable || primary_key_reenter;
 
         let search_trimmed = self.settings_search_query.trim().to_string();
         let searching = !search_trimmed.is_empty();
@@ -2088,15 +2087,15 @@ impl UtterApp {
                 SettingsTab::Appearance => self.render_settings_appearance_pane(theme, cx),
                 SettingsTab::Shortcuts => self.render_settings_shortcuts_pane(theme),
                 SettingsTab::Model => self.render_settings_model_pane(theme, window, cx),
-                SettingsTab::Providers => self.render_settings_providers_pane(
-                    theme,
-                    window,
-                    cx,
-                    primary_key_reenter,
-                    abl_key_reenter,
-                ),
+                SettingsTab::Providers => {
+                    self.render_settings_providers_pane(theme, window, cx, primary_key_reenter)
+                }
                 SettingsTab::Harness => self.render_harness_settings(window, cx),
                 SettingsTab::Usage => self.render_settings_usage_pane(theme, cx),
+                SettingsTab::Performance => self.settings_ui.performance.as_ref().map_or_else(
+                    || div().into_any_element(),
+                    |pane| pane.element(theme, text, cx),
+                ),
                 SettingsTab::Data => self.render_settings_data_pane(theme, cx),
             }
         };
@@ -2436,6 +2435,7 @@ impl UtterApp {
                     SettingsTab::Providers => "set:nav:providers",
                     SettingsTab::Harness => "set:nav:harness",
                     SettingsTab::Usage => "set:nav:usage",
+                    SettingsTab::Performance => "set:nav:performance",
                     SettingsTab::Data => "set:nav:data",
                 };
                 let id = match tab {
@@ -2446,6 +2446,7 @@ impl UtterApp {
                     SettingsTab::Providers => "settings-tab-providers",
                     SettingsTab::Harness => "settings-tab-harness",
                     SettingsTab::Usage => "settings-tab-usage",
+                    SettingsTab::Performance => "settings-tab-performance",
                     SettingsTab::Data => "settings-tab-data",
                 };
                 let status_dot = nav_tab_indicator(
@@ -2723,6 +2724,7 @@ impl UtterApp {
                 .account_label()
                 .map(str::to_string)
                 .unwrap_or_else(|| text.provider_not_configured().to_string()),
+            ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             ProviderMode::ApiKey => {
                 if self.env.effective_api_key(&self.settings).trim().is_empty() {
                     text.provider_not_configured().to_string()
@@ -3664,31 +3666,446 @@ impl UtterApp {
                 settings_section_group(
                     theme,
                     text.settings_group_application(),
-                    vec![
-                        settings_row_layout(
-                            theme,
-                            text.settings_shortcut_label(),
-                            Some(text.settings_shortcut_desc().into()),
-                            shortcut_cap(text.settings_shortcut_hint(), theme).into_any_element(),
-                        )
-                        .into_any_element(),
-                        settings_row_layout(
-                            theme,
-                            text.settings_app_version(),
-                            None,
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::MD)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted)
-                                .child(APP_VERSION)
-                                .into_any_element(),
-                        )
-                        .into_any_element(),
-                    ],
+                    self.render_settings_application_rows(theme, cx),
                 ),
             ))
             .into_any_element()
+    }
+
+    fn render_settings_application_rows(
+        &mut self,
+        theme: UtterTheme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let text = self.settings.language;
+        let motion = self.settings.motion;
+        let update_state = self.update_state.clone();
+
+        let hp_check = self.hover_p("set:update-check", HOVER_CONTROL, cx);
+        let hp_cancel = self.hover_p("set:update-cancel", HOVER_CONTROL, cx);
+        let hp_install = self.hover_p("set:update-install", HOVER_CONTROL, cx);
+        let hp_notes = self.hover_p("set:update-notes", HOVER_CONTROL, cx);
+        let hp_releases = self.hover_p("set:update-open-releases", HOVER_CONTROL, cx);
+
+        let pulse_alpha = if motion.animated() {
+            0.55 + 0.35
+                * (self.decor_clock.now_s(Instant::now()) * PI * 1.4)
+                    .sin()
+                    .abs()
+        } else {
+            0.78
+        };
+
+        let (status_desc, status_is_error): (SharedString, bool) = match &update_state {
+            UpdateState::Idle | UpdateState::Available { .. } => {
+                (text.settings_updates_desc().into(), false)
+            }
+            UpdateState::Checking => (text.update_checking().into(), false),
+            UpdateState::UpToDate => (text.update_up_to_date().into(), false),
+            UpdateState::Downloading {
+                downloaded, total, ..
+            } => {
+                let label = match total.filter(|&t| t > 0) {
+                    Some(t) => {
+                        let pct = ((*downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u8;
+                        text.update_downloading_pct(pct)
+                    }
+                    None => {
+                        let mb = format!("{:.1}", *downloaded as f64 / (1024.0 * 1024.0));
+                        text.update_downloading_mb(&mb)
+                    }
+                };
+                (label.into(), false)
+            }
+            UpdateState::Verifying => (text.update_verifying().into(), false),
+            UpdateState::Installing => (text.update_installing().into(), false),
+            UpdateState::Installed(_) => (text.update_installed().into(), false),
+            UpdateState::Error { message, .. } => (message.clone().into(), true),
+        };
+
+        let right_action: AnyElement = match &update_state {
+            UpdateState::Checking => div()
+                .px_3()
+                .py_1p5()
+                .rounded(radius::MD)
+                .border(px(theme.border_width()))
+                .border_color(theme.hairline())
+                .bg(theme.control_track_bg())
+                .text_size(typography::SM)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(with_alpha(theme.muted, pulse_alpha))
+                .whitespace_nowrap()
+                .child(text.update_checking())
+                .into_any_element(),
+            UpdateState::Downloading { .. } => settings_action_btn(
+                "set:update-cancel",
+                text.cancel(),
+                hp_cancel,
+                false,
+                theme,
+                cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("set:update-cancel", *hovered, cx)
+                }),
+                cx.listener(|this, _, _, cx| {
+                    if !this.settings_open {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.cancel_app_update(cx);
+                }),
+            )
+            .into_any_element(),
+            UpdateState::Verifying | UpdateState::Installing => {
+                let label = if matches!(update_state, UpdateState::Verifying) {
+                    text.update_verifying()
+                } else {
+                    text.update_installing()
+                };
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(radius::MD)
+                    .border(px(theme.border_width()))
+                    .border_color(theme.hairline())
+                    .bg(theme.control_track_bg())
+                    .text_size(typography::SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(with_alpha(theme.accent_ink, pulse_alpha))
+                    .whitespace_nowrap()
+                    .child(label)
+                    .into_any_element()
+            }
+            UpdateState::Idle
+            | UpdateState::UpToDate
+            | UpdateState::Available { .. }
+            | UpdateState::Installed(_)
+            | UpdateState::Error { .. } => settings_action_btn(
+                "set:update-check",
+                if matches!(update_state, UpdateState::Installed(_)) {
+                    text.update_restart()
+                } else {
+                    text.update_check_btn()
+                },
+                hp_check,
+                false,
+                theme,
+                cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("set:update-check", *hovered, cx)
+                }),
+                cx.listener(|this, _, _, cx| {
+                    if !this.settings_open {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.pending_settings_focus = true;
+                    if matches!(this.update_state, UpdateState::Installed(_)) {
+                        let _ = this
+                            .tray_events_tx
+                            .send(crate::tray::TrayEvent::RestartIfIdle);
+                    } else {
+                        this.check_for_app_updates(cx);
+                    }
+                }),
+            )
+            .into_any_element(),
+        };
+
+        let version_row = div()
+            .px_4()
+            .py_2p5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(typography::MD)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .child(text.settings_app_version()),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(radius::XS)
+                                    .border(px(theme.border_width()))
+                                    .border_color(theme.hairline())
+                                    .bg(theme.control_track_bg())
+                                    .font_family(FONT_MONO)
+                                    .text_size(typography::CAPTION)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted)
+                                    .child(format!("v{APP_VERSION}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(typography::SM)
+                            .line_height(typography::LEADING_SNUG)
+                            .text_color(if status_is_error {
+                                theme.danger
+                            } else {
+                                theme.muted
+                            })
+                            .child(status_desc),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(right_action))
+            .into_any_element();
+
+        let mut rows: Vec<AnyElement> = vec![
+            settings_row_layout(
+                theme,
+                text.settings_shortcut_label(),
+                Some(text.settings_shortcut_desc().into()),
+                shortcut_cap(text.settings_shortcut_hint(), theme).into_any_element(),
+            )
+            .into_any_element(),
+            version_row,
+        ];
+
+        match &update_state {
+            UpdateState::Available {
+                release,
+                install_support,
+            }
+            | UpdateState::Error {
+                release: Some((release, install_support)),
+                ..
+            } => {
+                let can_auto_install = matches!(
+                    install_support,
+                    crate::updater::InstallSupport::Supported(_)
+                ) && release.assets.is_some();
+
+                let detail_text: SharedString = if can_auto_install {
+                    if let Some(excerpt) = &release.notes_excerpt {
+                        excerpt.clone().into()
+                    } else if let Some(assets) = &release.assets
+                        && assets.archive_size > 0
+                    {
+                        format!(
+                            "{} · {:.1} MB",
+                            release.tag_name,
+                            assets.archive_size as f64 / (1024.0 * 1024.0)
+                        )
+                        .into()
+                    } else {
+                        release.tag_name.clone().into()
+                    }
+                } else {
+                    match install_support {
+                        crate::updater::InstallSupport::DevBuild => {
+                            text.update_dev_build_hint().into()
+                        }
+                        crate::updater::InstallSupport::ReadOnly => {
+                            text.update_read_only_hint().into()
+                        }
+                        _ => text.update_no_asset_hint().into(),
+                    }
+                };
+
+                let release_url = release.html_url.clone();
+                let actions = if can_auto_install {
+                    let notes_url = release_url.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(settings_action_btn(
+                            "set:update-notes",
+                            text.update_release_notes(),
+                            hp_notes,
+                            false,
+                            theme,
+                            cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("set:update-notes", *hovered, cx)
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.settings_open {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                crate::theme::open_external_url(&notes_url, cx);
+                            }),
+                        ))
+                        .child(settings_action_btn(
+                            "set:update-install",
+                            text.update_install_btn(),
+                            hp_install,
+                            true,
+                            theme,
+                            cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("set:update-install", *hovered, cx)
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                if !this.settings_open {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.start_app_update_install(cx);
+                            }),
+                        ))
+                        .into_any_element()
+                } else {
+                    settings_action_btn(
+                        "set:update-install",
+                        text.update_download_manually(),
+                        hp_install,
+                        true,
+                        theme,
+                        cx.listener(|this, hovered: &bool, _, cx| {
+                            this.set_hover("set:update-install", *hovered, cx)
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.settings_open {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            crate::theme::open_external_url(&release_url, cx);
+                        }),
+                    )
+                    .into_any_element()
+                };
+
+                rows.push(
+                    settings_row_layout(
+                        theme,
+                        text.update_available_title(&release.version),
+                        Some(detail_text),
+                        actions,
+                    )
+                    .into_any_element(),
+                );
+            }
+            UpdateState::Downloading {
+                downloaded, total, ..
+            } => {
+                let fraction = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (*downloaded as f32 / t as f32).clamp(0.02, 1.0))
+                    .unwrap_or(0.35);
+                let readout = match total.filter(|&t| t > 0) {
+                    Some(t) => format!(
+                        "{:.1} MB / {:.1} MB",
+                        *downloaded as f64 / (1024.0 * 1024.0),
+                        t as f64 / (1024.0 * 1024.0)
+                    ),
+                    None => format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0)),
+                };
+                rows.push(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.hairline())
+                                .bg(theme.control_track_bg())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fraction))
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(typography::CAPTION)
+                                .text_color(theme.muted)
+                                .child(readout),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UpdateState::Verifying | UpdateState::Installing => {
+                rows.push(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.hairline())
+                                .bg(theme.control_track_bg())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w_full()
+                                        .rounded_full()
+                                        .bg(with_alpha(theme.accent, pulse_alpha)),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UpdateState::Error { release: None, .. } => {
+                rows.push(
+                    settings_row_layout(
+                        theme,
+                        text.update_open_releases(),
+                        Some(crate::updater::RELEASES_PAGE_URL.into()),
+                        settings_action_btn(
+                            "set:update-open-releases",
+                            text.update_open_releases(),
+                            hp_releases,
+                            false,
+                            theme,
+                            cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("set:update-open-releases", *hovered, cx)
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                if !this.settings_open {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                crate::theme::open_external_url(
+                                    crate::updater::RELEASES_PAGE_URL,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .into_any_element(),
+                    )
+                    .into_any_element(),
+                );
+            }
+            UpdateState::Idle
+            | UpdateState::Checking
+            | UpdateState::UpToDate
+            | UpdateState::Installed(_) => {}
+        }
+
+        rows
     }
 
     fn render_settings_appearance_pane(
@@ -4256,6 +4673,10 @@ impl UtterApp {
             quick_overlay_owned.iter().map(String::as_str).collect();
 
         let workspace_rows: Vec<AnyElement> = [
+            (
+                text.shortcut_command_palette(),
+                &[mod_key, "Shift", "P"][..],
+            ),
             (text.new_chat(), &[mod_key, "K"][..]),
             (text.shortcut_new_tab(), &[mod_key, "T"][..]),
             (text.shortcut_close_tab(), &[mod_key, "W"][..]),
@@ -4422,10 +4843,14 @@ impl UtterApp {
         };
 
         let default_model = self.effective_default_model().to_string();
-        let mut model_choices: Vec<(String, String)> =
-            vec![(String::new(), text.server_default(&default_model))];
+        let local = self.effective_provider_mode() == ProviderMode::Local;
+        let mut model_choices = if local {
+            Vec::new()
+        } else {
+            vec![(String::new(), text.server_default(&default_model))]
+        };
         for m in &self.models {
-            if m.id != default_model {
+            if local || m.id != default_model {
                 model_choices.push((m.id.clone(), m.id.clone()));
             }
         }
@@ -4435,7 +4860,15 @@ impl UtterApp {
             .find(|(val, _)| *val == self.settings.model)
             .map(|(_, lbl)| lbl.clone())
             .unwrap_or_else(|| {
-                if self.settings.model.is_empty() {
+                if local {
+                    self.local_status().map(str::to_string).unwrap_or_else(|| {
+                        if self.settings.model.is_empty() {
+                            self.settings.local_runtime.label().to_string()
+                        } else {
+                            self.settings.model.clone()
+                        }
+                    })
+                } else if self.settings.model.is_empty() {
                     text.server_default(&default_model)
                 } else {
                     self.settings.model.clone()
@@ -4499,6 +4932,7 @@ impl UtterApp {
             .or_else(|| self.settings_ui.override_banner_label.clone());
         let ov_live = self.session_model_override.is_some();
 
+        let active_model = self.effective_model();
         let model_picker_block = div()
             .px_4()
             .py_3()
@@ -4592,6 +5026,50 @@ impl UtterApp {
                         }),
                     )),
             )
+            .when(!local, |el| {
+                el.child(
+                    div()
+                        .text_size(typography::CAPTION)
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "{}: {}",
+                            text.model_catalog_date(),
+                            crate::providers::updates::date()
+                        )),
+                )
+            })
+            .when_some(
+                self.models.iter().find(|m| m.id == active_model),
+                |el, model| {
+                    let meta = &model.metadata;
+                    let mut fields = Vec::new();
+                    if let Some(limit) = meta.context_window {
+                        fields.push(format!(
+                            "{}: {}",
+                            text.context_window(),
+                            crate::usage::format_compact_tokens(limit)
+                        ));
+                    }
+                    if let Some(limit) = meta.max_tokens {
+                        fields.push(format!(
+                            "{}: {}",
+                            text.model_output_limit(),
+                            crate::usage::format_compact_tokens(limit)
+                        ));
+                    }
+                    if let Some((input, output)) = meta.pricing.and_then(|p| p.base_rates()) {
+                        fields.push(format!("{}: {input} / {output}", text.model_rates()));
+                    }
+                    el.when(!fields.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(typography::CAPTION)
+                                .text_color(theme.muted)
+                                .child(fields.join("  ·  ")),
+                        )
+                    })
+                },
+            )
             .when_some(
                 ov_label.and_then(|ov| {
                     let banner = div()
@@ -4671,6 +5149,18 @@ impl UtterApp {
                         .when(menu_live, |el| {
                             el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         })
+                        .when(model_choices.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .text_size(typography::SM)
+                                    .text_color(theme.muted)
+                                    .child(
+                                        self.local_status().unwrap_or_else(|| text.local_empty()),
+                                    ),
+                            )
+                        })
                         .children(model_choices.into_iter().enumerate().map(
                             |(i, (val, label))| {
                                 let selected = self.settings.model == val;
@@ -4713,6 +5203,11 @@ impl UtterApp {
                                                 cx.stop_propagation();
                                                 this.pending_settings_focus = true;
                                                 this.settings.model = val_clone.clone();
+                                                if this.effective_provider_mode()
+                                                    == ProviderMode::Local
+                                                {
+                                                    this.settings.local_model = val_clone.clone();
+                                                }
                                                 this.session_model_override = None;
                                                 this.model_dropdown_open = false;
                                                 this.persist();
@@ -4895,21 +5390,6 @@ impl UtterApp {
                     }),
             );
 
-        let abl_toggle_row = self.settings_toggle_row(
-            "settings-abliterated-toggle",
-            text.abliterated(),
-            Some(text.settings_abliterated_desc().into()),
-            self.settings.abliterated,
-            theme,
-            cx,
-            |this, on, cx| {
-                this.settings.abliterated = on;
-                this.cancel_prediction();
-                this.persist();
-                cx.notify();
-            },
-        );
-
         let sys_prompt_card = div()
             .px_4()
             .py_3()
@@ -4931,6 +5411,23 @@ impl UtterApp {
                     .child(text.changes_next_message()),
             );
 
+        let generation_rows = vec![
+            div()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(setting_row_copy(
+                    theme,
+                    text.reasoning_effort(),
+                    Some(text.settings_reasoning_desc().into()),
+                ))
+                .child(reasoning_control)
+                .into_any_element(),
+            temp_row.into_any_element(),
+        ];
+
         div()
             .flex()
             .flex_col()
@@ -4951,27 +5448,7 @@ impl UtterApp {
                 pane_at,
                 pane_dir,
                 motion,
-                settings_section_group(
-                    theme,
-                    text.settings_group_generation(),
-                    vec![
-                        div()
-                            .px_4()
-                            .py_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(setting_row_copy(
-                                theme,
-                                text.reasoning_effort(),
-                                Some(text.settings_reasoning_desc().into()),
-                            ))
-                            .child(reasoning_control)
-                            .into_any_element(),
-                        temp_row.into_any_element(),
-                        abl_toggle_row.into_any_element(),
-                    ],
-                ),
+                settings_section_group(theme, text.settings_group_generation(), generation_rows),
             ))
             .child(settings_stagger_el(
                 2,
@@ -4987,13 +5464,139 @@ impl UtterApp {
             .into_any_element()
     }
 
+    pub(super) fn local_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::local::Runtime;
+        let theme = self.theme();
+        let text = self.settings.language;
+        let runtime = self.settings.local_runtime;
+        let mut row = div().flex().items_center().gap_2();
+        for (id, choice) in [
+            ("local-ollama", Runtime::Ollama),
+            ("local-llama", Runtime::LlamaCpp),
+        ] {
+            row = row.child(settings_action_btn(
+                id,
+                choice.label(),
+                self.hover_p(id, HOVER_CONTROL, cx),
+                choice == runtime,
+                theme,
+                cx.listener(move |this, h, _, cx| this.set_hover(id, *h, cx)),
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.settings.local_runtime != choice {
+                        this.settings.local_runtime = choice;
+                        this.settings.model.clear();
+                        this.settings.local_model.clear();
+                        this.session_model_override = None;
+                        this.cancel_prediction();
+                        this.persist();
+                    }
+                    this.refresh_models(cx);
+                    cx.notify();
+                }),
+            ));
+        }
+        row = row.child(settings_action_btn(
+            "local-refresh",
+            text.refresh_models(),
+            self.hover_p("local-refresh", HOVER_CONTROL, cx),
+            false,
+            theme,
+            cx.listener(|this, h, _, cx| this.set_hover("local-refresh", *h, cx)),
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.refresh_models(cx);
+                cx.notify();
+            }),
+        ));
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(typography::SM)
+            .text_color(theme.muted)
+            .p_3()
+            .rounded(radius::MD)
+            .bg(theme.surface)
+            .child(row);
+        if let Some(status) = self.local_status() {
+            return panel.child(status).into_any_element();
+        }
+        let mut list = div()
+            .id("local-model-list")
+            .max_h(px(150.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (index, model) in self.models.iter().enumerate() {
+            let selected = self.settings.model == model.id;
+            let name = model.id.clone();
+            let hover_key = format!("local-model:{index}");
+            let hp = self.hover_p(&hover_key, HOVER_CONTROL, cx);
+            let context = model
+                .metadata
+                .context_window
+                .map(|n| text.local_context_tokens(&crate::usage::format_compact_tokens(n)))
+                .unwrap_or_else(|| text.local_context_pending().to_string());
+            list = list.child(
+                div()
+                    .id(("local-model", index))
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .flex_none()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .rounded(radius::MD)
+                    .px_3()
+                    .py_2()
+                    .bg(if selected {
+                        theme.accent_soft
+                    } else {
+                        hover_mix(theme.surface, theme.surface_2, hp)
+                    })
+                    .text_color(if selected { theme.accent_ink } else { theme.fg })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(&hover_key, *hovered, cx);
+                    }))
+                    .child(div().min_w_0().truncate().child(name.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(typography::CAPTION)
+                            .text_color(if selected {
+                                theme.accent_ink
+                            } else {
+                                theme.muted
+                            })
+                            .child(context),
+                    )
+                    .when(selected, |el| el.child("✓"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.settings.model = name.clone();
+                        this.settings.local_model = name.clone();
+                        this.session_model_override = None;
+                        this.cancel_prediction();
+                        this.persist();
+                        cx.notify();
+                    })),
+            );
+        }
+        panel = panel.child(list);
+        panel.into_any_element()
+    }
+
     fn render_settings_providers_pane(
         &mut self,
         theme: UtterTheme,
         window: &mut Window,
         cx: &mut Context<Self>,
         primary_key_reenter: bool,
-        abl_key_reenter: bool,
     ) -> AnyElement {
         let text = self.settings.language;
         let motion = self.settings.motion;
@@ -5005,7 +5608,6 @@ impl UtterApp {
         let mode = self.effective_provider_mode();
         let hp_refresh_models = self.hover_p("set:refresh-models", HOVER_CONTROL, cx);
 
-        // Two visual connection cards (ChatGPT vs API Key)
         let mut connection_cards = div().flex().gap_3();
         for (choice, id, hover_key, sel_key, icon, title, desc) in [
             (
@@ -5016,6 +5618,15 @@ impl UtterApp {
                 "icons/sparkles.svg",
                 text.chatgpt_mode(),
                 text.provider_chatgpt_desc(),
+            ),
+            (
+                ProviderMode::Local,
+                "settings-provider-local",
+                "set:prov:local",
+                "prov:local",
+                "icons/monitor.svg",
+                text.local_mode(),
+                text.local_description(),
             ),
             (
                 ProviderMode::ApiKey,
@@ -5116,7 +5727,9 @@ impl UtterApp {
                 );
         }
 
-        let primary_body = if mode == ProviderMode::ChatGpt {
+        let primary_body = if mode == ProviderMode::Local {
+            self.local_controls(cx)
+        } else if mode == ProviderMode::ChatGpt {
             let signed_in = self.settings.chatgpt_auth.is_signed_in();
             let signing_in = self.chatgpt_signing_in();
             let hp_cta = self.hover_p("set:chatgpt-signin", HOVER_CONTROL, cx);
@@ -5281,6 +5894,8 @@ impl UtterApp {
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(typography::MD)
                                     .text_color(theme.muted)
                                     .child(text.chatgpt_not_signed_in()),
@@ -5346,44 +5961,23 @@ impl UtterApp {
                 .into_any_element()
         } else {
             let effective_base = self.env.effective_api_base_url(&self.settings);
-            let presets = [
-                (
-                    "set:preset:openai",
-                    "preset:openai",
-                    "OpenAI",
-                    "https://api.openai.com/v1",
-                ),
-                (
-                    "set:preset:mistral",
-                    "preset:mistral",
-                    "Mistral",
-                    "https://api.mistral.ai/v1",
-                ),
-                (
-                    "set:preset:openrouter",
-                    "preset:openrouter",
-                    "OpenRouter",
-                    "https://openrouter.ai/api/v1",
-                ),
-                (
-                    "set:preset:ollama",
-                    "preset:ollama",
-                    "Ollama",
-                    "http://localhost:11434/v1",
-                ),
-            ];
+            let resolved_preset = crate::providers::registry::resolve(effective_base).map(|p| p.id);
             let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
-            for (hover_key, pill_key, label, url) in presets {
-                let active = effective_base.trim_end_matches('/') == url;
-                let ap = self.settings_ui.pill_p(pill_key, active);
+            for provider in crate::providers::registry::api_presets() {
+                let hover_key = format!("set:preset:{}", provider.id);
+                let label = provider.label;
+                let url = provider.base_url;
+                let active = resolved_preset == Some(provider.id);
+                let ap = self.settings_ui.pill_p(provider.id, active);
                 let hp = if active {
                     0.0
                 } else {
-                    self.hover_p(hover_key, HOVER_CONTROL, cx)
+                    self.hover_p(&hover_key, HOVER_CONTROL, cx)
                 };
+                let hover_id = hover_key.clone();
                 preset_row = preset_row.child(
                     div()
-                        .id(hover_key)
+                        .id(hover_id)
                         .cursor_pointer()
                         .px_2p5()
                         .py_1()
@@ -5408,7 +6002,7 @@ impl UtterApp {
                             ap,
                         ))
                         .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                            this.set_hover(hover_key, *h, cx);
+                            this.set_hover(&hover_key, *h, cx);
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -5455,16 +6049,24 @@ impl UtterApp {
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1p5()
                                 .child(field_label(theme, text.provider_presets()))
-                                .child(preset_row),
+                                .child(preset_row)
+                                .child(
+                                    div()
+                                        .text_size(typography::CAPTION)
+                                        .text_color(theme.muted)
+                                        .child(text.provider_api_key_note()),
+                                ),
                         )
                         .child(settings_action_btn(
                             "refresh-models-btn",
@@ -5500,39 +6102,6 @@ impl UtterApp {
                 .into_any_element()
         };
 
-        let f_abl_key = settings_text_field(
-            &self.abl_key_input,
-            &self.settings_ui,
-            "input:abl_key",
-            text.label_abl_key(),
-            theme,
-            caret,
-            interactive,
-            window,
-            cx,
-        );
-        let f_abl_url = settings_text_field(
-            &self.abl_base_url_input,
-            &self.settings_ui,
-            "input:abl_url",
-            text.label_abl_base_url(),
-            theme,
-            caret,
-            interactive,
-            window,
-            cx,
-        );
-        let f_abl_model = settings_text_field(
-            &self.abl_model_input,
-            &self.settings_ui,
-            "input:abl_model",
-            text.label_abl_model(),
-            theme,
-            caret,
-            interactive,
-            window,
-            cx,
-        );
         let f_searxng_url = settings_text_field(
             &self.searxng_endpoint_input,
             &self.settings_ui,
@@ -5687,36 +6256,6 @@ impl UtterApp {
                 motion,
                 settings_section_group(
                     theme,
-                    text.settings_group_abliterated(),
-                    vec![
-                        div()
-                            .px_4()
-                            .py_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(f_abl_url)
-                            .child(f_abl_key)
-                            .when(abl_key_reenter, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(theme.danger)
-                                        .text_size(typography::SM)
-                                        .child(text.reenter_key()),
-                                )
-                            })
-                            .child(f_abl_model)
-                            .into_any_element(),
-                    ],
-                ),
-            ))
-            .child(settings_stagger_el(
-                2,
-                pane_at,
-                pane_dir,
-                motion,
-                settings_section_group(
-                    theme,
                     text.settings_group_web_search(),
                     vec![
                         div()
@@ -5748,6 +6287,176 @@ impl UtterApp {
             .into_any_element()
     }
 
+    pub(super) fn render_usage_report(
+        &self,
+        theme: UtterTheme,
+        bars_at: Option<Instant>,
+        compact: bool,
+    ) -> Div {
+        use crate::usage::{QuotaError, QuotaSource};
+
+        let text = self.settings.language;
+        let quota = self.active_usage_quota();
+        let provider = quota
+            .map(|q| q.provider_label.clone())
+            .unwrap_or_else(|| self.active_provider_summary());
+        let now = chrono::Utc::now();
+        let status = self.active_usage_error().map(|error| match error {
+            QuotaError::Auth if self.usage_is_chatgpt() => text.usage_chatgpt_quota_signed_out(),
+            QuotaError::Auth => text.usage_auth(),
+            QuotaError::Forbidden => text.usage_forbidden(),
+            QuotaError::Network => text.usage_network(),
+            QuotaError::RateLimited => text.usage_rate_limited(),
+            QuotaError::Unavailable => text.usage_quota_unavailable(),
+            QuotaError::MissingKey => text.usage_missing_key(),
+            QuotaError::HeadersOnly => text.usage_headers_only(),
+            QuotaError::Local => text.usage_local(),
+        });
+        let mut report = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .text_size(typography::CAPTION)
+            .text_color(theme.muted)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(typography::MD)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .child(provider),
+                    )
+                    .when_some(quota, |el, q| {
+                        let kind = match q.source {
+                            QuotaSource::ResponseHeaders => text.usage_rate_limits(),
+                            QuotaSource::Balance => text.usage_balance(),
+                            QuotaSource::Account
+                            | QuotaSource::WhamEndpoint
+                            | QuotaSource::CodexHeaders => text.usage_quota(),
+                        };
+                        el.child(kind).when_some(q.plan_type.clone(), |el, value| {
+                            el.child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(typography::SM)
+                                    .text_color(theme.accent_ink)
+                                    .child(value),
+                            )
+                        })
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .when(self.usage_checking_active(), |el| {
+                        let alpha = if self.settings.motion.animated() {
+                            0.72 + 0.27 * (self.decor_clock.now_s(Instant::now()) * 5.2).sin()
+                        } else {
+                            1.0
+                        };
+                        el.child(
+                            div()
+                                .text_color(with_alpha(theme.accent_ink, alpha))
+                                .child(text.usage_checking()),
+                        )
+                    })
+                    .when_some(quota, |el, q| {
+                        let elapsed = now.timestamp_millis().saturating_sub(q.checked_at_unix_ms);
+                        el.when(status.is_some(), |el| {
+                            el.child(div().text_color(theme.accent_ink).child(text.usage_stale()))
+                        })
+                        .child(text.usage_checked_ago(
+                            &crate::usage::format_checked_ago(elapsed.max(0) as u64),
+                        ))
+                    })
+                    .when_some(status, |el, message| el.child(message))
+                    .when(
+                        quota.is_none() && !self.usage_checking_active() && status.is_none(),
+                        |el| {
+                            if self.usage_is_chatgpt() && self.settings.chatgpt_auth.is_signed_in()
+                            {
+                                el.child(text.usage_chatgpt_manage_hint())
+                            } else {
+                                el.child(text.usage_not_checked())
+                            }
+                        },
+                    ),
+            );
+        let Some(q) = quota else {
+            return report;
+        };
+        for (index, window) in q.windows.iter().enumerate() {
+            // A hover hint cannot be scrolled; the dashboard shows the full list.
+            if compact && index == 2 {
+                return report.child(text.usage_more_windows());
+            }
+            let remaining = 1.0 - window.used_fraction();
+            let fill = remaining * bar_fill_progress(bars_at, index, self.settings.motion);
+            report = report.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .justify_between()
+                            .gap_x_2()
+                            .gap_y_1()
+                            .child(
+                                div()
+                                    .text_size(typography::SM)
+                                    .text_color(theme.fg)
+                                    .child(window.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child(text.usage_percent_left(window.remaining_percent())),
+                            )
+                            .when_some(window.reset_at_unix, |el, reset| {
+                                if reset <= now.timestamp() {
+                                    el.child(text.usage_reset_passed())
+                                } else {
+                                    let secs = reset.saturating_sub(now.timestamp()) as u64;
+                                    el.child(text.usage_resets_in(
+                                        &crate::usage::format_countdown_secs(secs),
+                                    ))
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .rounded(radius::XS)
+                            .bg(theme.surface_2)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(fill)).bg(theme.accent)),
+                    ),
+            );
+        }
+        report
+    }
+
     fn render_settings_usage_pane(
         &mut self,
         theme: UtterTheme,
@@ -5757,290 +6466,52 @@ impl UtterApp {
         let motion = self.settings.motion;
         let pane_at = self.settings_ui.pane_opened_at;
         let pane_dir = self.settings_ui.pane_dir;
-        let bars_at = self.settings_ui.usage_bars_opened_at;
-        let pulse_alpha = if self.usage_checking && motion.animated() {
-            0.45 + 0.55 * (0.5 + 0.5 * (self.decor_clock.now_s(Instant::now()) * 5.2).sin())
-        } else {
-            1.0
-        };
         let activity = self.activity_summary();
-        let now_unix = chrono::Utc::now().timestamp();
-
-        let checked_line = if self.usage_checking {
-            text.usage_checking().to_string()
-        } else if let Some(inst) = self.usage_checked_instant {
-            let elapsed = inst.elapsed().as_millis() as u64;
-            let display_ms = if elapsed < 1_000 {
-                self.usage_quota
-                    .as_ref()
-                    .and_then(|q| q.latency_ms)
-                    .or(self.usage_last_latency_ms)
-                    .unwrap_or(elapsed)
-            } else {
-                elapsed
-            };
-            text.usage_checked_ago(&crate::usage::format_checked_ago(display_ms))
-        } else {
-            text.usage_not_checked().to_string()
-        };
-
-        let is_chatgpt_mode = self.effective_provider_mode() == ProviderMode::ChatGpt;
-        let provider_label = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.provider_label.clone())
-            .unwrap_or_else(|| {
-                if is_chatgpt_mode {
-                    "OpenAI Codex".to_string()
-                } else {
-                    self.active_provider_summary()
-                }
-            });
-        let plan_badge = self
-            .usage_quota
-            .as_ref()
-            .and_then(|q| q.plan_type.clone())
-            .map(|p| p.to_ascii_uppercase())
-            .unwrap_or_else(|| text.usage_local_badge().to_string());
-        let windows = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.windows.clone())
-            .unwrap_or_default();
-        let has_windows = !windows.is_empty();
-        let usage_error = self.usage_error.clone();
-
-        let hp_refresh = self.hover_p("set:usage:refresh", HOVER_CONTROL, cx);
-        let hp_chatgpt_link = self.hover_p("set:usage:chatgpt", HOVER_CONTROL, cx);
         let hp_heatmap = self.hover_p("set:usage:heatmap", HOVER_CONTROL, cx);
-
-        let mut bars = div().flex().flex_col().gap_2p5();
-        if has_windows {
-            for (bar_idx, w) in windows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                let frac = (w.used_fraction() * bp).clamp(0.0, 1.0);
-                let rem_pct = w.remaining_percent();
-                let reset_str = w.format_reset(now_unix);
-                let bar_color = if w.used_percent >= 85.0 {
-                    theme.accent_hover
-                } else {
-                    theme.accent
-                };
-                bars = bars.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(div().text_color(theme.fg).child(w.label))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_ink)
-                                                .child(format!("{rem_pct}%")),
-                                        )
-                                        .when_some(reset_str, |el, reset| {
-                                            el.child(div().text_color(theme.muted).child(reset))
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(8.0))
-                                .rounded(radius::XS)
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(relative(frac)).bg(bar_color)),
-                        ),
-                );
-            }
-        } else {
-            let ref_7d = activity.rolling_7d.requests.max(1) as f32;
-            let ref_53w = activity.total_requests.max(1) as f32;
-            let local_rows = [
-                (
-                    text.usage_window_5h(),
-                    if activity.rolling_5h.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_5h.requests as f32 / ref_7d).clamp(0.05, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_5h.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_5h.tokens)
-                    ),
-                ),
-                (
-                    text.usage_window_7d(),
-                    if activity.rolling_7d.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_7d.requests as f32 / ref_53w).clamp(0.05, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_7d.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_7d.tokens)
-                    ),
-                ),
-            ];
-            for (bar_idx, (label, frac, reqs_str, toks_str)) in local_rows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                let anim_frac = (frac * bp).clamp(0.0, 1.0);
-                bars = bars.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(div().text_color(theme.fg).child(label))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_ink)
-                                                .child(reqs_str),
-                                        )
-                                        .child(div().text_color(theme.muted).child(toks_str)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(8.0))
-                                .rounded(radius::XS)
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(relative(anim_frac)).bg(theme.accent)),
-                        ),
-                );
-            }
-        }
-
+        let chatgpt = self.usage_is_chatgpt();
+        let refresh = self.usage_can_refresh() && !self.usage_checking_active();
         let quota_card = div()
             .px_4()
             .py_3()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::MD)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.fg)
-                                            .child(provider_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(radius::XS)
-                                            .bg(theme.accent_soft)
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::MICRO)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.accent_ink)
-                                            .child(plan_badge),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when(self.usage_checking, |el| {
-                                        el.child(
-                                            div()
-                                                .size(px(6.0))
-                                                .rounded_full()
-                                                .bg(with_alpha(theme.accent, pulse_alpha)),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .text_color(theme.muted)
-                                            .child(checked_line),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(is_chatgpt_mode, |el| {
-                                el.child(settings_action_btn(
-                                    "set-usage-chatgpt-link",
-                                    text.usage_open_chatgpt_settings(),
-                                    hp_chatgpt_link,
-                                    false,
-                                    theme,
-                                    cx.listener(|this, h: &bool, _, cx| {
-                                        this.set_hover("set:usage:chatgpt", *h, cx);
-                                    }),
-                                    cx.listener(|this, _, _, cx| {
-                                        if !this.settings_open {
-                                            return;
-                                        }
-                                        cx.stop_propagation();
-                                        this.pending_settings_focus = true;
-                                        crate::theme::open_external_url(
-                                            crate::usage::CHATGPT_SETTINGS_USAGE_URL,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
-                            .child(settings_action_btn(
+            .child(self.render_usage_report(theme, self.settings_ui.usage_bars_opened_at, false))
+            .when(chatgpt || refresh, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .when(chatgpt, |el| {
+                            el.child(settings_action_btn(
+                                "set-usage-chatgpt-link",
+                                text.usage_open_chatgpt_settings(),
+                                self.hover_p("set:usage:chatgpt", HOVER_CONTROL, cx),
+                                false,
+                                theme,
+                                cx.listener(|this, h: &bool, _, cx| {
+                                    this.set_hover("set:usage:chatgpt", *h, cx);
+                                }),
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.settings_open || !this.usage_is_chatgpt() {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    this.pending_settings_focus = true;
+                                    crate::theme::open_external_url(
+                                        crate::usage::CHATGPT_SETTINGS_USAGE_URL,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        })
+                        .when(refresh, |el| {
+                            el.child(settings_action_btn(
                                 "set-usage-refresh-btn",
                                 text.usage_refresh(),
-                                hp_refresh,
+                                self.hover_p("set:usage:refresh", HOVER_CONTROL, cx),
                                 true,
                                 theme,
                                 cx.listener(|this, h: &bool, _, cx| {
@@ -6056,20 +6527,8 @@ impl UtterApp {
                                         .trigger_usage_bars(Instant::now(), this.settings.motion);
                                     this.refresh_usage_quota(cx);
                                 }),
-                            )),
-                    ),
-            )
-            .child(bars)
-            .when(!has_windows, |el| {
-                el.child(
-                    div()
-                        .text_size(typography::CAPTION)
-                        .line_height(typography::LEADING_SNUG)
-                        .text_color(theme.muted)
-                        .child(
-                            usage_error
-                                .unwrap_or_else(|| text.usage_quota_unavailable().to_string()),
-                        ),
+                            ))
+                        }),
                 )
             });
 
@@ -6112,19 +6571,65 @@ impl UtterApp {
 
         let kpis = div()
             .flex()
+            .flex_col()
             .gap_2p5()
-            .child(kpi_card(
-                text.settings_usage_requests(),
-                activity.total_requests.to_string(),
-            ))
-            .child(kpi_card(
-                text.settings_usage_tokens(),
-                crate::usage::format_compact_tokens(activity.total_tokens),
-            ))
-            .child(kpi_card(
-                text.settings_usage_est_cost(),
-                crate::usage::format_cost_compact(activity.estimated_cost_usd),
-            ));
+            .child(
+                div()
+                    .flex()
+                    .gap_2p5()
+                    .child(kpi_card(
+                        text.settings_usage_requests(),
+                        activity.total_requests.to_string(),
+                    ))
+                    .child(kpi_card(
+                        text.settings_usage_tokens(),
+                        crate::usage::format_compact_tokens(activity.total_tokens),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2p5()
+                    .child(kpi_card(
+                        text.usage_reported_spend(),
+                        crate::usage::format_activity_cost(activity.costs.reported_usd),
+                    ))
+                    .child(kpi_card(
+                        text.usage_estimated_api_cost(),
+                        crate::usage::format_activity_cost(activity.costs.estimated_usd),
+                    )),
+            )
+            .children(
+                [
+                    (text.usage_window_5h(), &activity.rolling_5h),
+                    (text.usage_window_7d(), &activity.rolling_7d),
+                ]
+                .into_iter()
+                .map(|(label, stats)| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_2()
+                        .text_size(typography::SM)
+                        .text_color(theme.muted)
+                        .child(label)
+                        .child(format!(
+                            "{} · {} {}",
+                            text.usage_requests_count(stats.requests),
+                            crate::usage::format_compact_tokens(stats.tokens),
+                            text.tokens_unit(),
+                        ))
+                }),
+            )
+            .when(activity.costs.unpriced_requests > 0, |el| {
+                el.child(
+                    div()
+                        .text_size(typography::CAPTION)
+                        .text_color(theme.muted)
+                        .child(text.usage_unpriced_requests(activity.costs.unpriced_requests)),
+                )
+            });
 
         div()
             .flex()
@@ -6891,6 +7396,7 @@ mod settings_ui {
                 SettingsTab::Providers,
                 SettingsTab::Harness,
                 SettingsTab::Usage,
+                SettingsTab::Performance,
                 SettingsTab::Data,
             ]
         );
@@ -7012,12 +7518,18 @@ mod settings_ui {
         );
         assert_eq!(SettingsTab::from_arg("tools"), Some(SettingsTab::Harness));
         assert_eq!(SettingsTab::from_arg("usage"), Some(SettingsTab::Usage));
+        assert_eq!(
+            SettingsTab::from_arg("metrics"),
+            Some(SettingsTab::Performance)
+        );
         assert_eq!(SettingsTab::from_arg("reset"), Some(SettingsTab::Data));
         assert_eq!(SettingsTab::from_arg("unknown"), None);
 
         assert_eq!(SettingsTab::General.step(-1), SettingsTab::Data);
         assert_eq!(SettingsTab::Data.step(1), SettingsTab::General);
         assert_eq!(SettingsTab::General.step(1), SettingsTab::Appearance);
+        assert_eq!(SettingsTab::Usage.step(1), SettingsTab::Performance);
+        assert_eq!(SettingsTab::Performance.step(1), SettingsTab::Data);
     }
 
     #[test]
@@ -7038,6 +7550,9 @@ mod settings_ui {
 
         let mcp = search_settings(Language::English, "MCP");
         assert!(mcp.iter().any(|e| e.tab == SettingsTab::Harness));
+
+        let gpu = search_settings(Language::English, "gpu memory");
+        assert_eq!(gpu.first().map(|e| e.tab), Some(SettingsTab::Performance));
 
         let none = search_settings(Language::English, "nonexistent-xyz-setting");
         assert!(none.is_empty());
@@ -7140,9 +7655,9 @@ mod settings_ui {
     fn nav_pill_retargets_and_settles_with_zero_idle_tracks() {
         let mut state = SettingsUiState::default();
         let t0 = Instant::now();
-        state.nav_rects[0].set(Some((10.0, 28.0)));
-        state.nav_rects[3].set(Some((110.0, 28.0)));
-        state.nav_rects[7].set(Some((250.0, 28.0)));
+        state.nav_rects[SettingsTab::General as usize].set(Some((10.0, 28.0)));
+        state.nav_rects[SettingsTab::Model as usize].set(Some((110.0, 28.0)));
+        state.nav_rects[SettingsTab::Performance as usize].set(Some((250.0, 28.0)));
 
         // None mode stays completely instant with no tracks started.
         state.select_tab_animated(SettingsTab::Model, t0, MotionMode::None);
@@ -7162,7 +7677,7 @@ mod settings_ui {
         );
         assert!(y_mid > 10.0 && y_mid < 110.0);
 
-        state.select_tab_animated(SettingsTab::Data, mid, MotionMode::Full);
+        state.select_tab_animated(SettingsTab::Performance, mid, MotionMode::Full);
         assert_eq!(state.pane_dir, 1.0);
         let y_retarget = state.nav_pill_y.unwrap().sample(
             mid,

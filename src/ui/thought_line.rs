@@ -1,15 +1,15 @@
 //! One virtual list item per tool chain. Keep the underlying transcript intact for
 //! history, model context, restore, and Find (which addresses individual messages).
-use super::animations::{HOVER_CONTROL, MotionCue, matrix_grid, shimmer_label, thought_time};
+use super::animations::{HOVER_CONTROL, MotionCue, shimmer_label, thought_time};
 use super::app::UtterApp;
 use super::generation::Generation;
 use super::tooltip::ControlHint;
-use crate::models::{Message, Role};
+use crate::models::{Message, Role, ToolInfo};
 use crate::theme::{hover_mix, radius, typography};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::ops::Range;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) fn requests_tools(msg: &Message) -> bool {
     msg.role == Role::Assistant
@@ -83,6 +83,30 @@ pub(super) fn action_icon(tool: &str) -> &'static str {
         "list_dir" => "icons/book-open.svg",
         _ => "icons/file-text.svg",
     }
+}
+
+pub(super) fn action_args(info: &ToolInfo) -> &str {
+    match info.name.as_str() {
+        "read_file" | "list_dir" | "edit" | "write_file" => info
+            .args
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&info.args),
+        _ => &info.args,
+    }
+}
+
+// Parallel operations can finish out of order. Prefer work still in progress;
+// keep the last result in the past tense while the model reads it.
+fn current_action(turn: &[Message]) -> Option<&ToolInfo> {
+    let mut actions = turn.iter().rev().filter_map(|msg| msg.tool_info.as_ref());
+    let latest = actions.next()?;
+    if latest.running {
+        return Some(latest);
+    }
+    Some(actions.find(|info| info.running).unwrap_or(latest))
 }
 
 // Never bury a failure, an approval in progress, or a running operation in a group.
@@ -263,7 +287,7 @@ impl UtterApp {
         let live = run.is_some();
         let animated = self.decor_live && mode.animated();
         let open = if live {
-            tools && !self.collapsed_live_work.contains(id)
+            tools && self.expanded_live_work.contains(id)
         } else {
             self.expanded_thinking.contains(id)
         };
@@ -278,90 +302,47 @@ impl UtterApp {
             .id(SharedString::from(key.clone()))
             .flex()
             .items_center()
-            .gap_1p5()
+            .max_w_full()
+            .pl_2()
+            .gap_2()
             .min_h(px(24.0))
             .rounded(radius::SM)
-            .text_size(typography::MD)
+            .text_size(typography::BODY)
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink);
         if let Some(run) = run {
-            let label = if tools {
-                text.work_live()
-            } else {
-                text.thinking_working()
+            let label: SharedString = match current_action(turn) {
+                Some(info) if info.is_error => text.harness_failed().into(),
+                Some(info) => {
+                    // A long command or query must not create unbounded glyph runs every frame.
+                    let args = action_args(info);
+                    let short;
+                    let preview = if let Some((end, _)) = args.char_indices().nth(80) {
+                        short = format!("{}…", &args[..end]);
+                        &short[..]
+                    } else {
+                        args
+                    };
+                    text.activity_label(&info.name, preview, info.running)
+                        .into()
+                }
+                None => text.work_live().into(),
             };
-            let seconds = run
-                .work_started
-                .unwrap_or(run.started)
-                .elapsed()
-                .as_secs_f32();
-            let tid = id.to_owned();
+            let status = if animated {
+                let peak = hover_mix(ink, theme.fg, mode.travel(0.85, 0.45));
+                shimmer_label(label, self.pill_phase_s(), ink, peak)
+            } else {
+                StyledText::new(label)
+            };
             head = head
-                .aria_label(label)
+                .child(div().min_w_0().truncate().child(status))
                 .when(tools, |el| {
-                    el.hint(
-                        if open {
-                            text.collapse_reasoning()
-                        } else {
-                            text.expand_reasoning()
-                        },
-                        cx,
-                    )
-                    .role(gpui::Role::Button)
-                    .aria_expanded(open)
-                    .cursor_pointer()
-                    .when(!self.has_blocking_modal(), |el| el.tab_index(0))
-                    .focus_visible(|s| s.bg(theme.accent_soft))
-                    .on_hover(cx.listener({
-                        let key = key.clone();
-                        move |this, hovered: &bool, _, cx| this.set_hover(&key, *hovered, cx)
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed_live_work.remove(&tid) {
-                            this.collapsed_live_work.insert(tid.clone());
-                        }
-                        cx.notify();
-                    }))
-                })
-                .child(matrix_grid(
-                    theme,
-                    run.phase,
-                    self.pill_phase_s(),
-                    theme.accent_ink.into(),
-                    2.0 / 3.0,
-                ))
-                .child(if animated {
-                    shimmer_label(
-                        label,
-                        self.decor_clock.now_s(now) * 0.75,
-                        theme.muted,
-                        theme.fg,
-                    )
-                } else {
-                    StyledText::new(label)
-                })
-                .child(
-                    div()
-                        .font_family(crate::assets::FONT_MONO)
-                        .text_size(typography::SM)
-                        .text_color(theme.muted)
-                        .child(thought_time(if animated {
-                            seconds
-                        } else {
-                            seconds.floor()
-                        })),
-                )
-                .when(tools, |el| {
+                    let elapsed = run.work_started.unwrap_or(run.started).elapsed();
                     el.child(
-                        svg()
-                            .path(if open {
-                                "icons/chevron-up.svg"
-                            } else {
-                                "icons/chevron-down.svg"
-                            })
-                            .size(px(13.0))
-                            .text_color(ink),
+                        div()
+                            .flex_none()
+                            .text_color(theme.muted)
+                            .child(thought_time(elapsed, true)),
                     )
                 });
         } else {
@@ -371,10 +352,13 @@ impl UtterApp {
                 first.thought_ms
             };
             let label = match elapsed {
-                Some(ms) => text.worked_for(&thought_time(ms as f32 / 1000.0)),
+                Some(ms) => text.worked_for(&thought_time(Duration::from_millis(ms), false)),
                 None if tools => text.work_history().to_owned(),
                 None => text.done_thinking().to_owned(),
             };
+            head = head.child(label);
+        }
+        if tools || !live {
             let tid = id.to_owned();
             head = head
                 .hint(
@@ -394,16 +378,27 @@ impl UtterApp {
                     this.set_hover(&key, *hovered, cx)
                 }))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_thinking(&tid, cx)))
-                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !live {
+                        this.toggle_thinking(&tid, cx);
+                    } else {
+                        if !this.expanded_live_work.remove(&tid) {
+                            this.expanded_live_work.insert(tid.clone());
+                            this.cancel_tail_glide();
+                            this.messages_scroll.set_follow_mode(FollowMode::Normal);
+                        }
+                        cx.notify();
+                    }
+                }))
                 .child(
                     svg()
                         .path(if open {
-                            "icons/chevron-up.svg"
-                        } else {
                             "icons/chevron-down.svg"
+                        } else {
+                            "icons/chevron-right.svg"
                         })
-                        .size(px(13.0))
+                        .flex_none()
+                        .size(px(10.0))
                         .text_color(ink),
                 );
         }
@@ -439,7 +434,7 @@ impl UtterApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActivityRows, Message, action_group};
+    use super::{ActivityRows, Message, action_args, action_group, current_action};
     use serde_json::json;
 
     fn chain() -> Vec<Message> {
@@ -470,6 +465,17 @@ mod tests {
         rows.refresh(&messages, Some(2), false);
         assert_eq!(rows.range(1), Some(1..3));
         assert_eq!(rows.range(2), Some(3..6));
+    }
+
+    #[test]
+    fn live_action_prefers_unfinished_work_and_shows_only_the_filename() {
+        let mut messages = chain();
+        let first = messages[2].tool_info.as_mut().unwrap();
+        first.args = r"C:\project\src\a.txt".into();
+        first.running = true;
+        assert_eq!(action_args(current_action(&messages).unwrap()), "a.txt");
+        messages[2].tool_info.as_mut().unwrap().running = false;
+        assert_eq!(action_args(current_action(&messages).unwrap()), "b.txt");
     }
 
     #[test]

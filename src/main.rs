@@ -5,27 +5,30 @@ mod app_text;
 mod assets;
 mod attachments;
 mod book;
-mod chatgpt_auth;
+mod catalog;
 mod code_file;
 mod commands;
 mod compaction;
 mod goal;
 mod harness;
+mod local;
 mod model_filter;
 mod models;
 mod perf;
 mod prediction;
 mod prediction_usage;
+mod process_metrics;
 mod provider;
+mod providers;
 mod shutdown;
 mod skills;
 mod sse;
 mod storage;
-mod suggestions;
 mod theme;
 mod title;
 mod tray;
 mod ui;
+mod updater;
 mod usage;
 
 #[cfg(test)]
@@ -339,10 +342,44 @@ fn format_profile_lock_error(
     }
 }
 
+fn acquire_profile_lock_for_startup(
+    data_dir: &std::path::Path,
+    wait_for_relaunch: bool,
+) -> std::result::Result<std::fs::File, storage::ProfileLockError> {
+    let max_attempts = if wait_for_relaunch { 50 } else { 1 };
+    for attempt in 0..max_attempts {
+        match storage::lock_profile(data_dir) {
+            Ok(lock) => return Ok(lock),
+            Err(storage::ProfileLockError::AlreadyLocked) if attempt + 1 < max_attempts => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(storage::ProfileLockError::AlreadyLocked)
+}
+
 fn main() {
+    let is_updated_relaunch = std::env::args_os().any(|arg| arg == updater::RELAUNCH_ARG);
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(updater::INSTALL_ARG)) {
+        if let Err(error) = std::env::current_exe()
+            .and_then(|path| updater::finish_windows_update(&path, is_updated_relaunch))
+        {
+            rfd::MessageDialog::new()
+                .set_title("Utter Harness")
+                .set_description(
+                    app_text::Language::English.update_failed_detail(&error.to_string()),
+                )
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+        }
+        return;
+    }
+
     // Hold the OS lock across startup, the event loop and the final Drop flush.
     let data_dir = storage::data_dir();
-    let _profile_lock = match storage::lock_profile(&data_dir) {
+    let profile_lock = match acquire_profile_lock_for_startup(&data_dir, is_updated_relaunch) {
         Ok(lock) => lock,
         Err(error) => {
             rfd::MessageDialog::new()
@@ -353,6 +390,7 @@ fn main() {
             return;
         }
     };
+    providers::updates::load(&data_dir);
     let shutdown_reporter = ShutdownReporter::default();
     let bounds_writer = WindowBoundsWriter::new(shutdown_reporter.clone());
     let tray_for_shutdown: Rc<RefCell<Option<TrayHandle>>> = Rc::new(RefCell::new(None));
@@ -448,7 +486,18 @@ fn main() {
                         }
                     }
                     TrayEvent::ToggleQuickOverlay => toggle_quick_overlay_window(shell, cx),
-                    TrayEvent::QuitApp => {
+                    TrayEvent::QuitApp | TrayEvent::RestartIfIdle => {
+                        if event == TrayEvent::RestartIfIdle {
+                            let main = shell.borrow().main;
+                            let ready = main.is_some_and(|window| {
+                                window
+                                    .update(cx, |app, _, cx| app.prepare_update_restart(cx))
+                                    .unwrap_or(false)
+                            });
+                            if !ready {
+                                return;
+                            }
+                        }
                         shell.borrow_mut().quitting = true;
                         close_quick_overlay_window(shell, cx);
                         cx.quit();
@@ -476,6 +525,20 @@ fn main() {
     storage::shutdown_writer();
     bounds_writer.shutdown();
     shutdown_reporter.show_and_clear();
+    drop(profile_lock);
+
+    if let Some(restart) = shutdown_reporter.take_restart()
+        && let Err(error) = updater::spawn_relaunch(&restart)
+    {
+        rfd::MessageDialog::new()
+            .set_title("Utter Harness")
+            .set_description(format!(
+                "{}\n\n{error}",
+                app_text::Language::English.update_relaunch_failed()
+            ))
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+    }
 }
 
 #[cfg(test)]

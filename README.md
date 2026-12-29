@@ -14,10 +14,18 @@ A native desktop app for chatting with AI models, studying documents and running
    cargo run --release --locked
    ```
 
-2. On first launch (or in **Settings → Providers**), click **Sign in with ChatGPT** to connect your ChatGPT Plus or Pro plan directly — no API key required. Prefer an API key? Switch to **API Key**, pick a preset (OpenAI, Mistral, OpenRouter, Ollama) or set a custom **base URL** first, then enter your key. If you change provider origin, enter the key again.
+2. Open **Providers** during first launch or in Settings. Choose **ChatGPT plan** to sign in with an eligible Plus or Pro account, **Local** to use your own model server, or **API Key** to connect a preset or custom base URL. Set the URL before entering the key. If you change provider origin, enter the key again.
 3. Pick a model and send a message. Tools are off by default; you don't need to trust a folder to chat.
 
-Prefer a file? Copy [`.env.example`](.env.example) to `%LOCALAPPDATA%\Utter-Harness\.env`, fill in `API_KEY`, then restart. See [provider configuration](docs/BACKEND.md#configuration) for ChatGPT OAuth, API-key overrides, custom endpoints, SubQ Savant and Abliterated.
+### Chat with a local model
+
+1. Start Ollama with a chat model installed, or run llama.cpp with a model loaded on port 8080.
+2. During setup or in **Settings → Providers**, select **Local** and choose **Ollama** or **llama.cpp**. Utter lists models from the running server. Select a model to use it immediately. No API key is needed.
+3. Send a message. Click the model name in the chat header to see context usage and the active window. Ollama reports the allocated window once the model loads.
+
+Use **Refresh Models** after installing a model or restarting the server. For an existing custom endpoint, you can still set `API_BASE_URL` and `MODEL` in a fresh shell before running `cargo run --locked`.
+
+Prefer a file? Copy [`.env.example`](.env.example) to `%LOCALAPPDATA%\Utter-Harness\.env`, fill in `API_KEY`, then restart. See [provider configuration](docs/BACKEND.md#configuration) for ChatGPT OAuth, API-key overrides, custom endpoints and SubQ Savant.
 
 Windows, macOS and Linux are built and tested in [CI](.github/workflows/check.yml). See [build notes](docs/DEVELOPMENT.md) for prerequisites, troubleshooting and native desktop verification status.
 

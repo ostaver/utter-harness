@@ -1,6 +1,4 @@
-use super::{
-    Completion, Notice, Output, StreamEvent, Usage, Value, post_chat, strip_inline_thinking,
-};
+use super::{Completion, Notice, Output, StreamEvent, Usage, Value, strip_inline_thinking};
 use crate::provider::ApiProtocol;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -74,6 +72,8 @@ impl PredictionPrefix {
                     "content": prompt,
                 }));
             }
+            ApiProtocol::Anthropic => super::anthropic::extend(&mut self.payload, answer, prompt),
+            ApiProtocol::Gemini => super::gemini::extend(&mut self.payload, answer, prompt),
         }
     }
 
@@ -87,25 +87,33 @@ impl PredictionPrefix {
     ) -> Result<(), StreamEvent> {
         self.extend(answer, prompt);
         let session = format!("{}:side:{}", self.cache_key, uuid::Uuid::new_v4());
-        let mut response = post_chat(
+        let protocol = self.protocol;
+        let model = self.payload["model"].as_str();
+        let mut response = super::post_for(
             client,
             &self.url,
+            protocol,
             &self.api_key,
+            model,
             &self.payload,
             Some((&self.cache_key, &session)),
         )
         .await?;
         if matches!(response.status().as_u16(), 400 | 422)
+            && protocol != ApiProtocol::Anthropic
             && self.payload.get("max_tokens").is_some()
         {
             let status = response.status().as_u16();
             let detail = super::error_detail(response).await;
             if detail.contains("max_tokens") {
                 self.payload.as_object_mut().unwrap().remove("max_tokens");
-                response = post_chat(
+                let model = self.payload["model"].as_str();
+                response = super::post_for(
                     client,
                     &self.url,
+                    protocol,
                     &self.api_key,
+                    model,
                     &self.payload,
                     Some((&self.cache_key, &session)),
                 )
@@ -118,7 +126,6 @@ impl PredictionPrefix {
                 }));
             }
         }
-        let protocol = self.protocol;
         drop(self);
         if !response.status().is_success() {
             return Err(StreamEvent::Error(Notice::Provider {
@@ -136,6 +143,8 @@ impl PredictionPrefix {
             tools: HashMap::new(),
             responses_slots: HashMap::new(),
             next_responses_slot: 0,
+            anthropic: Default::default(),
+            gemini: Default::default(),
             web_citations: Vec::new(),
             streamed_text: String::new(),
         };

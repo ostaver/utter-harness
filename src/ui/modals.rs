@@ -1,6 +1,5 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
-use crate::models::SuggestionKind;
 use crate::theme::{
     color_mix, ease_crossfade, ease_glide, hover_mix, mix_shadows, radius, reveal, scale_shadows,
     typography, with_alpha,
@@ -9,7 +8,7 @@ use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue};
 use crate::ui::app::{CompletionOverrides, ModalKind, ToastAction, UtterApp};
 use crate::ui::book_cache::{BookReadiness, IndexVersion};
 use crate::ui::icons::Icon;
-use crate::ui::settings::{bar_fill_progress, static_input_preview};
+use crate::ui::settings::static_input_preview;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::time::Instant;
@@ -1014,303 +1013,6 @@ impl UtterApp {
             .into_any_element()
     }
 
-    pub fn render_suggestion_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let text = self.settings.language;
-        let theme = self.theme();
-        let interactive = self.suggestion_modal.is_some();
-        let raw_p = self.modal_anim_progress(ModalKind::Suggestion);
-        let (p, rise) = reveal(raw_p);
-        let travel = self.settings.motion.travel(12.0, 4.0);
-        let (kind, formatted, abl_model) = if let Some((_, sug)) = self.suggestion_modal.clone() {
-            let abl_model = self.env.effective_abl_model(&self.settings).to_string();
-            let formatted = text.format_response_suggestion(&sug, Some(&abl_model));
-            (sug.kind, formatted, abl_model)
-        } else if let Some((formatted, abl_model)) = self.suggestion_exit.clone() {
-            (SuggestionKind::Abliterated, formatted, abl_model)
-        } else {
-            return div().into_any_element();
-        };
-        let eyebrow = match kind {
-            SuggestionKind::Abliterated => text.abliterated_eyebrow(),
-        };
-        let eyebrow: SharedString = if text == Language::English {
-            eyebrow.to_uppercase().into()
-        } else {
-            eyebrow.into()
-        };
-        let hp_close = self.hover_p("sug:close", HOVER_ICON, cx);
-        let hp_dismiss = self.hover_p("sug:dismiss", HOVER_CONTROL, cx);
-        let hp_once = self.hover_p("sug:once", HOVER_CONTROL, cx);
-        let hp_primary = self.hover_p("sug:primary", HOVER_CONTROL, cx);
-
-        div()
-            .id("suggestion-modal-backdrop")
-            .absolute()
-            .top(px(crate::ui::titlebar::TITLEBAR_HEIGHT))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .when(interactive, |el| el.occlude())
-            .bg(modal_scrim(theme.overlay, p))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_5()
-            .when(interactive, |el| {
-                el.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_suggestion_modal(cx);
-                    }),
-                )
-            })
-            .child(
-                div()
-                    .id("suggestion-modal-card")
-                    .mt(px(rise * travel))
-                    .opacity(p)
-                    .w(px(432.0))
-                    .max_w(relative(0.92))
-                    .max_h(relative(0.88))
-                    .overflow_y_scroll()
-                    .rounded(radius::XL)
-                    .border(px(theme.border_width()))
-                    .border_color(theme.border_strong())
-                    .bg(theme.surface)
-                    .p_5()
-                    .shadow(scale_shadows(&theme.shadow_lg(), p))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .when(interactive, |el| {
-                        el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    })
-                    .children(self.render_attachment_progress("sug:attachment-cancel", cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .size(px(36.0))
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(radius::SM)
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(theme.fg)
-                                            })
-                                            .bg(theme.fg)
-                                            .child(
-                                                svg()
-                                                    .path("icons/bolt.svg")
-                                                    .size(px(18.0))
-                                                    .text_color(theme.bg),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(typography::MICRO)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme.accent_ink)
-                                                    .child(eyebrow),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(typography::TITLE)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme.fg)
-                                                    .child(formatted.title),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("sug-modal-close")
-                                    .flex_none()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .size(px(28.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(radius::SM)
-                                    .bg(hover_mix(
-                                        gpui::rgba(0x00000000),
-                                        theme.surface_2,
-                                        hp_close,
-                                    ))
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        this.set_hover("sug:close", *hovered, cx);
-                                    }))
-                                    .when(interactive, |el| {
-                                        el.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.close_suggestion_modal(cx);
-                                            }),
-                                        )
-                                    })
-                                    .child(Icon::Close.render(
-                                        px(15.0),
-                                        hover_mix(theme.muted, theme.fg, hp_close),
-                                        hp_close,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(typography::MD)
-                            .line_height(typography::LEADING_NORMAL)
-                            .text_color(theme.muted)
-                            .child(formatted.description),
-                    )
-                    .when(!abl_model.trim().is_empty(), |el| {
-                        el.child(
-                            div()
-                                .self_start()
-                                .px_2p5()
-                                .py_1()
-                                .rounded(radius::SM)
-                                .when(theme.contrast, |el| {
-                                    el.border(px(1.5)).border_color(theme.line)
-                                })
-                                .bg(theme.bg)
-                                .font_family(FONT_MONO)
-                                .text_size(typography::CAPTION)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .child(abl_model.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .pt_3()
-                            .when(theme.contrast, |el| {
-                                el.border_t(px(1.5)).border_color(theme.line)
-                            })
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("sug-modal-dismiss")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(radius::MD)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            gpui::rgba(0x00000000),
-                                            theme.line,
-                                            hp_dismiss,
-                                        ))
-                                    })
-                                    .text_size(typography::SM)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(hover_mix(theme.muted, theme.fg, hp_dismiss))
-                                    .bg(hover_mix(
-                                        gpui::rgba(0x00000000),
-                                        theme.surface_2,
-                                        hp_dismiss,
-                                    ))
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        this.set_hover("sug:dismiss", *hovered, cx);
-                                    }))
-                                    .when(interactive, |el| {
-                                        el.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.close_suggestion_modal(cx);
-                                            }),
-                                        )
-                                    })
-                                    .child(text.dismiss()),
-                            )
-                            .child(
-                                div()
-                                    .id("sug-modal-once")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(radius::MD)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            theme.line_strong,
-                                            theme.accent,
-                                            hp_once,
-                                        ))
-                                    })
-                                    .bg(hover_mix(theme.bg, theme.surface_2, hp_once))
-                                    .text_size(typography::SM)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg)
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        this.set_hover("sug:once", *hovered, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.apply_suggestion(kind, false, cx);
-                                        }),
-                                    )
-                                    .child(formatted.once_label),
-                            )
-                            .child(
-                                div()
-                                    .id("sug-modal-primary")
-                                    .cursor_pointer()
-                                    .px_4()
-                                    .py_1p5()
-                                    .rounded(radius::MD)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(theme.violet)
-                                    })
-                                    .bg(hover_mix(theme.accent, theme.accent_hover, hp_primary))
-                                    .shadow(mix_shadows(
-                                        &theme.shadow_cta(),
-                                        &theme.shadow_cta_hover(),
-                                        hp_primary,
-                                    ))
-                                    .active(|s| s.shadow(theme.shadow_cta_active()))
-                                    .text_size(typography::SM)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.on_accent)
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        this.set_hover("sug:primary", *hovered, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.apply_suggestion(kind, true, cx);
-                                        }),
-                                    )
-                                    .child(formatted.primary_label),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     pub fn render_usage_modal(
         &mut self,
         window: &Window,
@@ -1327,62 +1029,31 @@ impl UtterApp {
         let raw_p = self.modal_anim_progress(ModalKind::Usage);
         let (p, rise) = reveal(raw_p);
         let travel = motion.travel(14.0, 4.0);
-        let bars_at = self.usage_bars_opened_at;
         let activity = self.activity_summary();
-        let now_unix = chrono::Utc::now().timestamp();
+        let refresh = self.usage_can_refresh() && !self.usage_checking_active();
+        let chatgpt = self.usage_is_chatgpt();
 
-        let checked_line = if self.usage_checking {
-            text.usage_checking().to_string()
-        } else if let Some(inst) = self.usage_checked_instant {
-            let elapsed = inst.elapsed().as_millis() as u64;
-            let display_ms = if elapsed < 1_000 {
-                self.usage_quota
-                    .as_ref()
-                    .and_then(|q| q.latency_ms)
-                    .or(self.usage_last_latency_ms)
-                    .unwrap_or(elapsed)
-            } else {
-                elapsed
-            };
-            text.usage_checked_ago(&crate::usage::format_checked_ago(display_ms))
-        } else {
-            text.usage_not_checked().to_string()
-        };
-
-        let is_chatgpt_mode =
-            self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt;
-        let provider_label = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.provider_label.clone())
-            .unwrap_or_else(|| {
-                if is_chatgpt_mode {
-                    "OpenAI Codex".to_string()
-                } else {
-                    self.active_provider_summary()
-                }
-            });
-        let plan_badge = self
-            .usage_quota
-            .as_ref()
-            .and_then(|q| q.plan_type.clone())
-            .map(|p| p.to_ascii_uppercase())
-            .or_else(|| Some(text.usage_local_badge().to_string()));
-        let windows = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.windows.clone())
-            .unwrap_or_default();
-        let has_windows = !windows.is_empty();
-        let usage_error = self.usage_error.clone();
-
-        let cost_str = crate::usage::format_cost_compact(activity.estimated_cost_usd);
         let activity_meta = format!(
-            "{} · {} · {}",
-            cost_str,
+            "{} · {}",
             text.usage_requests_count(activity.total_requests),
             text.usage_last_53_weeks()
         );
+        let cost_stat = |label, usd| {
+            div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .font_family(FONT_MONO)
+                .text_size(typography::CAPTION)
+                .text_color(theme.muted)
+                .child(label)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg)
+                        .child(crate::usage::format_activity_cost(usd)),
+                )
+        };
         let total_tokens_badge = (activity.total_tokens > 0).then(|| {
             format!(
                 "{} tok",
@@ -1398,7 +1069,8 @@ impl UtterApp {
                     &day.date.format("%Y-%m-%d").to_string(),
                     day.requests,
                     &crate::usage::format_compact_tokens(day.tokens),
-                    &crate::usage::format_cost_compact(day.cost_usd),
+                    &crate::usage::format_activity_cost(day.costs.reported_usd),
+                    &crate::usage::format_activity_cost(day.costs.estimated_usd),
                 )
             });
 
@@ -1471,7 +1143,7 @@ impl UtterApp {
                         let inner = if day.requests == 0 {
                             div()
                                 .size(px(if is_hovered { 4.5 } else { 2.5 }))
-                                .rounded_full()
+                                .rounded(radius::XS / 4.0)
                                 .bg(if is_hovered {
                                     theme.accent_ink.into()
                                 } else {
@@ -1508,139 +1180,6 @@ impl UtterApp {
                 col = col.child(cell_el);
             }
             grid_cols = grid_cols.child(col);
-        }
-
-        let mut quota_rows = div().flex().flex_col().gap_1p5().pl_5();
-        if has_windows {
-            for (bar_idx, w) in windows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                let bar_w = 196.0f32;
-                let fill_w = (bar_w * w.used_fraction() * bp).clamp(0.0, bar_w);
-                let rem_pct = w.remaining_percent();
-                let reset_str = w.format_reset(now_unix);
-                let bar_color = if w.used_percent >= 85.0 {
-                    theme.accent_hover
-                } else {
-                    theme.accent
-                };
-                quota_rows = quota_rows.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(76.0))
-                                .flex_none()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .text_color(theme.muted)
-                                .child(w.label),
-                        )
-                        .child(
-                            div()
-                                .w(px(bar_w))
-                                .h(px(14.0))
-                                .flex_none()
-                                .rounded(px(3.0))
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(px(fill_w)).bg(bar_color)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_ink)
-                                        .child(format!("{rem_pct}%")),
-                                )
-                                .when_some(reset_str, |el, reset| {
-                                    el.child(div().text_color(theme.muted).child(reset))
-                                }),
-                        ),
-                );
-            }
-        } else {
-            let bar_w = 196.0f32;
-            let ref_7d = activity.rolling_7d.requests.max(1) as f32;
-            let ref_53w = activity.total_requests.max(1) as f32;
-            let local_rows = [
-                (
-                    text.usage_window_5h(),
-                    if activity.rolling_5h.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_5h.requests as f32 / ref_7d).clamp(0.06, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_5h.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_5h.tokens)
-                    ),
-                ),
-                (
-                    text.usage_window_7d(),
-                    if activity.rolling_7d.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_7d.requests as f32 / ref_53w).clamp(0.06, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_7d.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_7d.tokens)
-                    ),
-                ),
-            ];
-            for (bar_idx, (label, frac, reqs_str, toks_str)) in local_rows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                quota_rows = quota_rows.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(76.0))
-                                .flex_none()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .text_color(theme.muted)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .w(px(bar_w))
-                                .h(px(14.0))
-                                .flex_none()
-                                .rounded(px(3.0))
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(px(bar_w * frac * bp)).bg(theme.accent)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_ink)
-                                        .child(reqs_str),
-                                )
-                                .child(div().text_color(theme.muted).child(toks_str)),
-                        ),
-                );
-            }
         }
 
         div()
@@ -1685,7 +1224,7 @@ impl UtterApp {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Top header row: "Usage" + Refresh + Close
                     .child(
@@ -1694,77 +1233,77 @@ impl UtterApp {
                             .items_center()
                             .justify_between()
                             .gap_3()
+                            .flex_shrink_0()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::TITLE)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.accent_ink)
-                                            .child(text.usage_modal_title()),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .text_color(theme.muted)
-                                            .child(checked_line),
-                                    ),
+                                    .font_family(FONT_MONO)
+                                    .text_size(typography::TITLE)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child(text.usage_modal_title()),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(
-                                        div()
-                                            .id("usage-refresh-btn")
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(radius::SM)
-                                            .border(px(theme.border_width()))
-                                            .border_color(hover_mix(
-                                                theme.hairline(),
-                                                theme.accent,
-                                                hp_refresh,
-                                            ))
-                                            .bg(hover_mix(theme.bg, theme.surface_2, hp_refresh))
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.fg)
-                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                this.set_hover("usage:refresh", *hovered, cx);
-                                            }))
-                                            .when(interactive, |el| {
-                                                el.on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.usage_bars_opened_at = this
-                                                            .settings
-                                                            .motion
-                                                            .animated()
-                                                            .then(Instant::now);
-                                                        this.refresh_usage_quota(cx);
-                                                    }),
+                                    .when(refresh, |el| {
+                                        el.child(
+                                            div()
+                                                .id("usage-refresh-btn")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(radius::SM)
+                                                .border(px(theme.border_width()))
+                                                .border_color(hover_mix(
+                                                    theme.hairline(),
+                                                    theme.accent,
+                                                    hp_refresh,
+                                                ))
+                                                .bg(hover_mix(
+                                                    theme.bg,
+                                                    theme.surface_2,
+                                                    hp_refresh,
+                                                ))
+                                                .font_family(FONT_MONO)
+                                                .text_size(typography::CAPTION)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg)
+                                                .on_hover(cx.listener(
+                                                    |this, hovered: &bool, _, cx| {
+                                                        this.set_hover(
+                                                            "usage:refresh",
+                                                            *hovered,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .when(interactive, |el| {
+                                                    el.on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.usage_bars_opened_at = this
+                                                                .settings
+                                                                .motion
+                                                                .animated()
+                                                                .then(Instant::now);
+                                                            this.refresh_usage_quota(cx);
+                                                        }),
+                                                    )
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .path("icons/regenerate.svg")
+                                                        .size(px(12.0))
+                                                        .text_color(theme.accent_ink),
                                                 )
-                                            })
-                                            .child(
-                                                svg()
-                                                    .path("icons/regenerate.svg")
-                                                    .size(px(12.0))
-                                                    .text_color(theme.accent_ink),
-                                            )
-                                            .child(text.usage_refresh()),
-                                    )
+                                                .child(text.usage_refresh()),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("usage-modal-close")
@@ -1801,6 +1340,7 @@ impl UtterApp {
                     // Provider quota block
                     .child(
                         div()
+                            .flex_shrink_0()
                             .rounded(radius::LG)
                             .border(px(theme.border_width()))
                             .border_color(theme.hairline())
@@ -1810,113 +1350,60 @@ impl UtterApp {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
+                            .child(self.render_usage_report(
+                                theme,
+                                self.usage_bars_opened_at,
+                                false,
+                            ))
+                            .when(chatgpt && interactive, |el| {
+                                el.child(
+                                    div().flex().items_center().child(
                                         div()
+                                            .id("usage-open-chatgpt-link")
+                                            .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap_1()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(radius::SM)
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                hp_chatgpt_link,
+                                            ))
+                                            .font_family(FONT_MONO)
+                                            .text_size(typography::CAPTION)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent_ink)
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.set_hover("usage:chatgpt-link", *hovered, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    crate::theme::open_external_url(
+                                                        crate::usage::CHATGPT_SETTINGS_USAGE_URL,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(text.usage_open_chatgpt_settings())
                                             .child(
                                                 svg()
-                                                    .path("icons/check.svg")
-                                                    .size(px(13.0))
+                                                    .path("icons/external-link.svg")
+                                                    .size(px(11.0))
                                                     .text_color(theme.accent_ink),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(typography::MD)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme.fg)
-                                                    .child(provider_label),
-                                            )
-                                            .when_some(plan_badge, |el, badge| {
-                                                el.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(radius::XS)
-                                                        .bg(theme.accent_soft)
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(typography::MICRO)
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(theme.accent_ink)
-                                                        .child(badge),
-                                                )
-                                            }),
-                                    )
-                                    .when(is_chatgpt_mode, |el| {
-                                        el.child(
-                                            div()
-                                                .id("usage-open-chatgpt-link")
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(radius::SM)
-                                                .bg(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.surface_2,
-                                                    hp_chatgpt_link,
-                                                ))
-                                                .font_family(FONT_MONO)
-                                                .text_size(typography::CAPTION)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_ink)
-                                                .on_hover(cx.listener(
-                                                    |this, hovered: &bool, _, cx| {
-                                                        this.set_hover(
-                                                            "usage:chatgpt-link",
-                                                            *hovered,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|_, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        crate::theme::open_external_url(
-                                                            crate::usage::CHATGPT_SETTINGS_USAGE_URL,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(text.usage_open_chatgpt_settings())
-                                                .child(
-                                                    svg()
-                                                        .path("icons/external-link.svg")
-                                                        .size(px(11.0))
-                                                        .text_color(theme.accent_ink),
-                                                ),
-                                        )
-                                    }),
-                            )
-                            .child(quota_rows)
-                            .when(!has_windows, |el| {
-                                el.child(
-                                    div()
-                                        .pl_5()
-                                        .pt_0p5()
-                                        .font_family(FONT_MONO)
-                                        .text_size(typography::CAPTION)
-                                        .text_color(theme.muted)
-                                        .child(usage_error.unwrap_or_else(|| {
-                                            text.usage_quota_unavailable().to_string()
-                                        })),
+                                            ),
+                                    ),
                                 )
                             }),
                     )
                     // Activity section header + 53-week heatmap
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap_2p5()
@@ -1959,6 +1446,32 @@ impl UtterApp {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_baseline()
+                                    .gap_x_4()
+                                    .gap_y_1()
+                                    .child(cost_stat(
+                                        text.usage_reported_spend(),
+                                        activity.costs.reported_usd,
+                                    ))
+                                    .child(cost_stat(
+                                        text.usage_estimated_api_cost(),
+                                        activity.costs.estimated_usd,
+                                    ))
+                                    .when(activity.costs.unpriced_requests > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(typography::CAPTION)
+                                                .text_color(theme.muted)
+                                                .child(text.usage_unpriced_requests(
+                                                    activity.costs.unpriced_requests,
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
                                     .rounded(radius::LG)
                                     .border(px(theme.border_width()))
                                     .border_color(theme.hairline())
@@ -1990,6 +1503,7 @@ impl UtterApp {
                                                     .font_family(FONT_MONO)
                                                     .text_size(typography::CAPTION)
                                                     .text_color(theme.muted)
+                                                    .truncate()
                                                     .child(hovered_detail.unwrap_or_default()),
                                             )
                                             .child(

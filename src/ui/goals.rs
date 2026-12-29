@@ -28,9 +28,23 @@ pub(super) fn starts_goal(args: &str) -> bool {
     }
 }
 
-pub(super) fn charge(goal: &mut Goal, model: &str, usage: Option<&Usage>, input: u64, output: u64) {
+pub(super) fn charge(
+    goal: &mut Goal,
+    model: &str,
+    usage: Option<&Usage>,
+    input: u64,
+    output: u64,
+    pricing: crate::catalog::Pricing,
+) {
     let mut measured = usage.cloned().unwrap_or_default();
-    if measured.total_tokens.unwrap_or_default() == 0 {
+    measured.pricing.get_or_insert_with(|| pricing.into());
+    if let Some(total) = measured.total_tokens.filter(|n| *n > 0) {
+        // With only a total, use the observed response size to estimate the
+        // split. A reported input or output count always takes precedence.
+        if measured.prompt_tokens.is_none() && measured.completion_tokens.is_none() {
+            measured.completion_tokens = Some(output.min(total));
+        }
+    } else {
         measured.prompt_tokens.get_or_insert(input);
         measured.completion_tokens.get_or_insert(output);
         measured.total_tokens = None;
@@ -160,11 +174,14 @@ impl UtterApp {
                     return;
                 }
                 let planning = goal.criteria.is_empty();
+                if !self.guard_local_inference(cx) {
+                    return;
+                }
                 let chat = self.active_chat_mut().unwrap();
                 let id = chat.id.clone();
                 chat.skill = Some(SkillId::Goal);
                 chat.goal.as_mut().unwrap().resume();
-                let route = self.resolve_route(None);
+                let route = self.resolve_route();
                 if op == "verify" {
                     self.goal_pass(id, route, Pass::Manual, cx);
                 } else if planning {
@@ -273,6 +290,28 @@ impl UtterApp {
         }
         chat.updated_at = chrono::Utc::now().timestamp_millis();
         chat.invalidate_prediction();
+        let (pricing, reasoning, efforts) = if model == route.model {
+            (route.pricing, route.reasoning, route.efforts.clone())
+        } else {
+            // A verifier can select a different model, not another endpoint.
+            let current = self.resolve_route();
+            let meta =
+                if current.base_url == route.base_url && current.protocol == route.protocol {
+                    self.models
+                        .iter()
+                        .find(|m| m.id == model)
+                        .map(|m| m.metadata.clone())
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    crate::catalog::lookup(&route.base_url, route.protocol, &model).cloned()
+                });
+            match meta {
+                Some(m) => (m.pricing.unwrap_or_default(), m.reasoning, m.efforts),
+                None => (Default::default(), None, Vec::new()),
+            }
+        };
         let token = self.begin_generation(
             &id,
             AgentPhase::Thinking,
@@ -287,7 +326,11 @@ impl UtterApp {
             protocol: route.protocol,
             chatgpt_auth: route.chatgpt_auth.clone(),
             temperature: 0.0,
-            reasoning_effort: self.effective_reasoning_effort(),
+            reasoning_effort: crate::catalog::effort(
+                reasoning,
+                &efforts,
+                self.effective_reasoning_effort(),
+            ),
             timeout_ms: self.env.request_timeout_ms,
             stream_include_usage: self.env.stream_include_usage,
             tools: None,
@@ -298,7 +341,7 @@ impl UtterApp {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let (size_tx, size_rx) = tokio::sync::oneshot::channel();
         let cancel = token.clone();
-        let client = self.http.clone();
+        let client = self.http_for_url(&route.base_url);
         self.rt.spawn(async move {
             let Ok(packet) =
                 tokio::task::spawn_blocking(move || review::packet(&snapshot, pass)).await
@@ -346,8 +389,7 @@ impl UtterApp {
                     StreamEvent::Quota(q) => {
                         let _ = this.update(cx, |app, _| {
                             if app.is_current(&id, &token) {
-                                app.usage_quota = Some(*q);
-                                app.usage_checked_instant = Some(std::time::Instant::now());
+                                app.record_quota_headers(&route, *q);
                             }
                         });
                     }
@@ -371,6 +413,7 @@ impl UtterApp {
                     usage.as_ref(),
                     input,
                     estimate_tokens(output) as u64,
+                    pricing,
                 );
                 let decision = if done && !error {
                     review::apply(chat, pass, &reply)
@@ -434,8 +477,23 @@ mod tests {
     #[test]
     fn goal_charges_missing_usage() {
         let mut g = Goal::new("x".into(), 0);
-        charge(&mut g, "mini", None, 90, 10);
+        let pricing = crate::catalog::Pricing::new(1.0, 3.0, None, None);
+        charge(&mut g, "custom", None, 90, 10, pricing);
         assert_eq!(g.tokens, 100);
-        assert!(g.cost_usd > 0.0);
+        assert!((g.cost_usd - 0.00012).abs() < 1e-12);
+        assert!(!g.has_unpriced_usage);
+    }
+
+    #[test]
+    fn goal_uses_reported_total_before_estimates() {
+        let mut g = Goal::new("x".into(), 0);
+        let pricing = crate::catalog::Pricing::new(1.0, 3.0, None, None);
+        let usage = Usage {
+            total_tokens: Some(100),
+            ..Default::default()
+        };
+        charge(&mut g, "custom", Some(&usage), 200, 10, pricing);
+        assert_eq!(g.tokens, 100);
+        assert!((g.cost_usd - 0.00012).abs() < 1e-12);
     }
 }

@@ -86,6 +86,12 @@ pub struct SessionUsage {
     pub prediction_requests: usize,
 }
 
+pub(crate) fn prompt_tokens(usage: &Usage) -> Option<u64> {
+    usage
+        .prompt_tokens
+        .or_else(|| usage.total_tokens?.checked_sub(usage.completion_tokens?))
+}
+
 pub(crate) fn reported_tokens(usage: &Usage) -> Option<u64> {
     usage
         .total_tokens
@@ -118,8 +124,9 @@ impl Conversation {
             }
             // Classify each request independently: a provider omitting its cache
             // breakdown must not inflate the uncached count of another request.
-            match (usage.prompt_tokens, usage.cached_tokens) {
-                (Some(input), Some(hit)) if hit <= input => {
+            let writes = usage.cache_write_tokens.unwrap_or_default();
+            match (prompt_tokens(usage), usage.cached_tokens) {
+                (Some(input), Some(hit)) if hit <= input && writes <= input - hit => {
                     totals.cached_input =
                         Some(totals.cached_input.unwrap_or(0).saturating_add(hit));
                     totals.uncached_input = Some(
@@ -245,6 +252,19 @@ mod tests {
         assert_eq!(totals.uncached_input, Some(7));
         assert_eq!(totals.reported_tokens, Some(23));
         assert_eq!(totals.unclassified_input, 0);
+    }
+
+    #[test]
+    fn missing_prompt_uses_total_less_completion_for_cache_split() {
+        let mut chat = chat();
+        let usage = chat.messages[0].usage.as_mut().unwrap();
+        usage.completion_tokens = Some(2);
+        usage.cached_tokens = Some(3);
+        usage.cache_write_tokens = Some(5);
+        let totals = chat.session_usage();
+        assert_eq!(totals.cached_input, Some(3));
+        assert_eq!(totals.uncached_input, Some(5));
+        assert_eq!(totals.reported_tokens, Some(23));
     }
 
     #[test]

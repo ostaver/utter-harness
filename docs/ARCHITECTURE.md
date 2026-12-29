@@ -21,7 +21,7 @@ flowchart LR
 
 ## Follow one message
 
-1. [The composer](../src/ui/app.rs) handles slash commands locally or adds a user message to the selected chat. The first send creates the chat behind a pending tab. Drafts are shared; each chat owns its history.
+1. [The composer](../src/ui/app.rs) handles slash commands locally or adds a user message to the selected chat. The first send creates the chat behind a pending tab. Each tab owns its unsent composer draft, staged attachments and pending skill; each chat owns its history and can be branched from any message.
 2. [Completion](../src/ui/completion.rs) appends a placeholder, pins the conversation snapshot and resolves the provider route. It builds context from history, any summary and eligible attachments, then releases the snapshot before streaming. [Backend details](BACKEND.md).
 3. The client pushes events through a bounded channel. GPUI drains batches, checks the chat ID **and** [generation token](../src/ui/generation.rs), then updates that answer. Changing tabs doesn't redirect deltas. A late event cannot finish a replacement turn.
 4. Only a successfully completed response can start a [tool round](HARNESS.md). The app checks permissions, records results in the originating chat and continues on the same route. Chats can stream concurrently; tool rounds share one lock and approval surface.

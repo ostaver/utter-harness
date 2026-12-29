@@ -1,13 +1,11 @@
 use crate::app_text::Notice;
 use crate::book::{BOOK_SCOUT_SYSTEM_PROMPT, BookScoutResult, parse_book_scout_response};
-use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, refresh_tokens};
 use crate::compaction::{
     COMPACTION_SYSTEM_PROMPT, MAX_COMPACT_INPUT_CHARS, ModelMessage,
     format_transcript_for_compaction, strip_inline_thinking,
 };
 use crate::model_filter::{
-    EffortTier, effective_temperature, fallback_chatgpt_models, fallback_picker_models,
-    is_chat_capable_model, is_subq_savant_model, is_unsupported_effort_value,
+    EffortTier, effective_temperature, is_subq_savant_model, is_unsupported_effort_value,
     is_unsupported_reasoning_param, is_unsupported_temperature_param,
     is_unsupported_web_search_tool_param, mark_model_allowed_efforts,
     mark_model_effort_unsupported, mark_model_without_native_web_search,
@@ -18,6 +16,9 @@ use crate::model_filter::{
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
+use crate::providers::auth::chatgpt::{
+    ChatGptAuth, OAuthEndpoints, apply_codex_headers, refresh_tokens_with_reason,
+};
 use crate::sse::SseParser;
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -29,7 +30,15 @@ use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
+#[path = "providers/protocols/anthropic.rs"]
+mod anthropic;
+#[path = "providers/protocols/chat_completions.rs"]
+mod chat_completions;
+#[path = "providers/protocols/gemini.rs"]
+mod gemini;
 mod prediction;
+#[path = "providers/protocols/responses.rs"]
+mod responses;
 pub(crate) use prediction::{PredictionPrefix, PredictionResult, run_ephemeral_turn};
 
 #[derive(Debug, Clone)]
@@ -139,10 +148,21 @@ pub fn build_http_client() -> reqwest::Client {
         .expect("build HTTP client with redirects disabled")
 }
 
+pub fn build_local_http_client() -> reqwest::Client {
+    http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("build local HTTP client without proxy")
+}
+
 async fn wait_for_cancel(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+fn allows_keyless_chat(base_url: &str, protocol: ApiProtocol) -> bool {
+    protocol == ApiProtocol::ChatCompletions && crate::models::is_loopback_provider(base_url)
 }
 
 pub async fn fetch_models(
@@ -152,116 +172,34 @@ pub async fn fetch_models(
     default_model: &str,
     protocol: ApiProtocol,
 ) -> Vec<ProviderModel> {
-    let fallback = |def: &str| -> Vec<ProviderModel> {
-        let ids = match protocol {
-            ApiProtocol::OpenAiResponses => fallback_chatgpt_models(def),
-            ApiProtocol::ChatCompletions => fallback_picker_models(def),
-        };
-        ids.into_iter()
-            .map(|id| ProviderModel {
-                id,
-                context_window: None,
-            })
-            .collect()
-    };
-    if api_key.trim().is_empty() {
-        return fallback(default_model);
+    let fallback = || crate::catalog::fallback(base_url, protocol, default_model);
+    let key = api_key.trim();
+    if key.is_empty() && !allows_keyless_chat(base_url, protocol) {
+        return fallback();
     }
 
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let resp = client
-        .get(&url)
-        .bearer_auth(api_key.trim())
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await;
+    let mut url = format!("{}/models", base_url.trim_end_matches('/'));
+    if crate::providers::auth::chatgpt::is_codex_base(base_url) {
+        url.push_str("?client_version=");
+        url.push_str(crate::providers::auth::chatgpt::CODEX_CLIENT_VERSION);
+    }
+    let request = crate::providers::auth::api_key::authorize(client.get(&url), protocol, key);
+    let request = apply_codex_headers(request, base_url, key, None);
+    let resp = request.timeout(Duration::from_secs(10)).send().await;
 
-    let mut all_chat = Vec::new();
-    let mut all_chat_seen = HashSet::new();
     if let Ok(r) = resp
         && r.status().is_success()
         && let Ok(body) = read_body_capped(r).await
         && let Ok(val) = serde_json::from_slice::<Value>(&body)
+        && (val["models"].is_array() || val["data"].is_array())
     {
-        if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
-            // Sign in with ChatGPT returns `{ "models": [{ "slug", "visibility": "list", ... }] }`.
-            let mut listed = Vec::new();
-            let mut any_models = Vec::new();
-            let mut listed_seen = HashSet::new();
-            let mut any_seen = HashSet::new();
-            for entry in arr {
-                let Some(id) = entry
-                    .get("slug")
-                    .or_else(|| entry.get("id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                if !is_chat_capable_model(id) {
-                    continue;
-                }
-                let ctx = entry
-                    .get("context_window")
-                    .or_else(|| entry.get("max_context_length"))
-                    .or_else(|| entry.get("context_length"))
-                    .and_then(|v| v.as_u64());
-                let pm = ProviderModel {
-                    id: id.to_string(),
-                    context_window: ctx,
-                };
-                if entry.get("visibility").and_then(|v| v.as_str()) == Some("list")
-                    && listed_seen.insert(id.to_string())
-                {
-                    listed.push(pm.clone());
-                }
-                if any_seen.insert(id.to_string()) {
-                    any_models.push(pm);
-                }
-            }
-            all_chat = if !listed.is_empty() {
-                listed
-            } else {
-                any_models
-            };
-        } else if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-            for entry in arr {
-                let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let ctx = entry
-                    .get("max_context_length")
-                    .or_else(|| entry.get("context_length"))
-                    .or_else(|| entry.get("context_window"))
-                    .and_then(|v| v.as_u64());
-                let pm = ProviderModel {
-                    id: id.to_string(),
-                    context_window: ctx,
-                };
-                if is_chat_capable_model(id) && all_chat_seen.insert(id.to_string()) {
-                    all_chat.push(pm);
-                }
-            }
-        }
+        return crate::catalog::discovered(base_url, protocol, &val);
     }
+    fallback()
+}
 
-    let mut out = all_chat;
-
-    if out.is_empty() {
-        return fallback(default_model);
-    }
-
-    if !default_model.trim().is_empty() && !out.iter().any(|m| m.id == default_model) {
-        out.insert(
-            0,
-            ProviderModel {
-                id: default_model.to_string(),
-                context_window: None,
-            },
-        );
-    }
-    out
+fn reported_cost(val: &Value) -> Option<f64> {
+    crate::catalog::dollars(&val["cost_usd"]).or_else(|| crate::catalog::dollars(&val["cost"]))
 }
 
 fn parse_responses_usage(val: &Value) -> Option<Usage> {
@@ -271,7 +209,9 @@ fn parse_responses_usage(val: &Value) -> Option<Usage> {
     let completion_tokens = obj.get("output_tokens").and_then(|v| v.as_u64());
     let total_tokens = obj.get("total_tokens").and_then(|v| v.as_u64());
     let reasoning_tokens = val["output_tokens_details"]["reasoning_tokens"].as_u64();
-    if prompt_tokens.is_none()
+    let reported_cost_usd = reported_cost(val);
+    if reported_cost_usd.is_none()
+        && prompt_tokens.is_none()
         && cached_tokens.is_none()
         && completion_tokens.is_none()
         && total_tokens.is_none()
@@ -280,6 +220,12 @@ fn parse_responses_usage(val: &Value) -> Option<Usage> {
         return None;
     }
     Some(Usage {
+        reported_cost_usd,
+        pricing: None,
+        cache_write_tokens: val["prompt_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| val["input_tokens_details"]["cache_write_tokens"].as_u64())
+            .or_else(|| val["cache_creation_input_tokens"].as_u64()),
         prompt_tokens,
         cached_tokens,
         completion_tokens,
@@ -306,7 +252,9 @@ fn parse_usage(val: &Value) -> Option<Usage> {
         .get("completion_tokens_details")
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(|v| v.as_u64());
-    if prompt_tokens.is_none()
+    let reported_cost_usd = reported_cost(val);
+    if reported_cost_usd.is_none()
+        && prompt_tokens.is_none()
         && cached_tokens.is_none()
         && completion_tokens.is_none()
         && total_tokens.is_none()
@@ -315,6 +263,12 @@ fn parse_usage(val: &Value) -> Option<Usage> {
         return None;
     }
     Some(Usage {
+        reported_cost_usd,
+        pricing: None,
+        cache_write_tokens: val["prompt_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| val["input_tokens_details"]["cache_write_tokens"].as_u64())
+            .or_else(|| val["cache_creation_input_tokens"].as_u64()),
         prompt_tokens,
         cached_tokens,
         completion_tokens,
@@ -359,16 +313,19 @@ fn extract_delta_parts(content: &Value) -> (String, String) {
 
 async fn send_completion_bytes(
     client: &reqwest::Client,
+    base_url: &str,
     url: &str,
     api_key: &str,
+    model: &str,
     body: Vec<u8>,
     timeout_ms: Option<u64>,
 ) -> reqwest::Result<reqwest::Response> {
-    let mut req = client
+    let req = client
         .post(url)
         .bearer_auth(api_key.trim())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
+    let mut req = apply_codex_headers(req, base_url, api_key, Some(model));
     if let Some(ms) = timeout_ms {
         req = req.timeout(Duration::from_millis(ms));
     }
@@ -727,6 +684,7 @@ fn current_payload_effort(payload: &Value, protocol: ApiProtocol) -> Option<Stri
             .and_then(|r| r.get("effort"))
             .and_then(Value::as_str)
             .map(str::to_owned),
+        ApiProtocol::Anthropic | ApiProtocol::Gemini => None,
     }
 }
 
@@ -757,14 +715,11 @@ fn set_payload_effort(payload: &mut Value, protocol: ApiProtocol, effort: Option
                 }
             }
         },
+        ApiProtocol::Anthropic | ApiProtocol::Gemini => {}
     }
 }
 
-fn chatgpt_plan_error_notice(
-    status: Option<u16>,
-    val: Option<&Value>,
-    raw: &str,
-) -> Option<Notice> {
+fn chatgpt_plan_error_notice(val: Option<&Value>, raw: &str) -> Option<Notice> {
     let code = val
         .and_then(|v| {
             v.get("error")
@@ -778,13 +733,19 @@ fn chatgpt_plan_error_notice(
                 .and_then(Value::as_str)
         })
         .unwrap_or("");
-    if code == "subscription_sharing_usage_limit_exceeded"
-        || (status == Some(429) && raw.contains("subscription_sharing_usage_limit_exceeded"))
+    if matches!(
+        code,
+        "subscription_sharing_usage_limit_exceeded" | "usage_limit_reached"
+    ) || raw.contains("subscription_sharing_usage_limit_exceeded")
+        || raw.contains("usage_limit_reached")
     {
         return Some(Notice::ChatGptPlanLimit);
     }
-    if code == "subscription_sharing_user_not_eligible"
-        || (status == Some(403) && raw.contains("subscription_sharing_user_not_eligible"))
+    if matches!(
+        code,
+        "subscription_sharing_user_not_eligible" | "usage_not_included"
+    ) || raw.contains("subscription_sharing_user_not_eligible")
+        || raw.contains("usage_not_included")
     {
         return Some(Notice::ChatGptNotEligible);
     }
@@ -792,7 +753,11 @@ fn chatgpt_plan_error_notice(
 }
 
 pub(crate) fn extract_error_message(val: &Value) -> Option<&str> {
-    let err = val.get("error")?;
+    let err = val.get("error").or_else(|| {
+        val.as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("error"))
+    })?;
     // Gateways echo error-shaped fields on healthy chunks. Only a non-empty
     // string, or an object with a non-empty `message` string, is fatal.
     err.as_str()
@@ -859,6 +824,8 @@ struct Completion<'a> {
     tools: HashMap<u16, ToolCallAccumulator>,
     responses_slots: HashMap<String, u16>,
     next_responses_slot: u16,
+    anthropic: anthropic::State,
+    gemini: gemini::State,
     web_citations: Vec<(String, String)>,
     streamed_text: String,
 }
@@ -976,7 +943,7 @@ impl Completion<'_> {
     }
 
     async fn receive_responses(&mut self, val: &Value, streaming: bool) -> Result<(), StreamEvent> {
-        if let Some(notice) = chatgpt_plan_error_notice(None, Some(val), "") {
+        if let Some(notice) = chatgpt_plan_error_notice(Some(val), "") {
             return Err(self.failure(notice));
         }
         if !streaming {
@@ -1304,6 +1271,25 @@ impl Completion<'_> {
         StreamEvent::Incomplete(Notice::StreamUnfinishedTools)
     }
 
+    async fn receive_protocol(&mut self, val: &Value, streaming: bool) -> Result<(), StreamEvent> {
+        match self.protocol {
+            ApiProtocol::ChatCompletions => self.receive(val, streaming).await,
+            ApiProtocol::OpenAiResponses => self.receive_responses(val, streaming).await,
+            ApiProtocol::Anthropic => {
+                for chunk in anthropic::ingest(&mut self.anthropic, val, streaming)? {
+                    self.receive(&chunk, streaming).await?;
+                }
+                Ok(())
+            }
+            ApiProtocol::Gemini => {
+                for chunk in gemini::ingest(&mut self.gemini, val, streaming)? {
+                    self.receive(&chunk, streaming).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn malformed(&self) -> StreamEvent {
         StreamEvent::Incomplete(Notice::StreamMalformed)
     }
@@ -1488,10 +1474,7 @@ impl Completion<'_> {
                     return self.validate_finish(true);
                 }
                 let val = serde_json::from_str(&data).map_err(|_| self.malformed())?;
-                match self.protocol {
-                    ApiProtocol::ChatCompletions => self.receive(&val, true).await?,
-                    ApiProtocol::OpenAiResponses => self.receive_responses(&val, true).await?,
-                }
+                self.receive_protocol(&val, true).await?;
             }
             if chunk.is_none() {
                 // Some providers close after a finish reason, without [DONE].
@@ -1513,7 +1496,13 @@ impl Completion<'_> {
             && let Some(auth) = params.chatgpt_auth.as_ref()
             && auth.needs_refresh(chrono::Utc::now().timestamp())
             && auth.can_refresh()
-            && let Ok(refreshed) = refresh_tokens(client, &OAuthEndpoints::default(), auth).await
+            && let Ok(refreshed) = refresh_tokens_with_reason(
+                client,
+                &OAuthEndpoints::default(),
+                auth,
+                "unauthorized_recovery",
+            )
+            .await
         {
             params.api_key = refreshed.access_token.clone();
             params.chatgpt_auth = Some(refreshed.clone());
@@ -1521,87 +1510,43 @@ impl Completion<'_> {
                 .emit(StreamEvent::AuthRefreshed(Box::new(refreshed)))
                 .await;
         }
-        if params.api_key.trim().is_empty() {
+        if params.api_key.trim().is_empty()
+            && !allows_keyless_chat(&params.base_url, params.protocol)
+        {
             return Err(StreamEvent::Error(match params.protocol {
                 ApiProtocol::OpenAiResponses => Notice::ChatGptSignInRequired,
-                ApiProtocol::ChatCompletions => Notice::ProviderKeyMissing,
+                ApiProtocol::ChatCompletions | ApiProtocol::Anthropic | ApiProtocol::Gemini => {
+                    Notice::ProviderKeyMissing
+                }
             }));
         }
 
         let (url, mut payload, tools_offered) = match params.protocol {
-            ApiProtocol::ChatCompletions => {
-                let url = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
-                let mut payload = json!({
-                    "model": params.model,
-                    "stream": true,
-                    "temperature": effective_temperature(&params.model, params.temperature),
-                });
-                payload["messages"] = build_api_messages(&params.system_prompt, &params.messages);
-                drop(params.messages);
-                if let Some(effort) = resolve_effort_for_model(
-                    &params.base_url,
-                    &params.model,
-                    &params.reasoning_effort,
-                    false,
-                ) {
-                    payload["reasoning_effort"] = Value::String(effort.to_string());
-                }
-                if params.stream_include_usage
-                    && supports_stream_options(&params.base_url, &params.model)
-                {
-                    payload["stream_options"] = json!({ "include_usage": true });
-                }
-                let tools = params.tools.filter(|t| !t.is_empty());
-                let tools_offered = tools.is_some();
-                if let Some(tools) = tools {
-                    payload["tools"] = Value::Array(tools);
-                    payload["tool_choice"] =
-                        Value::String(params.tool_choice.unwrap_or_else(|| "auto".into()));
-                }
-                (url, payload, tools_offered)
+            ApiProtocol::Anthropic => {
+                let (url, payload) = anthropic::request(&params)?;
+                (
+                    url,
+                    payload,
+                    params.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
+                )
             }
-            ApiProtocol::OpenAiResponses => {
-                let url = format!("{}/responses", params.base_url.trim_end_matches('/'));
-                let mut payload = json!({
-                    "model": params.model,
-                    "stream": true,
-                    "store": false,
-                });
-                if !params.system_prompt.trim().is_empty() {
-                    payload["instructions"] = Value::String(params.system_prompt);
-                }
-                payload["input"] = build_responses_input(&params.messages);
-                drop(params.messages);
-                if let Some(effort) = resolve_effort_for_model(
-                    &params.base_url,
-                    &params.model,
-                    &params.reasoning_effort,
-                    true,
-                ) {
-                    payload["reasoning"] = json!({
-                        "effort": effort,
-                        "summary": "auto",
-                    });
-                } else if supports_temperature(&params.base_url, &params.model) {
-                    payload["temperature"] =
-                        json!(effective_temperature(&params.model, params.temperature));
-                }
-                let tools = params.tools.filter(|t| !t.is_empty());
-                let tools_offered = tools.is_some();
-                if let Some(tools) = tools {
-                    let mut converted = convert_tools_for_responses(tools);
-                    if !supports_native_web_search(&params.base_url, &params.model) {
-                        replace_native_web_search_with_local(&mut converted);
-                    }
-                    payload["tools"] = Value::Array(converted);
-                    payload["tool_choice"] =
-                        Value::String(params.tool_choice.unwrap_or_else(|| "auto".into()));
-                }
-                (url, payload, tools_offered)
+            ApiProtocol::Gemini => {
+                let (url, payload) = gemini::request(&params)?;
+                (
+                    url,
+                    payload,
+                    params.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
+                )
             }
+            ApiProtocol::ChatCompletions => chat_completions::request(&mut params),
+            ApiProtocol::OpenAiResponses => responses::request(&mut params),
         };
+        drop(params.messages);
         let cache_key = snapshot.as_ref().map(|(key, _)| key.as_str());
-        if let Some(key) = cache_key
+        if matches!(
+            params.protocol,
+            ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
+        ) && let Some(key) = cache_key
             && supports_prompt_cache_key(&params.base_url, &params.model)
         {
             payload["prompt_cache_key"] = Value::String(key.into());
@@ -1610,22 +1555,30 @@ impl Completion<'_> {
         let mut transient_retries = 0u8;
         let mut auth_retried = false;
         let resp = loop {
-            let resp = post_chat(
+            let resp = post_for(
                 client,
                 &url,
+                params.protocol,
                 &params.api_key,
+                Some(&params.model),
                 &payload,
                 cache_key.map(|key| (key, key)),
             )
             .await?;
-            let quota_label = if params.protocol == ApiProtocol::OpenAiResponses {
-                "OpenAI Codex".to_string()
-            } else {
-                reqwest::Url::parse(&params.base_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_owned))
-                    .unwrap_or_else(|| "Provider".to_string())
-            };
+            let quota_label =
+                crate::providers::registry::for_route(&params.base_url, params.protocol)
+                    .or_else(|| crate::providers::registry::resolve(&params.base_url))
+                    .map(|p| p.label.to_string())
+                    .unwrap_or_else(|| {
+                        if params.protocol == ApiProtocol::OpenAiResponses {
+                            "OpenAI Codex".to_string()
+                        } else {
+                            reqwest::Url::parse(&params.base_url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_owned))
+                                .unwrap_or_else(|| "Provider".to_string())
+                        }
+                    });
             if let Some(quota) = crate::usage::parse_rate_limit_headers(
                 resp.headers(),
                 &quota_label,
@@ -1655,8 +1608,13 @@ impl Completion<'_> {
                 && auth.can_refresh()
             {
                 auth_retried = true;
-                if let Ok(refreshed) =
-                    refresh_tokens(client, &OAuthEndpoints::default(), auth).await
+                if let Ok(refreshed) = refresh_tokens_with_reason(
+                    client,
+                    &OAuthEndpoints::default(),
+                    auth,
+                    "unauthorized_recovery",
+                )
+                .await
                 {
                     params.api_key = refreshed.access_token.clone();
                     params.chatgpt_auth = Some(refreshed.clone());
@@ -1667,8 +1625,7 @@ impl Completion<'_> {
                 }
             }
             if params.protocol == ApiProtocol::OpenAiResponses
-                && let Some(notice) =
-                    chatgpt_plan_error_notice(Some(status), parsed_err.as_ref(), &raw_detail)
+                && let Some(notice) = chatgpt_plan_error_notice(parsed_err.as_ref(), &raw_detail)
             {
                 return Err(StreamEvent::Error(notice));
             }
@@ -1691,12 +1648,80 @@ impl Completion<'_> {
                 continue;
             }
             if matches!(status, 400 | 422)
-                && payload.get("temperature").is_some()
-                && is_unsupported_temperature_param(status, &raw_detail)
+                && payload.get("thinking").is_some()
+                && raw_detail.to_ascii_lowercase().contains("thinking")
             {
-                mark_model_without_temperature(&params.base_url, &params.model);
-                payload.as_object_mut().unwrap().remove("temperature");
+                let lower = raw_detail.to_ascii_lowercase();
+                let turn_specific = lower.contains("redacted_thinking")
+                    || lower.contains("tool_use")
+                    || lower.contains("tool_choice")
+                    || lower.contains("budget_tokens")
+                    || lower.contains("max_tokens")
+                    || lower.contains("expected");
+                if !turn_specific {
+                    mark_model_without_reasoning(&params.base_url, &params.model);
+                }
+                let obj = payload.as_object_mut().unwrap();
+                obj.remove("thinking");
+                let cap = anthropic::default_max_tokens(&params.base_url, &params.model);
+                if obj
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > u64::from(cap))
+                {
+                    obj.insert("max_tokens".into(), json!(cap));
+                }
                 continue;
+            }
+            if matches!(status, 400 | 422)
+                && payload["generationConfig"].get("thinkingConfig").is_some()
+                && {
+                    let lower = raw_detail.to_ascii_lowercase();
+                    lower.contains("thinking")
+                        || lower.contains("includethoughts")
+                        || lower.contains("include_thoughts")
+                }
+            {
+                let lower = raw_detail.to_ascii_lowercase();
+                if (lower.contains("includethoughts") || lower.contains("include_thoughts"))
+                    && payload["generationConfig"]["thinkingConfig"]
+                        .get("includeThoughts")
+                        .is_some()
+                {
+                    payload["generationConfig"]["thinkingConfig"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("includeThoughts");
+                } else {
+                    mark_model_without_reasoning(
+                        &params.base_url,
+                        params.model.trim().trim_start_matches("models/"),
+                    );
+                    payload["generationConfig"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("thinkingConfig");
+                }
+                continue;
+            }
+            if matches!(status, 400 | 422) && is_unsupported_temperature_param(status, &raw_detail)
+            {
+                if payload.get("temperature").is_some() {
+                    mark_model_without_temperature(&params.base_url, &params.model);
+                    payload.as_object_mut().unwrap().remove("temperature");
+                    continue;
+                }
+                if payload["generationConfig"].get("temperature").is_some() {
+                    mark_model_without_temperature(
+                        &params.base_url,
+                        params.model.trim().trim_start_matches("models/"),
+                    );
+                    payload["generationConfig"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("temperature");
+                    continue;
+                }
             }
             if params.protocol == ApiProtocol::OpenAiResponses
                 && is_unsupported_web_search_tool_param(status, &raw_detail)
@@ -1767,10 +1792,12 @@ impl Completion<'_> {
                     .map(|s| s.min(5) * 1000)
                     .unwrap_or(500 * u64::from(transient_retries));
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                match post_chat(
+                match post_for(
                     client,
                     &url,
+                    params.protocol,
                     &params.api_key,
+                    Some(&params.model),
                     &payload,
                     cache_key.map(|key| (key, key)),
                 )
@@ -1831,10 +1858,7 @@ impl Completion<'_> {
                 .map_err(|e| self.body_error(e))?;
             let val = serde_json::from_slice(&body)
                 .map_err(|_| StreamEvent::Error(Notice::StreamMalformed))?;
-            match self.protocol {
-                ApiProtocol::ChatCompletions => self.receive(&val, false).await?,
-                ApiProtocol::OpenAiResponses => self.receive_responses(&val, false).await?,
-            }
+            self.receive_protocol(&val, false).await?;
             self.validate_finish(false)
         } else {
             self.read_stream(resp).await
@@ -1848,6 +1872,7 @@ impl Completion<'_> {
         snapshot: Option<Snapshot>,
     ) -> Result<(), StreamEvent> {
         if params.api_key.trim().is_empty()
+            && !allows_keyless_chat(&params.base_url, params.protocol)
             && !params
                 .chatgpt_auth
                 .as_ref()
@@ -1855,8 +1880,14 @@ impl Completion<'_> {
         {
             return Err(StreamEvent::Error(match params.protocol {
                 ApiProtocol::OpenAiResponses => Notice::ChatGptSignInRequired,
-                ApiProtocol::ChatCompletions => Notice::ProviderKeyMissing,
+                ApiProtocol::ChatCompletions | ApiProtocol::Anthropic | ApiProtocol::Gemini => {
+                    Notice::ProviderKeyMissing
+                }
             }));
+        }
+
+        if params.model.trim().is_empty() {
+            return Err(StreamEvent::Error(Notice::ProviderModelMissing));
         }
 
         // Start the generation deadline once, not again on each retry, read, or
@@ -1871,10 +1902,12 @@ impl Completion<'_> {
     }
 }
 
-async fn post_chat(
+async fn post_for(
     client: &reqwest::Client,
     url: &str,
+    protocol: ApiProtocol,
     api_key: &str,
+    model: Option<&str>,
     payload: &Value,
     routing: Option<(&str, &str)>,
 ) -> Result<reqwest::Response, StreamEvent> {
@@ -1883,15 +1916,24 @@ async fn post_chat(
     if body.len() > MAX_REQUEST_BODY_BYTES {
         return Err(StreamEvent::Error(Notice::RequestTooLarge));
     }
-    let mut req = client
+    let request = client
         .post(url)
-        .bearer_auth(api_key.trim())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
+    let mut req = crate::providers::auth::api_key::authorize(request, protocol, api_key);
+    if let Some(model) = model {
+        let base_url = url.strip_suffix("/responses").unwrap_or(url);
+        req = apply_codex_headers(req, base_url, api_key, Some(model));
+    }
     if let Some((key, session)) = routing {
-        req = req
-            .header("X-Prompt-Cache-Key", key)
-            .header("X-Session-Id", session);
+        if matches!(
+            protocol,
+            ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
+        ) {
+            req = req
+                .header("X-Prompt-Cache-Key", key)
+                .header("X-Session-Id", session);
+        }
         // Re-poll cancellation after serializing a potentially large prefix
         // and before initiating a billed request.
         tokio::task::yield_now().await;
@@ -1945,6 +1987,8 @@ async fn stream(
         tools: HashMap::new(),
         responses_slots: HashMap::new(),
         next_responses_slot: 0,
+        anthropic: Default::default(),
+        gemini: Default::default(),
         web_citations: Vec::new(),
         streamed_text: String::new(),
     };
@@ -2010,8 +2054,16 @@ async fn collect_responses_oneshot(
         if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
             bail!("Request exceeded the 48 MiB safety limit.");
         }
-        let resp =
-            send_completion_bytes(client, &url, api_key, body_bytes, Some(timeout_ms)).await?;
+        let resp = send_completion_bytes(
+            client,
+            base_url,
+            &url,
+            api_key,
+            model,
+            body_bytes,
+            Some(timeout_ms),
+        )
+        .await?;
         if resp.status().is_success() {
             break resp;
         }
@@ -2058,6 +2110,8 @@ async fn collect_responses_oneshot(
         tools: HashMap::new(),
         responses_slots: HashMap::new(),
         next_responses_slot: 0,
+        anthropic: Default::default(),
+        gemini: Default::default(),
         web_citations: Vec::new(),
         streamed_text: String::new(),
     };
@@ -2069,6 +2123,181 @@ async fn collect_responses_oneshot(
         bail!("Provider did not confirm a complete response.");
     }
     Ok((result.reply, result.usage))
+}
+
+async fn collect_protocol_oneshot(
+    client: &reqwest::Client,
+    params: ChatRequestParams,
+) -> Result<(String, Option<Usage>)> {
+    let protocol = params.protocol;
+    let base_url = params.base_url.clone();
+    let api_key = params.api_key.clone();
+    let model = params.model.clone();
+    let timeout_ms = params.timeout_ms;
+    let (url, mut payload) = match protocol {
+        ApiProtocol::Anthropic => anthropic::request(&params),
+        ApiProtocol::Gemini => gemini::request(&params),
+        _ => unreachable!("collect_protocol_oneshot is only for Anthropic and Gemini"),
+    }
+    .map_err(|_| anyhow::anyhow!("Failed to build provider request."))?;
+
+    tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+        let resp = loop {
+            let resp = post_for(
+                client,
+                &url,
+                protocol,
+                &api_key,
+                Some(&model),
+                &payload,
+                None,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not reach the provider."))?;
+            if resp.status().is_success() {
+                break resp;
+            }
+            let status = resp.status().as_u16();
+            let detail = error_detail(resp).await;
+            if matches!(status, 400 | 422)
+                && payload.get("thinking").is_some()
+                && detail.to_ascii_lowercase().contains("thinking")
+            {
+                let lower = detail.to_ascii_lowercase();
+                let turn_specific = lower.contains("redacted_thinking")
+                    || lower.contains("tool_use")
+                    || lower.contains("tool_choice")
+                    || lower.contains("budget_tokens")
+                    || lower.contains("max_tokens")
+                    || lower.contains("expected");
+                if !turn_specific {
+                    mark_model_without_reasoning(&base_url, &model);
+                }
+                let obj = payload.as_object_mut().unwrap();
+                obj.remove("thinking");
+                let cap = anthropic::default_max_tokens(&base_url, &model);
+                if obj
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > u64::from(cap))
+                {
+                    obj.insert("max_tokens".into(), json!(cap));
+                }
+                continue;
+            }
+            if matches!(status, 400 | 422)
+                && payload["generationConfig"].get("thinkingConfig").is_some()
+                && {
+                    let lower = detail.to_ascii_lowercase();
+                    lower.contains("thinking")
+                        || lower.contains("includethoughts")
+                        || lower.contains("include_thoughts")
+                }
+            {
+                let lower = detail.to_ascii_lowercase();
+                if (lower.contains("includethoughts") || lower.contains("include_thoughts"))
+                    && payload["generationConfig"]["thinkingConfig"]
+                        .get("includeThoughts")
+                        .is_some()
+                {
+                    payload["generationConfig"]["thinkingConfig"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("includeThoughts");
+                } else {
+                    mark_model_without_reasoning(
+                        &base_url,
+                        model.trim().trim_start_matches("models/"),
+                    );
+                    payload["generationConfig"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("thinkingConfig");
+                }
+                continue;
+            }
+            if matches!(status, 400 | 422) && is_unsupported_temperature_param(status, &detail) {
+                if payload.get("temperature").is_some() {
+                    mark_model_without_temperature(&base_url, &model);
+                    payload.as_object_mut().unwrap().remove("temperature");
+                    continue;
+                }
+                if payload["generationConfig"].get("temperature").is_some() {
+                    mark_model_without_temperature(
+                        &base_url,
+                        model.trim().trim_start_matches("models/"),
+                    );
+                    payload["generationConfig"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("temperature");
+                    continue;
+                }
+            }
+            bail!(
+                "Provider error ({status}): {}",
+                detail.chars().take(300).collect::<String>()
+            );
+        };
+        let mut result = PredictionResult::default();
+        let start = tokio::time::Instant::now();
+        let mut completion = Completion {
+            output: Output::Prediction(&mut result, start),
+            protocol,
+            drop_reasoning: true,
+            has_output: false,
+            finish: None,
+            last_model: None,
+            tools: HashMap::new(),
+            responses_slots: HashMap::new(),
+            next_responses_slot: 0,
+            anthropic: Default::default(),
+            gemini: Default::default(),
+            web_citations: Vec::new(),
+            streamed_text: String::new(),
+        };
+        completion
+            .read_response(resp)
+            .await
+            .map_err(|_| anyhow::anyhow!("Provider did not confirm a complete response."))?;
+        if completion.finish != Some(Finish::Stop) {
+            bail!("Provider did not confirm a complete response.");
+        }
+        Ok((result.reply, result.usage))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Request timed out."))?
+}
+
+fn oneshot_params(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    protocol: ApiProtocol,
+    instructions: &str,
+    user_content: String,
+) -> ChatRequestParams {
+    ChatRequestParams {
+        api_key: api_key.to_string(),
+        base_url: base_url.to_string(),
+        model: model.to_string(),
+        messages: vec![ModelMessage {
+            role: Role::User,
+            content: user_content,
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+        }],
+        system_prompt: instructions.to_string(),
+        temperature: 0.2,
+        reasoning_effort: "low".to_string(),
+        stream_include_usage: true,
+        timeout_ms: 90_000,
+        tools: None,
+        tool_choice: None,
+        protocol,
+        chatgpt_auth: None,
+    }
 }
 
 pub async fn run_compaction(
@@ -2084,17 +2313,39 @@ pub async fn run_compaction(
         bail!("Provider API key is not configured.");
     }
     let transcript = format_transcript_for_compaction(messages, focus, MAX_COMPACT_INPUT_CHARS);
-    if protocol == ApiProtocol::OpenAiResponses {
-        let (raw, usage) = collect_responses_oneshot(
-            client,
-            base_url,
-            api_key,
-            model,
-            COMPACTION_SYSTEM_PROMPT,
-            &transcript,
-            90_000,
-        )
-        .await?;
+    if matches!(
+        protocol,
+        ApiProtocol::OpenAiResponses | ApiProtocol::Anthropic | ApiProtocol::Gemini
+    ) {
+        let (raw, usage) = match protocol {
+            ApiProtocol::OpenAiResponses => {
+                collect_responses_oneshot(
+                    client,
+                    base_url,
+                    api_key,
+                    model,
+                    COMPACTION_SYSTEM_PROMPT,
+                    &transcript,
+                    90_000,
+                )
+                .await?
+            }
+            ApiProtocol::Anthropic | ApiProtocol::Gemini => {
+                collect_protocol_oneshot(
+                    client,
+                    oneshot_params(
+                        base_url,
+                        api_key,
+                        model,
+                        protocol,
+                        COMPACTION_SYSTEM_PROMPT,
+                        transcript,
+                    ),
+                )
+                .await?
+            }
+            ApiProtocol::ChatCompletions => unreachable!(),
+        };
         let summary = strip_inline_thinking(&raw);
         if summary.is_empty() {
             bail!("Compaction returned an empty summary.");
@@ -2131,7 +2382,16 @@ pub async fn run_compaction(
         if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
             bail!("Request exceeded the 48 MiB safety limit.");
         }
-        let resp = send_completion_bytes(client, &url, api_key, body_bytes, Some(90_000)).await?;
+        let resp = send_completion_bytes(
+            client,
+            base_url,
+            &url,
+            api_key,
+            model,
+            body_bytes,
+            Some(90_000),
+        )
+        .await?;
         if resp.status().is_success() {
             break resp;
         }
@@ -2224,18 +2484,39 @@ pub async fn run_book_scout(
         return parse_book_scout_response("");
     }
     let user_msg = format!("Chapter Map:\n{chapter_map}\n\nReader Question:\n{query}");
-    if protocol == ApiProtocol::OpenAiResponses {
-        let Ok((raw, _)) = collect_responses_oneshot(
-            client,
-            base_url,
-            api_key,
-            model,
-            BOOK_SCOUT_SYSTEM_PROMPT,
-            &user_msg,
-            15_000,
-        )
-        .await
-        else {
+    if matches!(
+        protocol,
+        ApiProtocol::OpenAiResponses | ApiProtocol::Anthropic | ApiProtocol::Gemini
+    ) {
+        let res = match protocol {
+            ApiProtocol::OpenAiResponses => {
+                collect_responses_oneshot(
+                    client,
+                    base_url,
+                    api_key,
+                    model,
+                    BOOK_SCOUT_SYSTEM_PROMPT,
+                    &user_msg,
+                    15_000,
+                )
+                .await
+            }
+            ApiProtocol::Anthropic | ApiProtocol::Gemini => {
+                let mut params = oneshot_params(
+                    base_url,
+                    api_key,
+                    model,
+                    protocol,
+                    BOOK_SCOUT_SYSTEM_PROMPT,
+                    user_msg,
+                );
+                params.temperature = 0.0;
+                params.timeout_ms = 15_000;
+                collect_protocol_oneshot(client, params).await
+            }
+            ApiProtocol::ChatCompletions => unreachable!(),
+        };
+        let Ok((raw, _)) = res else {
             return parse_book_scout_response("");
         };
         let clean = strip_inline_thinking(&raw);
@@ -2272,7 +2553,16 @@ pub async fn run_book_scout(
         if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
             return parse_book_scout_response("");
         }
-        let Ok(resp) = send_completion_bytes(client, &url, api_key, body_bytes, Some(15_000)).await
+        let Ok(resp) = send_completion_bytes(
+            client,
+            base_url,
+            &url,
+            api_key,
+            model,
+            body_bytes,
+            Some(15_000),
+        )
+        .await
         else {
             return parse_book_scout_response("");
         };
@@ -2361,6 +2651,23 @@ mod responses_api_tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn usage_preserves_reported_cost_and_cache_creation() {
+        for u in [
+            parse_usage(
+                &json!({"cost":"0.003", "prompt_tokens_details":{"cache_write_tokens":40}}),
+            ),
+            parse_responses_usage(
+                &json!({"cost_usd":0.003,"input_tokens_details":{"cache_write_tokens":40}}),
+            ),
+        ] {
+            let usage = u.unwrap();
+            assert_eq!(usage.reported_cost_usd, Some(0.003));
+            assert_eq!(usage.cache_write_tokens, Some(40));
+        }
+        assert!(parse_usage(&json!({"cost":"NaN"})).is_none());
+    }
+
     async fn read_request(listener: &TcpListener) -> (tokio::net::TcpStream, String, Value) {
         let mut stream = BufReader::new(listener.accept().await.unwrap().0);
         let mut headers = String::new();
@@ -2386,6 +2693,87 @@ mod responses_api_tests {
             Value::Null
         };
         (stream.into_inner(), headers, json_val)
+    }
+
+    #[test]
+    fn keyless_chat_requires_a_loopback_chat_completions_endpoint() {
+        for base in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080",
+            "https://[::1]/v1",
+        ] {
+            assert!(allows_keyless_chat(base, ApiProtocol::ChatCompletions));
+            assert!(!allows_keyless_chat(base, ApiProtocol::OpenAiResponses));
+        }
+        for base in [
+            "https://localhost.example.org",
+            "http://localhost@example.org",
+            "http://192.168.1.1",
+            "file:///tmp",
+        ] {
+            assert!(!allows_keyless_chat(base, ApiProtocol::ChatCompletions));
+        }
+    }
+
+    #[tokio::test]
+    async fn keyless_chat_omits_authorization() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, headers, _) = read_request(&listener).await;
+            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        post_for(
+            &client,
+            &url,
+            ApiProtocol::ChatCompletions,
+            "",
+            Some("test-model"),
+            &json!({"stream": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_model_discovery_preserves_auth_and_model_tags() {
+        check_local_discovery("test-key").await;
+        check_local_discovery("").await;
+    }
+
+    async fn check_local_discovery(key: &'static str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, headers, _) = read_request(&listener).await;
+            assert!(headers.starts_with("GET /v1/models "));
+            let headers = headers.to_ascii_lowercase();
+            if key.is_empty() {
+                assert!(!headers.contains("authorization:"));
+            } else {
+                assert!(headers.contains("authorization: bearer test-key"));
+            }
+            let body = r#"{"object":"list","data":[{"id":"qwen3.5:9b","object":"model","owned_by":"library"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let models = fetch_models(&client, &base, key, "", ApiProtocol::ChatCompletions).await;
+        assert_eq!(models[0].id, "qwen3.5:9b");
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -2521,7 +2909,7 @@ mod responses_api_tests {
         let models = fetch_task.await.unwrap();
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].id, "luna-6");
-        assert_eq!(models[0].context_window, Some(272_000));
+        assert_eq!(models[0].metadata.context_window, Some(272_000));
         assert_eq!(models[1].id, "gpt-5");
         assert_eq!(models[2].id, "o4-mini");
 
@@ -2758,5 +3146,1165 @@ mod responses_api_tests {
         drop(sock3);
         while rx2.recv().await.is_some() {}
         task2.await.unwrap();
+    }
+
+    async fn read_http_request(listener: &TcpListener) -> (tokio::net::TcpStream, String, Value) {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let mut headers = String::new();
+        loop {
+            assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            if headers.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        let lower = headers.to_ascii_lowercase();
+        let len = lower
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut body).await.unwrap();
+        }
+        let val = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        (stream.into_inner(), headers, val)
+    }
+
+    #[tokio::test]
+    async fn anthropic_streaming_preserves_usage_handles_zero_arg_tools_and_omits_cache_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        let params = ChatRequestParams {
+            api_key: "sk-ant-test".into(),
+            base_url: base_url.clone(),
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Inspect files".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            system_prompt: "Be helpful".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![
+                json!({"type":"function","function":{"name":"read","description":"Read","parameters":{"type":"object"}}}),
+                json!({"type":"function","function":{"name":"list_dir","description":"List","parameters":{"type":"object"}}}),
+            ]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::Anthropic,
+            chatgpt_auth: None,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (prefix_tx, _prefix_rx) = oneshot::channel();
+        let task = tokio::spawn(stream_parent(
+            client.clone(),
+            params,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            "chat-cache-key".into(),
+            prefix_tx,
+        ));
+
+        let (mut sock, headers, body) = read_http_request(&listener).await;
+        let lower = headers.to_ascii_lowercase();
+        assert!(headers.starts_with("POST /v1/messages "), "{headers}");
+        assert!(lower.contains("x-api-key: sk-ant-test"), "{headers}");
+        assert!(lower.contains("anthropic-version: 2023-06-01"), "{headers}");
+        assert!(!lower.contains("authorization:"), "{headers}");
+        assert!(body.get("prompt_cache_key").is_none(), "{body}");
+        assert!(
+            body["max_tokens"].as_u64().unwrap()
+                > body["thinking"]["budget_tokens"].as_u64().unwrap(),
+            "{body}"
+        );
+
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":2,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"list_dir\",\"input\":{}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        sock.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(sock);
+
+        let mut last_usage = None;
+        let mut tools = Vec::new();
+        let mut thinking = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Usage(u) => last_usage = Some(u),
+                StreamEvent::ToolCall(c) => tools.push(c),
+                StreamEvent::Thinking(t) => thinking.push_str(&t),
+                StreamEvent::Error(e) | StreamEvent::Incomplete(e) => {
+                    panic!("unexpected stream error: {e:?}");
+                }
+                _ => {}
+            }
+        }
+        task.await.unwrap();
+
+        assert_eq!(thinking, "plan");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "read");
+        assert_eq!(tools[0].arguments, "{\"path\":\"a\"}");
+        assert_eq!(tools[1].name, "list_dir");
+        assert_eq!(tools[1].arguments, "{}");
+        let usage = last_usage.expect("usage event");
+        assert_eq!(usage.prompt_tokens, Some(17));
+        assert_eq!(usage.cached_tokens, Some(5));
+        assert_eq!(usage.cache_write_tokens, Some(2));
+        assert_eq!(usage.completion_tokens, Some(7));
+        assert_eq!(usage.total_tokens, Some(24));
+
+        // Verify Anthropic compaction uses /messages and x-api-key.
+        let compact_task = tokio::spawn({
+            let client = client.clone();
+            let base_url = base_url.clone();
+            async move {
+                run_compaction(
+                    &client,
+                    &base_url,
+                    "sk-ant-test",
+                    "claude-sonnet-4-5",
+                    &[ModelMessage {
+                        role: Role::User,
+                        content: "Earlier discussion".into(),
+                        images: Vec::new(),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    }],
+                    None,
+                    ApiProtocol::Anthropic,
+                )
+                .await
+            }
+        });
+        let (mut sock_c, headers_c, _) = read_http_request(&listener).await;
+        assert!(headers_c.starts_with("POST /v1/messages "), "{headers_c}");
+        let body_c = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Compact summary"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":4}}"#;
+        sock_c
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_c}",
+                    body_c.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_c);
+        let (summary, compact_usage) = compact_task.await.unwrap().unwrap();
+        assert_eq!(summary, "Compact summary");
+        assert_eq!(compact_usage.unwrap().prompt_tokens, Some(20));
+
+        // Verify Anthropic fetch_models sends x-api-key and anthropic-version.
+        let models_task = tokio::spawn(async move {
+            fetch_models(
+                &client,
+                &base_url,
+                "sk-ant-test",
+                "claude-sonnet-4-5",
+                ApiProtocol::Anthropic,
+            )
+            .await
+        });
+        let (mut sock_m, headers_m, _) = read_http_request(&listener).await;
+        let lower_m = headers_m.to_ascii_lowercase();
+        assert!(headers_m.starts_with("GET /v1/models "), "{headers_m}");
+        assert!(lower_m.contains("x-api-key: sk-ant-test"), "{headers_m}");
+        assert!(
+            lower_m.contains("anthropic-version: 2023-06-01"),
+            "{headers_m}"
+        );
+        let body_m = r#"{"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5"}]}"#;
+        sock_m
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_m}",
+                    body_m.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_m);
+        let discovered = models_task.await.unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "claude-sonnet-4-5");
+        assert_eq!(
+            discovered[0].metadata.name.as_deref(),
+            Some("Claude Sonnet 4.5")
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_streaming_nonstreaming_parallel_tools_discovery_and_compaction() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1beta", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        let params = ChatRequestParams {
+            api_key: "gm-test-key".into(),
+            base_url: base_url.clone(),
+            model: "gemini-2.5-flash".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Fetch two pages".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            system_prompt: "Research".into(),
+            temperature: 0.7,
+            reasoning_effort: "medium".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "web_fetch",
+                    "description": "Fetch",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": { "url": { "type": "string" } }
+                    }
+                }
+            })]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::Gemini,
+            chatgpt_auth: None,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (prefix_tx, _prefix_rx) = oneshot::channel();
+        let task = tokio::spawn(stream_parent(
+            client.clone(),
+            params,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            "chat-cache-key".into(),
+            prefix_tx,
+        ));
+
+        let (mut sock, headers, body) = read_http_request(&listener).await;
+        let lower = headers.to_ascii_lowercase();
+        assert!(
+            headers
+                .starts_with("POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse "),
+            "{headers}"
+        );
+        assert!(lower.contains("x-goog-api-key: gm-test-key"), "{headers}");
+        assert!(!lower.contains("authorization:"), "{headers}");
+        assert!(body.get("prompt_cache_key").is_none(), "{body}");
+        assert!(
+            body["tools"][0]["functionDeclarations"][0]["parameters"]
+                .get("additionalProperties")
+                .is_none(),
+            "{body}"
+        );
+
+        // Two parallel calls to the SAME tool with Gemini's normal finishReason=STOP.
+        let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"checking\",\"thought\":true},{\"functionCall\":{\"name\":\"web_fetch\",\"args\":{\"url\":\"https://a.example\"}},\"thoughtSignature\":\"sigA\"},{\"functionCall\":{\"name\":\"web_fetch\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":12,\"cachedContentTokenCount\":8,\"thoughtsTokenCount\":5,\"totalTokenCount\":47}}\n\n";
+        sock.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(sock);
+
+        let mut tools = Vec::new();
+        let mut last_usage = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::ToolCall(c) => tools.push(c),
+                StreamEvent::Usage(u) => last_usage = Some(u),
+                StreamEvent::Error(e) | StreamEvent::Incomplete(e) => {
+                    panic!("unexpected gemini stream error: {e:?}");
+                }
+                _ => {}
+            }
+        }
+        task.await.unwrap();
+
+        assert_eq!(tools.len(), 2);
+        assert_ne!(tools[0].id, tools[1].id);
+        assert_eq!(tools[0].arguments, "{\"url\":\"https://a.example\"}");
+        assert_eq!(tools[1].arguments, "{}");
+        let usage = last_usage.expect("usage event");
+        assert_eq!(usage.prompt_tokens, Some(30));
+        assert_eq!(usage.cached_tokens, Some(8));
+        assert_eq!(usage.completion_tokens, Some(17));
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+            Some(5)
+        );
+
+        // Verify non-streaming application/json response with usageMetadata succeeds via run_compaction.
+        let compact_task = tokio::spawn({
+            let client = client.clone();
+            let base_url = base_url.clone();
+            async move {
+                run_compaction(
+                    &client,
+                    &base_url,
+                    "gm-test-key",
+                    "gemini-2.5-flash",
+                    &[ModelMessage {
+                        role: Role::User,
+                        content: "Long thread".into(),
+                        images: Vec::new(),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    }],
+                    None,
+                    ApiProtocol::Gemini,
+                )
+                .await
+            }
+        });
+        let (mut sock_c, headers_c, _) = read_http_request(&listener).await;
+        assert!(
+            headers_c
+                .starts_with("POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse "),
+            "{headers_c}"
+        );
+        let body_c = r#"{"candidates":[{"content":{"parts":[{"text":"Gemini summary"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":3,"cachedContentTokenCount":2}}"#;
+        sock_c
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_c}",
+                    body_c.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_c);
+        let (summary, compact_usage) = compact_task.await.unwrap().unwrap();
+        assert_eq!(summary, "Gemini summary");
+        assert_eq!(compact_usage.unwrap().cached_tokens, Some(2));
+
+        // Verify Gemini fetch_models sends x-goog-api-key and parses displayName + token limits.
+        let models_task = tokio::spawn(async move {
+            fetch_models(
+                &client,
+                &base_url,
+                "gm-test-key",
+                "gemini-2.5-flash",
+                ApiProtocol::Gemini,
+            )
+            .await
+        });
+        let (mut sock_m, headers_m, _) = read_http_request(&listener).await;
+        let lower_m = headers_m.to_ascii_lowercase();
+        assert!(headers_m.starts_with("GET /v1beta/models "), "{headers_m}");
+        assert!(
+            lower_m.contains("x-goog-api-key: gm-test-key"),
+            "{headers_m}"
+        );
+        let body_m = r#"{"models":[
+            {"name":"models/embedding-001","displayName":"Embedding","supportedGenerationMethods":["embedContent"]},
+            {"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash","inputTokenLimit":1048576,"outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]}
+        ]}"#;
+        sock_m
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_m}",
+                    body_m.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_m);
+        let discovered = models_task.await.unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "gemini-2.5-flash");
+        assert_eq!(
+            discovered[0].metadata.name.as_deref(),
+            Some("Gemini 2.5 Flash")
+        );
+        assert_eq!(discovered[0].metadata.context_window, Some(1_048_576));
+        assert_eq!(discovered[0].metadata.max_tokens, Some(65_536));
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_continuation_prediction_book_scout_and_error_handling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        // 1) Multi-round tool continuation omits thinking (no 400), captures
+        // PredictionPrefix, and runs Predictive Typing over /messages.
+        let params = ChatRequestParams {
+            api_key: "sk-ant-loop".into(),
+            base_url: base_url.clone(),
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "Read Cargo.toml".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: "Reading...".into(),
+                    images: Vec::new(),
+                    tool_calls: Some(vec![crate::compaction::ModelToolCall {
+                        id: "toolu_1".into(),
+                        call_type: "function".into(),
+                        function: crate::compaction::ModelToolFunction {
+                            name: "read".into(),
+                            arguments: "{\"path\":\"Cargo.toml\"}".into(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                },
+                ModelMessage {
+                    role: Role::Tool,
+                    content: "[package]\nname = \"utter\"".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: Some("toolu_1".into()),
+                },
+            ],
+            system_prompt: "Helpful".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![
+                json!({"type":"function","function":{"name":"read","description":"Read","parameters":{"type":"object"}}}),
+            ]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::Anthropic,
+            chatgpt_auth: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (prefix_tx, prefix_rx) = oneshot::channel();
+        let task = tokio::spawn(stream_parent(
+            client.clone(),
+            params,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            "ant-chat".into(),
+            prefix_tx,
+        ));
+        let (mut sock, headers, body) = read_http_request(&listener).await;
+        assert!(headers.starts_with("POST /v1/messages "), "{headers}");
+        assert!(body.get("thinking").is_none(), "{body}");
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":12}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Package is utter.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n"
+        );
+        sock.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(sock);
+        let mut reply = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                reply.push_str(&d);
+            }
+        }
+        task.await.unwrap();
+        assert_eq!(reply, "Package is utter.");
+
+        let prefix = prefix_rx.await.expect("prediction prefix");
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let pred_task = tokio::spawn(run_ephemeral_turn(
+            client.clone(),
+            prefix,
+            reply,
+            "Suggest next user message".into(),
+            10_000,
+            cancel_rx,
+        ));
+        let (mut sock_p, headers_p, body_p) = read_http_request(&listener).await;
+        let lower_p = headers_p.to_ascii_lowercase();
+        assert!(headers_p.starts_with("POST /v1/messages "), "{headers_p}");
+        assert!(lower_p.contains("x-api-key: sk-ant-loop"), "{headers_p}");
+        let msgs_p = body_p["messages"].as_array().unwrap();
+        assert_eq!(msgs_p.last().unwrap()["role"], "user");
+        assert_eq!(msgs_p[msgs_p.len() - 2]["role"], "assistant");
+        let pred_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":10}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Run the tests\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n"
+        );
+        sock_p
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{pred_sse}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_p);
+        let pred = pred_task.await.unwrap();
+        assert_eq!(pred.stop_reason, "stop");
+        assert_eq!(pred.reply, "Run the tests");
+        assert_eq!(pred.usage.as_ref().and_then(|u| u.cached_tokens), Some(10));
+
+        // 2) Turn-specific thinking 400 retries with clamped max_tokens and does NOT poison reasoning cache.
+        let model_temp = "claude-retry-guard-test";
+        let params_retry = ChatRequestParams {
+            api_key: "sk-ant-loop".into(),
+            base_url: base_url.clone(),
+            model: model_temp.into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Explain".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            system_prompt: String::new(),
+            temperature: 0.7,
+            reasoning_effort: "xhigh".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::Anthropic,
+            chatgpt_auth: None,
+        };
+        let (tx_r, mut rx_r) = tokio::sync::mpsc::channel(16);
+        let task_r = tokio::spawn(stream_chat(
+            client.clone(),
+            params_retry,
+            Arc::new(AtomicBool::new(false)),
+            tx_r,
+        ));
+        let (mut sock_r1, _, body_r1) = read_http_request(&listener).await;
+        assert!(body_r1.get("thinking").is_some());
+        assert!(body_r1["max_tokens"].as_u64().unwrap() > 8192);
+        let err_r1 = r#"{"error":{"type":"invalid_request_error","message":"thinking.budget_tokens exceeds limit for this turn"}}"#;
+        sock_r1
+            .write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_r1}",
+                    err_r1.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_r1);
+
+        let (mut sock_r2, _, body_r2) = read_http_request(&listener).await;
+        assert!(body_r2.get("thinking").is_none(), "{body_r2}");
+        assert_eq!(body_r2["max_tokens"], 8192);
+        let mid_err_sse = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial\"}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n"
+        );
+        sock_r2
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{mid_err_sse}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_r2);
+        let mut saw_incomplete = false;
+        while let Some(ev) = rx_r.recv().await {
+            if matches!(ev, StreamEvent::Incomplete(Notice::Provider { .. })) {
+                saw_incomplete = true;
+            }
+        }
+        task_r.await.unwrap();
+        assert!(
+            saw_incomplete,
+            "mid-stream error after partial text should emit Incomplete"
+        );
+        assert!(
+            crate::model_filter::supports_reasoning_effort(&base_url, model_temp),
+            "turn-specific thinking error must not poison NO_REASONING_CACHE"
+        );
+
+        // 3) Book Scout works over Anthropic /messages.
+        let scout_task = tokio::spawn({
+            let client = client.clone();
+            let base_url = base_url.clone();
+            async move {
+                run_book_scout(
+                    &client,
+                    &base_url,
+                    "sk-ant-loop",
+                    "claude-sonnet-4-5",
+                    "Ch 1: Intro\nCh 2: Details",
+                    "Find details",
+                    ApiProtocol::Anthropic,
+                )
+                .await
+            }
+        });
+        let (mut sock_s, headers_s, _) = read_http_request(&listener).await;
+        assert!(headers_s.starts_with("POST /v1/messages "), "{headers_s}");
+        let body_s = r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"{\"scope\":\"chapters\",\"chapterIndices\":[2]}"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#;
+        sock_s
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                    body_s.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(sock_s);
+        let scout = scout_task.await.unwrap();
+        assert!(!scout.fallback);
+        assert_eq!(scout.chapter_indices, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn gemini_tool_roundtrip_prediction_book_scout_and_error_fallbacks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1beta", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        // 1) Gemini turn with includeThoughts 400 fallback -> emits clean call_id + signature ->
+        // Round 2 re-emits thoughtSignature on outer Part -> PredictionPrefix runs Predictive Typing.
+        let params1 = ChatRequestParams {
+            api_key: "gm-key".into(),
+            base_url: base_url.clone(),
+            model: "gemini-2.5-pro".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Check status".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            system_prompt: "Agent".into(),
+            temperature: 0.5,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "status",
+                    "description": "Status",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            })]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::Gemini,
+            chatgpt_auth: None,
+        };
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+        let t1 = tokio::spawn(stream_chat(
+            client.clone(),
+            params1,
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        ));
+        let (mut s1a, _, b1a) = read_http_request(&listener).await;
+        assert_eq!(
+            b1a["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+        // Simulate endpoint rejecting only includeThoughts with array-wrapped Gemini error.
+        let err_inc = r#"[{"error":{"code":400,"message":"Unknown name \"includeThoughts\" in thinkingConfig"}}]"#;
+        s1a.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_inc}",
+                err_inc.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1a);
+
+        let (mut s1b, _, b1b) = read_http_request(&listener).await;
+        assert!(
+            b1b["generationConfig"]["thinkingConfig"]
+                .get("includeThoughts")
+                .is_none()
+        );
+        assert_eq!(
+            b1b["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            8192
+        );
+        let sse1 = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"status\",\"args\":{}},\"thoughtSignature\":\"opaque_sig_99\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        s1b.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse1}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1b);
+
+        let mut call = None;
+        while let Some(ev) = rx1.recv().await {
+            if let StreamEvent::ToolCall(c) = ev {
+                call = Some(c);
+            }
+        }
+        t1.await.unwrap();
+        let call = call.expect("gemini tool call");
+        assert!(call.id.starts_with("call_") && call.id.len() <= 40);
+        assert!(
+            call.id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+
+        // Round 2 sends tool result back to Gemini, verifies thoughtSignature is re-attached,
+        // and runs Predictive Typing on the captured PredictionPrefix.
+        let params2 = ChatRequestParams {
+            api_key: "gm-key".into(),
+            base_url: base_url.clone(),
+            model: "gemini-2.5-pro".into(),
+            messages: vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "Check status".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    images: Vec::new(),
+                    tool_calls: Some(vec![crate::compaction::ModelToolCall {
+                        id: call.id.clone(),
+                        call_type: "function".into(),
+                        function: crate::compaction::ModelToolFunction {
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                },
+                ModelMessage {
+                    role: Role::Tool,
+                    content: "clean".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id.clone()),
+                },
+            ],
+            system_prompt: "Agent".into(),
+            temperature: 0.5,
+            reasoning_effort: String::new(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::Gemini,
+            chatgpt_auth: None,
+        };
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        let (prefix_tx, prefix_rx) = oneshot::channel();
+        let t2 = tokio::spawn(stream_parent(
+            client.clone(),
+            params2,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+            "gm-chat".into(),
+            prefix_tx,
+        ));
+        let (mut s2, _, b2) = read_http_request(&listener).await;
+        assert_eq!(
+            b2["contents"][1]["parts"][0]["thoughtSignature"],
+            "opaque_sig_99"
+        );
+        assert_eq!(
+            b2["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "status"
+        );
+        let sse2 = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"All green.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5}}\n\n";
+        s2.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse2}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s2);
+        while rx2.recv().await.is_some() {}
+        t2.await.unwrap();
+
+        let prefix = prefix_rx.await.expect("gemini prediction prefix");
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let pred_task = tokio::spawn(run_ephemeral_turn(
+            client.clone(),
+            prefix,
+            "All green.".into(),
+            "Predict next".into(),
+            10_000,
+            cancel_rx,
+        ));
+        let (mut sp, headers_p, bp) = read_http_request(&listener).await;
+        assert!(
+            headers_p
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: gm-key")
+        );
+        let contents_p = bp["contents"].as_array().unwrap();
+        assert_eq!(contents_p.last().unwrap()["role"], "user");
+        assert_eq!(contents_p[contents_p.len() - 2]["role"], "model");
+        let sse_p = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Deploy now\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        sp.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_p}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(sp);
+        let pred = pred_task.await.unwrap();
+        assert_eq!(pred.stop_reason, "stop");
+        assert_eq!(pred.reply, "Deploy now");
+
+        // 2) Array-wrapped Gemini HTTP 400 surfaces clean error message.
+        let params_err = ChatRequestParams {
+            api_key: "bad-key".into(),
+            base_url: base_url.clone(),
+            model: "gemini-2.5-pro".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Hi".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            system_prompt: String::new(),
+            temperature: 0.5,
+            reasoning_effort: String::new(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::Gemini,
+            chatgpt_auth: None,
+        };
+        let (tx_e, mut rx_e) = tokio::sync::mpsc::channel(8);
+        let te = tokio::spawn(stream_chat(
+            client.clone(),
+            params_err,
+            Arc::new(AtomicBool::new(false)),
+            tx_e,
+        ));
+        let (mut se, _, _) = read_http_request(&listener).await;
+        let err_body = r#"[{"error":{"code":400,"message":"API key not valid."}}]"#;
+        se.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(se);
+        let mut detail = None;
+        while let Some(ev) = rx_e.recv().await {
+            if let StreamEvent::Error(Notice::Provider { detail: d, .. }) = ev {
+                detail = Some(d);
+            }
+        }
+        te.await.unwrap();
+        assert_eq!(detail.as_deref(), Some("API key not valid."));
+
+        // 3) Book Scout works over Gemini.
+        let scout_task = tokio::spawn({
+            let client = client.clone();
+            let base_url = base_url.clone();
+            async move {
+                run_book_scout(
+                    &client,
+                    &base_url,
+                    "gm-key",
+                    "gemini-2.5-flash",
+                    "Ch 1: Start\nCh 3: End",
+                    "Find ending",
+                    ApiProtocol::Gemini,
+                )
+                .await
+            }
+        });
+        let (mut ss, _, _) = read_http_request(&listener).await;
+        let body_s = r#"{"candidates":[{"content":{"parts":[{"text":"{\"scope\":\"chapters\",\"chapterIndices\":[3]}"}]},"finishReason":"STOP"}]}"#;
+        ss.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                body_s.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(ss);
+        let scout = scout_task.await.unwrap();
+        assert!(!scout.fallback);
+        assert_eq!(scout.chapter_indices, vec![3]);
+    }
+
+    #[tokio::test]
+    async fn gemini_and_anthropic_retry_unsupported_temperature_and_gemini_tolerates_unspecified_finish()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1beta", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        // 1) Gemini rejects generationConfig.temperature with 400 -> retries without it,
+        // caches the rejection, and streams FINISH_REASON_UNSPECIFIED followed by STOP cleanly.
+        let make_gemini = |model: &str| ChatRequestParams {
+            api_key: "gm-key".into(),
+            base_url: base_url.clone(),
+            model: model.into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Say hello".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            system_prompt: String::new(),
+            temperature: 0.7,
+            reasoning_effort: String::new(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::Gemini,
+            chatgpt_auth: None,
+        };
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+        let t1 = tokio::spawn(stream_chat(
+            client.clone(),
+            make_gemini("models/gemini-no-temp-e2e"),
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        ));
+        let (mut s1a, _, b1a) = read_http_request(&listener).await;
+        assert!(
+            b1a["generationConfig"].get("temperature").is_some(),
+            "{b1a}"
+        );
+        let err_temp =
+            r#"[{"error":{"code":400,"message":"temperature is not supported for this model"}}]"#;
+        s1a.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_temp}",
+                err_temp.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1a);
+
+        let (mut s1b, _, b1b) = read_http_request(&listener).await;
+        assert!(
+            b1b["generationConfig"].get("temperature").is_none(),
+            "{b1b}"
+        );
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        s1b.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1b);
+
+        let mut text = String::new();
+        while let Some(ev) = rx1.recv().await {
+            match ev {
+                StreamEvent::Delta(d) => text.push_str(&d),
+                StreamEvent::Error(e) | StreamEvent::Incomplete(e) => {
+                    panic!("unexpected gemini error: {e:?}");
+                }
+                _ => {}
+            }
+        }
+        t1.await.unwrap();
+        assert_eq!(text, "Hello");
+
+        // Second Gemini request (unprefixed) immediately omits temperature via cache.
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        let t2 = tokio::spawn(stream_chat(
+            client.clone(),
+            make_gemini("gemini-no-temp-e2e"),
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        ));
+        let (mut s2, _, b2) = read_http_request(&listener).await;
+        assert!(b2["generationConfig"].get("temperature").is_none(), "{b2}");
+        let sse2 = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Again\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        s2.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse2}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s2);
+        while rx2.recv().await.is_some() {}
+        t2.await.unwrap();
+
+        // 2) Anthropic rejects temperature with 400 -> retries without it and remembers on turn 2.
+        let make_anthropic = || ChatRequestParams {
+            api_key: "sk-ant".into(),
+            base_url: base_url.clone(),
+            model: "claude-no-temp-e2e".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Ping".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            system_prompt: String::new(),
+            temperature: 0.7,
+            reasoning_effort: String::new(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::Anthropic,
+            chatgpt_auth: None,
+        };
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(16);
+        let t3 = tokio::spawn(stream_chat(
+            client.clone(),
+            make_anthropic(),
+            Arc::new(AtomicBool::new(false)),
+            tx3,
+        ));
+        let (mut s3a, _, b3a) = read_http_request(&listener).await;
+        assert!(b3a.get("temperature").is_some(), "{b3a}");
+        let err_ant = r#"{"error":{"type":"invalid_request_error","message":"temperature is not supported for this model"}}"#;
+        s3a.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_ant}",
+                err_ant.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s3a);
+
+        let (mut s3b, _, b3b) = read_http_request(&listener).await;
+        assert!(b3b.get("temperature").is_none(), "{b3b}");
+        let ant_sse = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Pong\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+        );
+        s3b.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{ant_sse}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s3b);
+        while rx3.recv().await.is_some() {}
+        t3.await.unwrap();
+
+        let (tx4, mut rx4) = tokio::sync::mpsc::channel(16);
+        let t4 = tokio::spawn(stream_chat(
+            client.clone(),
+            make_anthropic(),
+            Arc::new(AtomicBool::new(false)),
+            tx4,
+        ));
+        let (mut s4, _, b4) = read_http_request(&listener).await;
+        assert!(b4.get("temperature").is_none(), "{b4}");
+        s4.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{ant_sse}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s4);
+        while rx4.recv().await.is_some() {}
+        t4.await.unwrap();
     }
 }

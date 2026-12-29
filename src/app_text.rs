@@ -1,6 +1,6 @@
 //! English copy and its stable DevTerms message keys.
 
-use crate::models::{AgentPhase, ResponseSuggestion, SuggestionKind};
+use crate::models::AgentPhase;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fmt};
 
@@ -45,14 +45,6 @@ macro_rules! labels {
             $(pub fn $name(self) -> &'static str { term!(self, $key, $english) })*
         }
     };
-}
-
-#[derive(Debug, Clone)]
-pub struct FormattedResponseSuggestion {
-    pub title: String,
-    pub description: String,
-    pub primary_label: String,
-    pub once_label: String,
 }
 
 labels! {
@@ -139,22 +131,35 @@ labels! {
     status_stopped => "status.stopped", "Stopped";
     status_generating => "status.generating", "Generating…";
     provider_key_missing => "provider.key_missing", "Set the provider API key in Settings or in .env.";
+    provider_model_missing => "provider.model_missing", "No chat model available. Refresh Models in Settings or set MODEL in .env.";
+    model_output_limit => "model.output_limit", "Max output";
+    model_rates => "model.rates", "USD per 1M tokens (input / output)";
+    model_catalog_date => "model.catalog_date", "Offline catalog";
+    model_no_selection => "model.no_selection", "No model selected";
     chatgpt_sign_in_required => "chatgpt.sign_in_required", "Sign in with ChatGPT or switch to an API key in Settings → Providers.";
-    chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT plan usage limit reached. Try again later, adjust your app limit in ChatGPT settings, or switch to an API key.";
-    chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for plan sharing, or permission was revoked. Re-sign in or switch to an API key in Settings → Providers.";
-    chatgpt_mode => "provider.mode.chatgpt", "ChatGPT";
+    chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT usage limit reached. Try again later, manage usage in ChatGPT settings, or switch to an API key.";
+    chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for the Codex subscription, or access was revoked. Re-sign in or switch to an API key in Settings → Providers.";
+    chatgpt_mode => "provider.mode.chatgpt", "ChatGPT plan";
+    local_mode => "provider.mode.local", "Local";
+    local_description => "provider.local.description", "Use models on this computer without an API key.";
+    local_checking => "provider.local.checking", "Looking for local models…";
+    local_ollama_offline => "provider.local.ollama_offline", "Start Ollama on port 11434, then refresh.";
+    local_llama_offline => "provider.local.llama_offline", "Start llama-server on port 8080, then refresh.";
+    local_context_pending => "provider.local.context_pending", "Context available after loading";
+    local_empty => "provider.local.empty", "No chat models found. Install or load a model, then refresh.";
     api_key_mode => "provider.mode.api_key", "API Key";
     provider_connection => "provider.connection", "Connection";
     chatgpt_sign_in_btn => "chatgpt.sign_in", "Sign in with ChatGPT";
     chatgpt_signing_in => "chatgpt.signing_in", "Waiting for sign-in in your browser…";
     chatgpt_sign_out_btn => "chatgpt.sign_out", "Sign out";
     chatgpt_connected => "chatgpt.connected", "Connected with ChatGPT plan";
-    chatgpt_plan_hint => "chatgpt.plan_hint", "Uses your ChatGPT Plus or Pro plan directly — no API key needed. Tokens stay encrypted on this computer.";
+    chatgpt_plan_hint => "chatgpt.plan_hint", "Uses your ChatGPT Plus or Pro Codex subscription directly — no API key needed. Tokens stay encrypted on this computer.";
     chatgpt_not_signed_in => "chatgpt.not_signed_in", "Not signed in yet. You can connect now or later in Settings.";
     chatgpt_toast_signed_in => "chatgpt.toast.signed_in", "Signed in with ChatGPT.";
     chatgpt_toast_signed_out => "chatgpt.toast.signed_out", "Signed out of ChatGPT.";
     chatgpt_open_browser_again => "chatgpt.open_browser", "Open browser";
     provider_presets => "provider.presets", "Presets";
+    provider_api_key_note => "provider.api_key_note", "ChatGPT subscription sign-in is separate. These providers use an API key; GitHub Copilot accepts a user token from an OAuth app you register.";
     provider_request_failed => "provider.request_failed", "Could not reach the provider. Check the address and your connection.";
     connection_timeout => "connection.timeout", "Timed out connecting to the provider.";
     stream_idle_timeout => "stream.idle_timeout", "The provider stopped sending data and the connection timed out.";
@@ -249,6 +254,7 @@ labels! {
     settings_tab_harness => "tab.harness", "Permissions & Tools";
     settings_tab_providers => "tab.providers", "Providers";
     settings_tab_usage => "tab.usage", "Usage";
+    settings_tab_performance => "tab.performance", "Performance & Metrics";
     settings_tab_data => "tab.data", "Data & Reset";
     settings_reset_confirm => "settings.reset_confirm", "Confirm reset";
     settings_reset_cancel => "settings.reset_cancel", "Cancel";
@@ -261,9 +267,19 @@ labels! {
     greeting_clock => "greeting.clock", "Time-of-day greeting";
     greeting_clock_desc => "greeting.clock.description", "Use the local time to choose a greeting in new chats.";
     empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
-    message_placeholder => "composer.placeholder", "Message Utter…";
+    message_placeholder => "composer.placeholder", "Ask anything, / for actions";
+    chat_permissions => "chat.permissions", "This Conversation";
+    chat_permissions_hint => "chat.permissions.hint", "Tool approvals for this chat until you quit Utter";
+    chat_review => "chat.review", "Request Review";
+    chat_review_hint => "chat.review.hint", "Ask before unmatched calls and guarded commands.";
+    chat_auto => "chat.auto", "Auto";
+    chat_auto_review => "chat.auto.review", "Ask before unmatched calls, as set in Settings.";
+    chat_auto_turbo => "chat.auto.turbo", "Auto-approve unmatched calls, as set in Settings.";
+    chat_from_settings => "chat.from_settings", "From settings";
+    chat_turbo => "chat.turbo", "Yolo";
+    chat_turbo_hint => "chat.turbo.hint", "Auto-approve unmatched calls, even destructive commands.";
+    message_just_now => "message.just_now", "just now";
     deep_think => "deep.think", "Deep Think";
-    abliterated => "abliterated", "Abliterated";
     attach_tooltip => "attach.tooltip", "Attach PDF, EPUB, DOCX, PPTX, images, Markdown, or text";
     commands_tooltip => "commands.tooltip", "Slash commands & skills (/)";
     editing_banner => "editing.banner", "Editing message — sending will replace it and later replies.";
@@ -274,14 +290,11 @@ labels! {
     edit => "edit", "Edit";
     regenerate => "regenerate", "Regenerate";
     thinking => "thinking", "Thinking";
-    thinking_working => "thinking.working", "Thinking…";
-    work_live => "work.live", "Working…";
+    work_live => "work.live", "Working";
     work_history => "work.history", "Work history";
     work_reasoning => "work.reasoning", "Model reasoning";
     done_thinking => "thinking.done", "Done thinking";
     no_response => "no.response", "No response received from the model.";
-    dismiss => "dismiss", "Dismiss";
-    abliterated_eyebrow => "abliterated.eyebrow", "Abliterated model";
     slash_menu_title => "slash.menu_title", "Commands & Skills";
     slash_kind_skill => "slash.kind_skill", "Skill";
     slash_kind_action => "slash.kind_action", "Action";
@@ -322,12 +335,28 @@ labels! {
     usage_not_checked => "usage.not_checked", "not checked yet";
     usage_refresh => "usage.refresh", "Refresh";
     usage_activity_heading => "usage.activity_heading", "Activity";
+    usage_reported_spend => "usage.reported_spend", "Provider-reported spend";
+    usage_estimated_api_cost => "usage.estimated_api_cost", "Estimated API cost";
+    usage_quota => "usage.quota", "Account quota";
+    usage_rate_limits => "usage.rate_limits", "API rate limits";
+    usage_balance => "usage.balance", "Balance";
+    usage_stale => "usage.stale", "Last known data";
+    usage_reset_passed => "usage.reset_passed", "Reset time passed";
+    usage_more_windows => "usage.more_windows", "See all limits in Usage";
+    usage_auth => "usage.auth", "Authentication failed. Check your provider credentials.";
+    usage_forbidden => "usage.forbidden", "This account cannot access usage data.";
+    usage_network => "usage.network", "Could not reach the provider. Check your connection.";
+    usage_rate_limited => "usage.rate_limited", "Too many usage checks. Try again later.";
+    usage_missing_key => "usage.missing_key", "Add an API key in Providers to check usage.";
+    usage_headers_only => "usage.headers_only", "API limits appear when the provider reports them in a response.";
+    usage_local => "usage.local", "Local models have no provider quota.";
+    usage_chatgpt_quota_signed_out => "usage.chatgpt_quota_signed_out", "Sign in with ChatGPT to see plan quota.";
+    usage_chatgpt_manage_hint => "usage.chatgpt_manage_hint", "Plan usage is managed in ChatGPT settings.";
     usage_last_53_weeks => "usage.last_53_weeks", "last 53 weeks";
-    usage_quota_unavailable => "usage.quota_unavailable", "Local rolling activity from this workspace. Open ChatGPT Usage for official plan caps.";
-    usage_local_badge => "usage.local_badge", "LOCAL";
+    usage_quota_unavailable => "usage.quota_unavailable", "Provider usage data is unavailable.";
     usage_window_5h => "usage.window_5h", "5 hours";
     usage_window_7d => "usage.window_7d", "7 days";
-    usage_open_chatgpt_settings => "usage.open_chatgpt_settings", "ChatGPT Usage";
+    usage_open_chatgpt_settings => "usage.open_chatgpt_settings", "Manage usage";
     usage_open_dashboard => "usage.open_dashboard", "Usage & activity";
     usage_legend_less => "usage.legend_less", "Less";
     usage_legend_more => "usage.legend_more", "More";
@@ -436,9 +465,6 @@ labels! {
     note_safety_backup_failed => "note.safety_backup_failed", "(safety backup failed; restore proceeded without one)";
     label_api_key => "label.api_key", "API Key";
     label_api_base_url => "label.api_base_url", "API Base URL";
-    label_abl_key => "label.abl_key", "Abliterated API Key";
-    label_abl_base_url => "label.abl_base_url", "Abliterated Base URL";
-    label_abl_model => "label.abl_model", "Abliterated Model";
     label_web_search_backend => "label.web_search_backend", "Web Search Backend";
     web_search_auto => "web.search.auto", "Auto";
     label_searxng_url => "label.searxng_url", "SearXNG Endpoint (optional)";
@@ -449,7 +475,6 @@ labels! {
     find_placeholder => "find.placeholder", "Find in conversation…";
     rename_placeholder => "chat.rename.placeholder", "Chat title…";
     api_key_placeholder => "api.key_placeholder", "sk-… (or set API_KEY in .env)";
-    abl_key_placeholder => "abl.key_placeholder", "Abliterated API key (optional)";
     root_label => "root.label", "(root)";
     settings_motion => "settings.motion", "Motion";
     motion_full => "motion.full", "Full";
@@ -471,10 +496,23 @@ labels! {
     settings_sub_appearance => "settings.sub.appearance", "Personalize Utter’s palette, surface contrast edges, and motion intensity.";
     settings_sub_shortcuts => "settings.sub.shortcuts", "Navigate tabs, search conversations, and drive the composer from your keyboard.";
     settings_sub_model => "settings.sub.model", "Choose your default model, reasoning depth, temperature, and system instructions.";
-    settings_sub_providers => "settings.sub.providers", "Connect your ChatGPT plan or configure OpenAI-compatible API keys and web search.";
+    settings_sub_providers => "settings.sub.providers", "Choose how Utter connects to models and configure web search.";
     settings_sub_harness => "settings.sub.harness", "Manage local agent tools, trusted folders, execution limits, permission rules, and MCP servers.";
-    settings_sub_usage => "settings.sub.usage", "Monitor workspace token activity, estimated spend, and provider quota windows.";
+    settings_sub_usage => "settings.sub.usage", "Review provider limits or balance and workspace activity.";
+    settings_sub_performance => "settings.sub.performance", "Live resource usage for the Utter process.";
     settings_sub_data => "settings.sub.data", "Back up conversations, import archives, or restore settings to defaults.";
+    performance_cpu => "performance.cpu", "CPU usage";
+    performance_cpu_desc => "performance.cpu.desc", "Share of total logical CPU capacity";
+    performance_ram => "performance.ram", "RAM";
+    performance_ram_desc => "performance.ram.desc", "Resident memory, including shared pages";
+    performance_ram_private_desc => "performance.ram.desc.private", "Private working set, matching Task Manager";
+    performance_gpu => "performance.gpu", "GPU usage";
+    performance_gpu_desc => "performance.gpu.desc", "Utter’s busiest engine across all GPUs";
+    performance_gpu_dedicated => "performance.gpu.dedicated", "Dedicated GPU memory";
+    performance_gpu_shared => "performance.gpu.shared", "Shared GPU memory";
+    performance_sampling => "performance.sampling", "Sampling…";
+    performance_unavailable => "performance.unavailable", "Unavailable";
+    performance_scope => "performance.scope", "Updates about once a second while this tab is visible. Excludes shell tools and model servers running in other processes or on other machines.";
     settings_group_interface => "settings.group.interface", "Interface";
     settings_group_input => "settings.group.input", "Input Box";
     settings_group_application => "settings.group.application", "Application";
@@ -482,17 +520,36 @@ labels! {
     settings_group_palette => "settings.group.palette", "Theme Palette";
     settings_group_default_model => "settings.group.default_model", "Default Model";
     settings_group_generation => "settings.group.generation", "Generation & Reasoning";
-    settings_group_primary_provider => "settings.group.primary_provider", "Primary Connection";
-    settings_group_abliterated => "settings.group.abliterated", "Abliterated Provider";
+    settings_group_primary_provider => "settings.group.primary_provider", "Model Connection";
     settings_group_web_search => "settings.group.web_search", "Web Search";
     settings_group_limits => "settings.group.limits", "Execution Limits";
     settings_group_conversations => "settings.group.conversations", "Conversations";
     settings_group_defaults => "settings.group.defaults", "Defaults";
     settings_group_shortcuts_workspace => "settings.group.shortcuts_workspace", "Workspace & Tabs";
     settings_group_shortcuts_composer => "settings.group.shortcuts_composer", "Chat & Composer";
-    settings_group_quota => "settings.group.quota", "Quota & Rolling Windows";
+    settings_group_quota => "settings.group.quota", "Provider usage";
     settings_group_activity => "settings.group.activity", "Workspace Activity";
     settings_app_version => "settings.app_version", "App version";
+    dev_build_badge => "app.dev_build_badge", "DEVELOPMENT";
+    dev_build_badge_tooltip => "app.dev_build_badge.tooltip", "Built from source (development build)";
+    settings_updates_desc => "settings.updates.desc", "Check GitHub Releases for a newer version of Utter Harness.";
+    update_check_btn => "update.check", "Check for updates";
+    update_checking => "update.checking", "Checking…";
+    update_up_to_date => "update.up_to_date", "You’re up to date.";
+    update_install_btn => "update.install", "Update & restart";
+    update_release_notes => "update.release_notes", "Release notes";
+    update_open_releases => "update.open_releases", "Open releases";
+    update_download_manually => "update.download_manually", "Download update";
+    update_verifying => "update.verifying", "Verifying checksum…";
+    update_installing => "update.installing", "Installing update…";
+    update_installed => "update.installed", "Update ready. Restart to use the new version.";
+    update_restart => "update.restart", "Restart now";
+    update_deferred => "update.deferred", "Update ready. Finish active work, then restart from Settings → General.";
+    update_dev_build_hint => "update.dev_build_hint", "In-app replacement is disabled in development builds. Download the release package manually.";
+    update_read_only_hint => "update.read_only_hint", "Utter can’t write to its install folder. Download and install the update manually.";
+    update_no_asset_hint => "update.no_asset_hint", "No verified package is published for this platform yet. View the release on GitHub.";
+    update_busy => "update.busy", "Stop active chats or pending approvals before installing an update.";
+    update_relaunch_failed => "update.relaunch_failed", "Utter Harness could not finish the update automatically. Please open Utter Harness again.";
     settings_shortcut_label => "settings.shortcut.label", "Open Settings";
     settings_shortcut_desc => "settings.shortcut.desc", "Toggle this Settings dialog from anywhere in Utter.";
     theme_light_desc => "theme.light.desc", "Crisp Cloud surfaces with Navy ink.";
@@ -516,10 +573,9 @@ labels! {
     settings_contrast_desc => "settings.contrast.desc", "Strengthen borders, dividers, control separation, and secondary text contrast.";
     settings_reasoning_desc => "settings.reasoning.desc", "Controls how deeply reasoning models think before replying.";
     settings_temperature_desc => "settings.temperature.desc", "Higher values increase variety. Double-click the slider to reset to 0.7.";
-    settings_abliterated_desc => "settings.abliterated.desc", "Route completions through the configured abliterated model.";
     settings_session_override_reset => "settings.session_override.reset", "Clear override";
     provider_chatgpt_desc => "provider.chatgpt.desc", "Use your ChatGPT Plus or Pro plan directly with browser sign-in.";
-    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, Ollama, or any compatible endpoint.";
+    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, or a compatible endpoint.";
     provider_not_configured => "provider.not_configured", "Not connected";
     settings_max_iterations_desc => "settings.max_iterations.desc", "Maximum consecutive tool rounds per assistant turn (1–50).";
     settings_shell_timeout_desc => "settings.shell_timeout.desc", "Default timeout for local shell commands (5–300 s).";
@@ -527,7 +583,7 @@ labels! {
     settings_usage_tokens => "settings.usage.tokens", "Tokens";
     settings_usage_est_cost => "settings.usage.est_cost", "Est. spend";
     settings_usage_heatmap_title => "settings.usage.heatmap_title", "53-week activity heatmap";
-    settings_usage_heatmap_desc => "settings.usage.heatmap_desc", "Inspect daily request volume, token totals, and estimated spend across the past year.";
+    settings_usage_heatmap_desc => "settings.usage.heatmap_desc", "Inspect daily requests, tokens, provider-reported spend, and estimated API cost across the past year.";
     settings_usage_open_heatmap => "settings.usage.open_heatmap", "Open heatmap";
     settings_export_all_desc => "settings.export_all.desc", "Save every conversation to a JSON archive. API keys are never exported.";
     settings_import_desc => "settings.import.desc", "Restore or merge conversations from an Utter JSON export.";
@@ -556,6 +612,54 @@ labels! {
     timeline_prev_prompt => "timeline.prev_prompt", "Previous prompt";
     timeline_next_prompt => "timeline.next_prompt", "Next prompt";
     continued_turn => "message.continued_turn", "Continued";
+    tab_has_draft => "tab.has_draft", "Draft";
+    command_fork_desc => "command.fork_desc", "Branch this chat into a new tab: /fork [title]";
+    fork_from_message => "chat.fork_from_message", "Fork from here";
+    fork_chat => "chat.fork", "Fork conversation";
+    toast_fork_empty => "toast.fork_empty", "Nothing to fork in an empty chat.";
+    toast_stop_before_fork => "toast.stop_before_fork", "Stop the current reply before forking.";
+    generate_reply => "chat.generate_reply", "Generate reply";
+    shortcut_command_palette => "shortcut.command_palette", "Command palette";
+    palette_placeholder => "palette.placeholder", "Jump to chat, command, theme, or setting…";
+    palette_check_updates => "palette.check_updates", "Check for updates";
+    palette_cat_chats => "palette.cat.chats", "Chats";
+    palette_cat_actions => "palette.cat.actions", "Actions";
+    palette_cat_commands => "palette.cat.commands", "Slash Commands";
+    palette_cat_themes => "palette.cat.themes", "Themes";
+    palette_cat_settings => "palette.cat.settings", "Settings";
+    palette_badge_active => "palette.badge.active", "Active";
+    palette_toggle_contrast => "palette.toggle_contrast", "Toggle Strong Contrast";
+    palette_no_matches => "palette.no_matches", "No matching chats or commands.";
+    palette_footer_nav => "palette.footer.nav", "↑↓ navigate · ↵ run";
+    palette_footer_prefixes => "palette.footer.prefixes", "> commands · # chats";
+    toast_contrast_strong => "toast.contrast_strong", "Strong contrast enabled.";
+    toast_contrast_default => "toast.contrast_default", "Default contrast restored.";
+    sidebar_pin_chat => "sidebar.pin_chat", "Pin chat";
+    sidebar_unpin_chat => "sidebar.unpin_chat", "Unpin chat";
+    sidebar_pinned_badge => "sidebar.pinned_badge", "Pinned";
+    sidebar_section_pinned => "sidebar.section.pinned", "Pinned";
+    sidebar_section_chats => "sidebar.section.chats", "Chats";
+    sidebar_all_chats => "sidebar.filter.all", "All";
+    sidebar_new_folder => "sidebar.new_project", "New project";
+    sidebar_new_folder_placeholder => "sidebar.new_project.placeholder", "Project name…";
+    sidebar_remove_from_folder => "sidebar.remove_from_project", "Remove from project";
+    sidebar_delete_folder => "sidebar.remove_project", "Remove project and keep chats";
+    sidebar_project_hint => "sidebar.project_hint", "Choose a folder for project chats";
+    sidebar_project_access => "sidebar.project_access", "With Agent Harness enabled, chats in this project can read and change files, run commands and send project instructions to the provider. Your approval rules apply.";
+    sidebar_project_disabled => "sidebar.project_disabled", "Agent Harness is off. Enable it in Settings to use project files and instructions.";
+    sidebar_project_trust => "sidebar.project_trust", "Trust folder";
+    sidebar_project_invalid => "sidebar.project_invalid", "Choose an accessible folder.";
+    sidebar_project_name_taken => "sidebar.project_name_taken", "Choose a unique project name.";
+    sidebar_project_busy => "sidebar.project_busy", "Stop the active reply before changing its project.";
+    sidebar_edit_tags => "sidebar.edit_tags", "Edit tags…";
+    sidebar_tags_placeholder => "sidebar.tags.placeholder", "rust, design, urgent…";
+    sidebar_tags_hint => "sidebar.tags.hint", "Separate tags with commas. Click a tag below to toggle it.";
+    sidebar_move_to_folder => "sidebar.move_to_project", "Project";
+    sidebar_search_books_on => "sidebar.search_books.on", "Searching inside /book documents (click to turn off)";
+    sidebar_search_books_off => "sidebar.search_books.off", "Also search inside /book document bodies";
+    sidebar_empty_filter => "sidebar.empty_filter", "No conversations in this filter.";
+    sidebar_empty_project => "sidebar.empty_project", "No chats in this project yet.";
+    save => "action.save", "Save";
 }
 
 impl Language {
@@ -574,6 +678,71 @@ impl Language {
 
     pub fn goal_evidence(self, evidence: &str) -> String {
         phrase!(self, "goal.evidence", "Evidence: {evidence}", evidence)
+    }
+
+    pub fn forked_from_parent(self, parent: &str) -> String {
+        phrase!(self, "chat.forked_from_parent", "From {parent}", parent)
+    }
+
+    pub fn forked_from_tooltip(self, parent: &str) -> String {
+        phrase!(
+            self,
+            "chat.forked_from_tooltip",
+            "Branched from “{parent}” — click to open original",
+            parent
+        )
+    }
+
+    pub fn branch_count_badge(self, count: usize) -> String {
+        if count == 1 {
+            phrase!(self, "chat.branch_count.one", "{count} branch", count)
+        } else {
+            phrase!(self, "chat.branch_count.other", "{count} branches", count)
+        }
+    }
+
+    pub fn toast_forked(self, title: &str) -> String {
+        phrase!(self, "toast.forked", "Branched into “{title}”.", title)
+    }
+
+    pub fn palette_theme_item(self, theme_name: &str) -> String {
+        phrase!(
+            self,
+            "palette.theme_item",
+            "Theme: {theme_name}",
+            theme_name
+        )
+    }
+
+    pub fn palette_settings_item(self, section: &str) -> String {
+        phrase!(
+            self,
+            "palette.settings_item",
+            "Settings: {section}",
+            section
+        )
+    }
+
+    pub fn toast_folder_created(self, name: &str) -> String {
+        phrase!(
+            self,
+            "toast.folder_created",
+            "Created project “{name}”.",
+            name
+        )
+    }
+
+    pub fn toast_folder_deleted(self, name: &str) -> String {
+        phrase!(
+            self,
+            "toast.folder_deleted",
+            "Removed project “{name}”. Chats and files were kept.",
+            name
+        )
+    }
+
+    pub fn sidebar_tags_title(self, title: &str) -> String {
+        phrase!(self, "sidebar.tags_title", "Tags for “{title}”", title)
     }
 
     // Saved reasons are English fallbacks or feedback from the model.
@@ -624,6 +793,15 @@ impl Language {
         )
     }
 
+    pub fn local_context_tokens(self, tokens: &str) -> String {
+        phrase!(
+            self,
+            "provider.local.context_tokens",
+            "Context window · {tokens} tokens",
+            tokens
+        )
+    }
+
     pub fn settings_session_override_note(self, model: &str) -> String {
         phrase!(
             self,
@@ -638,6 +816,21 @@ impl Language {
             "⌘+Enter"
         } else {
             "Ctrl+Enter"
+        }
+    }
+
+    pub fn message_age(self, minutes: i64) -> String {
+        match minutes {
+            ..=0 => self.message_just_now().to_owned(),
+            1..60 => phrase!(self, "message.minutes_ago", "{minutes}m ago", minutes),
+            60..1440 => {
+                let hours = minutes / 60;
+                phrase!(self, "message.hours_ago", "{hours}h ago", hours)
+            }
+            _ => {
+                let days = minutes / 1440;
+                phrase!(self, "message.days_ago", "{days}d ago", days)
+            }
         }
     }
 
@@ -979,7 +1172,32 @@ impl Language {
         }
     }
 
-    pub fn usage_day_detail(self, date: &str, requests: u32, tokens: &str, cost: &str) -> String {
+    pub fn usage_unpriced_requests(self, count: u64) -> String {
+        if count == 1 {
+            phrase!(
+                self,
+                "usage.unpriced.one",
+                "{count} request without cost data",
+                count
+            )
+        } else {
+            phrase!(
+                self,
+                "usage.unpriced.other",
+                "{count} requests without cost data",
+                count
+            )
+        }
+    }
+
+    pub fn usage_day_detail(
+        self,
+        date: &str,
+        requests: u32,
+        tokens: &str,
+        reported: &str,
+        estimated: &str,
+    ) -> String {
         if requests == 0 {
             let none = self.usage_no_requests_day();
             phrase!(self, "usage.day_empty", "{date} · {none}", date, none)
@@ -988,11 +1206,12 @@ impl Language {
             phrase!(
                 self,
                 "usage.day_detail",
-                "{date} · {reqs} · {tokens} tok · ~{cost}",
+                "{date} · {reqs} · {tokens} tok · Reported {reported} · Est. {estimated}",
                 date,
                 reqs,
                 tokens,
-                cost
+                reported,
+                estimated
             )
         }
     }
@@ -1004,6 +1223,19 @@ impl Language {
             "{conflicts} incoming conversation(s) match existing IDs. A private backup is made first. Keep the newer local versions, or explicitly replace every match.",
             conflicts
         )
+    }
+
+    pub fn toast_skill_staged(self, name: &str) -> String {
+        phrase!(
+            self,
+            "toast.skill_staged",
+            "Skill added to next message: {name}",
+            name
+        )
+    }
+
+    pub fn remove_skill_tooltip(self, name: &str) -> String {
+        phrase!(self, "composer.remove_skill", "Remove skill {name}", name)
     }
 
     pub fn toast_import_backup_failed(self, reason: &str) -> String {
@@ -1094,27 +1326,6 @@ impl Language {
             AgentPhase::Reasoning => term!(self, "phase.reasoning", "Reasoning"),
             AgentPhase::Writing => term!(self, "phase.writing", "Writing"),
             AgentPhase::Done => term!(self, "phase.done", "Done"),
-        }
-    }
-
-    pub fn format_response_suggestion(
-        self,
-        suggestion: &ResponseSuggestion,
-        abliterated_model: Option<&str>,
-    ) -> FormattedResponseSuggestion {
-        match suggestion.kind {
-            SuggestionKind::Abliterated => {
-                let model = abliterated_model.map(str::trim).filter(|s| !s.is_empty());
-                FormattedResponseSuggestion {
-                title: term!(self, "suggestion.abliterated.title", "Try the abliterated model?").into(),
-                description: match model {
-                    Some(model) => phrase!(self, "suggestion.abliterated.model", "This response looks like a standard refusal. Switch to {model} and retry your prompt.", model),
-                    None => term!(self, "suggestion.abliterated.description", "This response looks like a standard refusal. Switch to Abliterated mode and retry your prompt.").into(),
-                },
-                primary_label: term!(self, "suggestion.abliterated.switch", "Switch to Abliterated & Retry").into(),
-                once_label: term!(self, "suggestion.abliterated.once", "Try once").into(),
-            }
-            }
         }
     }
 
@@ -1224,11 +1435,11 @@ impl Language {
             ),
             3 => (
                 term!(self, "intro.provider.chip", "Provider"),
-                term!(self, "intro.provider.title", "Connect your model"),
+                term!(self, "intro.provider.title", "Providers"),
                 term!(
                     self,
                     "intro.provider.body",
-                    "Sign in with your ChatGPT plan to start immediately, or use an API key for OpenAI, Mistral, OpenRouter, Ollama, or any compatible endpoint."
+                    "Sign in with ChatGPT, choose a local model, or connect with an API key."
                 ),
             ),
             _ => (
@@ -1243,7 +1454,7 @@ impl Language {
         }
     }
 
-    pub fn intro_tools(self) -> [(&'static str, &'static str, &'static str); 6] {
+    pub fn intro_tools(self) -> [(&'static str, &'static str, &'static str); 5] {
         [
             (
                 "icons/atom.svg",
@@ -1265,11 +1476,6 @@ impl Language {
                 "icons/paperclip.svg",
                 term!(self, "intro.tool.attach", "Attach files"),
                 term!(self, "intro.tool.attach.detail", "Drop anywhere"),
-            ),
-            (
-                "icons/bolt.svg",
-                self.abliterated(),
-                term!(self, "intro.tool.abliterated.detail", "Uncensored Agent"),
             ),
         ]
     }
@@ -1589,7 +1795,11 @@ impl Language {
     }
 
     pub fn server_default(self, model: &str) -> String {
-        phrase!(self, "server.default", "{model} (server default)", model)
+        if model.is_empty() {
+            self.model_no_selection().into()
+        } else {
+            phrase!(self, "server.default", "{model} (automatic)", model)
+        }
     }
 
     pub fn book_index_meta(self, pages: usize, chars: usize) -> String {
@@ -1697,6 +1907,46 @@ impl Language {
         )
     }
 
+    pub fn update_available_title(self, version: &str) -> String {
+        phrase!(
+            self,
+            "update.available.title",
+            "Update available: v{version}",
+            version
+        )
+    }
+
+    pub fn update_downloading_pct(self, percent: u8) -> String {
+        phrase!(
+            self,
+            "update.downloading.pct",
+            "Downloading update… {percent}%",
+            percent
+        )
+    }
+
+    pub fn update_downloading_mb(self, mb: &str) -> String {
+        phrase!(
+            self,
+            "update.downloading.mb",
+            "Downloading update… {mb} MB",
+            mb
+        )
+    }
+
+    pub fn update_check_failed_detail(self, reason: &str) -> String {
+        phrase!(
+            self,
+            "update.check_failed",
+            "Couldn’t check for updates: {reason}",
+            reason
+        )
+    }
+
+    pub fn update_failed_detail(self, reason: &str) -> String {
+        phrase!(self, "update.failed", "Update failed: {reason}", reason)
+    }
+
     pub fn motion_description(self, motion: crate::models::MotionMode) -> &'static str {
         match motion {
             crate::models::MotionMode::Full => term!(
@@ -1762,6 +2012,7 @@ pub enum Notice {
     ConnectionTimeout,
     ProviderRequestFailed,
     ProviderKeyMissing,
+    ProviderModelMissing,
     ChatGptSignInRequired,
     ChatGptPlanLimit,
     ChatGptNotEligible,
@@ -1790,6 +2041,7 @@ impl Notice {
             Self::ConnectionTimeout => language.connection_timeout(),
             Self::ProviderRequestFailed => language.provider_request_failed(),
             Self::ProviderKeyMissing => language.provider_key_missing(),
+            Self::ProviderModelMissing => language.provider_model_missing(),
             Self::ChatGptSignInRequired => language.chatgpt_sign_in_required(),
             Self::ChatGptPlanLimit => language.chatgpt_plan_limit(),
             Self::ChatGptNotEligible => language.chatgpt_not_eligible(),
@@ -1840,5 +2092,16 @@ mod tests {
     fn custom_starter_keys_distinguish_packs() {
         let label = |pack| Language::DevTerms.starter_label(pack, "review", "Review".into());
         assert_ne!(label("custom"), label("development"));
+    }
+
+    #[test]
+    fn local_context_tokens_key_preserves_formatted_value() {
+        assert_eq!(
+            Language::English.local_context_tokens("64.0k"),
+            "Context window · 64.0k tokens"
+        );
+        let dev = Language::DevTerms.local_context_tokens("64.0k");
+        assert!(dev.contains("provider.local.context_tokens"), "{dev}");
+        assert!(dev.contains("64.0k"), "{dev}");
     }
 }

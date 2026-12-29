@@ -1133,14 +1133,14 @@ async fn search_openai_responses(
     policy: FetchPolicy,
 ) -> Result<SearchOutcome, ProviderFailure> {
     let base = if base_url.trim().is_empty() {
-        crate::chatgpt_auth::CHATGPT_API_BASE_URL
+        crate::providers::auth::chatgpt::CHATGPT_API_BASE_URL
     } else {
         base_url.trim().trim_end_matches('/')
     };
     let url = Url::parse(&format!("{base}/responses"))
         .map_err(|e| ProviderFailure::plain(e.to_string()))?;
     let effective_model = if model.trim().is_empty() {
-        crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL
+        crate::providers::auth::chatgpt::DEFAULT_CHATGPT_MODEL
     } else {
         model.trim()
     };
@@ -1148,29 +1148,105 @@ async fn search_openai_responses(
     let prompt = format!(
         "Search the web for: {scoped}\nReturn a concise factual summary with the most relevant facts, numbers, and source citations."
     );
-    let payload = json!({
-        "model": effective_model,
-        "store": false,
-        "stream": false,
-        "tools": [{ "type": "web_search" }],
-        "input": prompt,
-    });
+    let codex = crate::providers::auth::chatgpt::is_codex_base(base);
+    let payload = if codex {
+        json!({
+            "model": effective_model,
+            "store": false,
+            "stream": true,
+            "include": ["web_search_call.action.sources"],
+            "parallel_tool_calls": true,
+            "tools": [{ "type": "web_search", "search_context_size": "high" }],
+            "tool_choice": { "type": "web_search" },
+            "instructions": "You are a helpful assistant with web search capabilities. Search the web to answer the user's question accurately and cite your sources.",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": prompt }],
+            }],
+        })
+    } else {
+        json!({
+            "model": effective_model,
+            "store": false,
+            "stream": false,
+            "tools": [{ "type": "web_search" }],
+            "input": prompt,
+        })
+    };
     let auth = format!("Bearer {token}");
-    let resp = http_post_json_safe(
-        &url,
-        &payload,
-        &[("Authorization", auth.as_str())],
-        ctx,
-        policy,
-    )
-    .await
-    .map_err(|e| ProviderFailure::plain(e.to_string()))?;
+    let mut extra_headers: Vec<(&str, String)> = vec![("Authorization", auth.clone())];
+    if codex {
+        extra_headers.push(("Accept", "text/event-stream".to_string()));
+        extra_headers.push((
+            "originator",
+            crate::providers::auth::chatgpt::CODEX_ORIGINATOR.to_string(),
+        ));
+        extra_headers.push((
+            "version",
+            crate::providers::auth::chatgpt::CODEX_CLIENT_VERSION.to_string(),
+        ));
+        if let Some(account_id) = crate::providers::auth::chatgpt::codex_account_id(token) {
+            extra_headers.push(("chatgpt-account-id", account_id));
+        }
+        if let Some(residency) = crate::providers::auth::chatgpt::codex_residency(token) {
+            extra_headers.push(("x-openai-internal-codex-residency", residency));
+        }
+        extra_headers.push(("x-codex-routing-hint", format!("model={effective_model}")));
+    }
+    let header_refs: Vec<(&str, &str)> = extra_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let resp = http_post_json_safe(&url, &payload, &header_refs, ctx, policy)
+        .await
+        .map_err(|e| ProviderFailure::plain(e.to_string()))?;
     if resp.status != 200 {
         return Err(ProviderFailure::status("openai", resp.status));
     }
-    let val: Value =
-        serde_json::from_slice(&resp.body).map_err(|e| ProviderFailure::plain(e.to_string()))?;
+    let val: Value = if codex {
+        parse_codex_search_sse(&resp.body).unwrap_or_else(|| {
+            serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({ "output": [] }))
+        })
+    } else {
+        serde_json::from_slice(&resp.body).map_err(|e| ProviderFailure::plain(e.to_string()))?
+    };
     Ok(parse_openai_responses_search(&val, q.max_results))
+}
+
+/// Folds Codex Responses SSE events into the non-streaming shape parsed by
+/// `parse_openai_responses_search`.
+fn parse_codex_search_sse(body: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut output: Vec<Value> = Vec::new();
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match event.get("type").and_then(Value::as_str) {
+            Some("response.output_item.done") => {
+                if let Some(item) = event.get("item") {
+                    output.push(item.clone());
+                }
+            }
+            Some("response.completed" | "response.done") => {
+                if let Some(items) = event["response"]["output"].as_array()
+                    && !items.is_empty()
+                {
+                    output = items.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    (!output.is_empty()).then(|| json!({ "output": output }))
 }
 
 pub(crate) fn parse_openai_responses_search(val: &Value, max_results: usize) -> SearchOutcome {

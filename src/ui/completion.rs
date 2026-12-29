@@ -10,7 +10,6 @@ use crate::book::{
 use crate::models::{AgentPhase, Message, Role, SkillId};
 use crate::provider::Route;
 use crate::skills::compose_system_prompt;
-use crate::suggestions::{ResponseDetectionOptions, detect_response_suggestion};
 use chrono::Utc;
 use gpui::{Context, FollowMode};
 use std::sync::atomic::Ordering;
@@ -62,16 +61,14 @@ impl UtterApp {
         };
         let replace_id = overrides.replace_id;
 
-        let mut route = overrides
-            .route
-            .unwrap_or_else(|| self.resolve_route(overrides.abliterated));
+        let mut route = overrides.route.unwrap_or_else(|| self.resolve_route());
         let Route {
             model,
             api_key,
             base_url,
-            abliterated: use_abl,
             protocol,
             chatgpt_auth,
+            ..
         } = route.clone();
 
         let assistant_id = Uuid::new_v4().to_string();
@@ -90,7 +87,6 @@ impl UtterApp {
             usage: None,
             tokens_per_second: None,
             attachments: Vec::new(),
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -146,7 +142,6 @@ impl UtterApp {
         self.generations.get_mut(&chat_id).unwrap().replace_id = replace_id.clone();
         let cancel = stream_gen.clone();
         if self.active_id.as_deref() == Some(&chat_id) {
-            self.done_pill_state = None;
             self.star_border.set_hovered(false);
             self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
             if self.generations[&chat_id].work_started.is_none() {
@@ -156,15 +151,16 @@ impl UtterApp {
         }
         cx.notify();
 
-        let client = self.http.clone();
+        let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
-        let ctx_window = self
-            .models
-            .iter()
-            .find(|m| m.id == model)
-            .and_then(|m| m.context_window)
-            .filter(|&w| w > 0);
-        let reasoning_effort = self.effective_reasoning_effort();
+        let ctx_window = route.context_window;
+        let reasoning_effort = crate::catalog::effort(
+            route.reasoning,
+            &route.efforts,
+            self.effective_reasoning_effort(),
+        );
+        let route_reasoning = route.reasoning;
+        let route_efforts = route.efforts.clone();
         let temperature = self.settings.temperature;
         let stream_include_usage = self.env.stream_include_usage;
         let timeout_ms = if book_mode {
@@ -198,12 +194,12 @@ impl UtterApp {
             self.tool_schemas_for_protocol(protocol)
         };
         let mcp_snapshot = self.mcp_manager.status_snapshot();
-        let active_roots = self.permission_engine.roots().to_vec();
+        let active_roots = self.chat_permissions(Some(&chat_id)).roots().to_vec();
         let local_harness_enabled = self.settings.harness_enabled;
         let session_manifest = crate::harness::SessionCapabilityManifest::from_runtime(
             harness_tools.as_deref(),
             local_harness_enabled,
-            self.settings.harness_auto_approve,
+            self.chat_auto_approve(Some(&chat_id)),
             &active_roots,
             mcp_snapshot.clone(),
         );
@@ -225,10 +221,11 @@ impl UtterApp {
             (self.settings.composer.predictions && !goal_active).then(|| chat_id.clone());
         let (input_tx, mut input_rx) = tokio::sync::oneshot::channel();
 
+        let forced_skills = overrides.forced_skills;
         rt.spawn(async move {
             // Progressive-disclosure skill metadata + on-demand context
-            // (matched SKILL.md bodies and live Aside CLI/MCP probe), run off
-            // the UI thread so GPUI stays responsive.
+            // (explicitly invoked /skill:<name> packs, matched SKILL.md bodies,
+            // and live Aside CLI/MCP probe), run off the UI thread so GPUI stays responsive.
             let mut recent_user_texts: Vec<String> = chat_snapshot
                 .messages
                 .iter()
@@ -241,12 +238,12 @@ impl UtterApp {
                 recent_user_texts.push(raw_user_query.clone());
             }
             if local_harness_enabled
+                || !forced_skills.is_empty()
                 || recent_user_texts
                     .iter()
                     .any(|t| crate::harness::on_demand::mentions_aside(t))
             {
                 let mcp_for_probe = mcp_snapshot.clone();
-                let roots_for_probe = active_roots.clone();
                 if let Ok(Some(extra)) = tokio::task::spawn_blocking(move || {
                     let refs: Vec<&str> = recent_user_texts.iter().map(String::as_str).collect();
                     crate::harness::on_demand::build_turn_dynamic_context(
@@ -254,8 +251,9 @@ impl UtterApp {
                         local_harness_enabled,
                         shell_available,
                         read_skill_available,
-                        &roots_for_probe,
+                        &active_roots,
                         &mcp_for_probe,
+                        &forced_skills,
                     )
                 })
                 .await
@@ -313,11 +311,13 @@ impl UtterApp {
                     } else {
                         None
                     };
-                    if let Some(ref s) = scout
-                        && let Some(ref r) = s.reasoning
-                        && r == "low"
-                    {
-                        effective_reasoning = "low".to_string();
+                    if let Some(ref s) = scout {
+                        effective_reasoning = apply_book_scout_reasoning(
+                            &effective_reasoning,
+                            s.reasoning.as_deref(),
+                            route_reasoning,
+                            &route_efforts,
+                        );
                     }
                     // Count only the active post-compaction history in chars (not UTF-8 bytes).
                     let active_slice = match crate::compaction::compaction_split_index(
@@ -501,14 +501,14 @@ impl UtterApp {
                                         }
                                     }
                                 }
-                                StreamEvent::Usage(u) => {
+                                StreamEvent::Usage(mut u) => {
+                                    u.pricing = Some(route.pricing.into());
                                     if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
                                         msg.usage = Some(u);
                                     }
                                 }
                                 StreamEvent::Quota(quota) => {
-                                    this.usage_quota = Some(*quota);
-                                    this.usage_checked_instant = Some(std::time::Instant::now());
+                                    this.record_quota_headers(&route, *quota);
                                 }
                                 StreamEvent::ToolCall(call) => {
                                     calls.push(call);
@@ -545,9 +545,6 @@ impl UtterApp {
                                     let approx_toks = (run.chars as f64) / 4.0;
                                     let replace_id = run.replace_id.clone();
 
-                                    let abl_avail = this.env.abliterated_enabled(&this.settings);
-                                    let abl_model =
-                                        this.env.effective_abl_model(&this.settings).to_string();
                                     let language = this.settings.language;
 
                                     // The client only emits calls for requests that offered tools.
@@ -591,6 +588,7 @@ impl UtterApp {
                                             msg.usage.as_ref(),
                                             input_rx.try_recv().unwrap_or_default(),
                                             output,
+                                            route.pricing,
                                         );
                                         budget_hit = goal.exhausted();
                                     }
@@ -617,14 +615,6 @@ impl UtterApp {
                                         success = false;
                                     } else if success {
                                         msg.tokens_per_second = Some(tps);
-                                        msg.suggestion = detect_response_suggestion(
-                                            &msg.content,
-                                            &ResponseDetectionOptions {
-                                                abliterated_available: abl_avail,
-                                                abliterated_active: use_abl,
-                                                abliterated_model: Some(&abl_model),
-                                            },
-                                        );
                                     }
                                     chat.updated_at = Utc::now().timestamp_millis();
                                     if !kick_tool_round {
@@ -649,6 +639,9 @@ impl UtterApp {
                                             }
                                         }
                                         this.generations.remove(&chat_id);
+                                        if success {
+                                            this.refresh_local_context(cx);
+                                        }
                                         if goal_active {
                                             if budget_hit || !success {
                                                 this.pause_active_goal(
@@ -668,22 +661,15 @@ impl UtterApp {
                                             }
                                         } else if success
                                             && this.active_id.as_deref() == Some(&chat_id)
+                                            && calls.is_empty()
+                                            && let Ok(prefix) = prefix_rx.try_recv()
                                         {
-                                            this.done_pill_state = Some((
-                                                assistant_id.clone(),
-                                                Instant::now(),
-                                                elapsed_f32,
-                                            ));
-                                            if calls.is_empty()
-                                                && let Ok(prefix) = prefix_rx.try_recv()
-                                            {
-                                                this.request_prediction(
-                                                    prefix,
-                                                    &route,
-                                                    &assistant_id,
-                                                    cx,
-                                                );
-                                            }
+                                            this.request_prediction(
+                                                prefix,
+                                                &route,
+                                                &assistant_id,
+                                                cx,
+                                            );
                                         }
                                     }
                                     this.persist();
@@ -724,5 +710,80 @@ impl UtterApp {
             }
         })
         .detach();
+    }
+}
+
+/// Apply Book Scout's `"low"` downgrade while respecting catalog non-reasoning
+/// models, advertised effort tiers, and explicit user opt-outs (`none`/`off`/
+/// `disabled`/`minimal`).
+fn apply_book_scout_reasoning(
+    current: &str,
+    scout_reasoning: Option<&str>,
+    model_reasoning: Option<bool>,
+    model_efforts: &[String],
+) -> String {
+    if scout_reasoning != Some("low") {
+        return current.to_string();
+    }
+    let lowered = current.trim().to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "none" | "off" | "disabled" | "minimal" | "min"
+    ) {
+        return current.to_string();
+    }
+    crate::catalog::effort(model_reasoning, model_efforts, "low".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_book_scout_reasoning;
+
+    #[test]
+    fn book_scout_low_respects_catalog_and_user_opt_out() {
+        // Non-reasoning catalog model stays disabled even when scout asks for low.
+        assert_eq!(
+            apply_book_scout_reasoning("", Some("low"), Some(false), &[]),
+            ""
+        );
+        assert_eq!(
+            apply_book_scout_reasoning(
+                "",
+                Some("low"),
+                Some(false),
+                &["low".into(), "high".into()]
+            ),
+            ""
+        );
+        // Reasoning model downgrades high -> low and clamps to supported tiers.
+        assert_eq!(
+            apply_book_scout_reasoning("high", Some("low"), Some(true), &[]),
+            "low"
+        );
+        assert_eq!(
+            apply_book_scout_reasoning(
+                "high",
+                Some("low"),
+                Some(true),
+                &["medium".into(), "high".into()]
+            ),
+            "medium"
+        );
+        // Explicit user opt-outs or lighter tiers are never raised to low.
+        for kept in ["none", "off", "disabled", "minimal", "NONE"] {
+            assert_eq!(
+                apply_book_scout_reasoning(kept, Some("low"), Some(true), &[]),
+                kept
+            );
+        }
+        // Non-"low" scout advice leaves current reasoning unchanged.
+        assert_eq!(
+            apply_book_scout_reasoning("high", Some("high"), Some(true), &[]),
+            "high"
+        );
+        assert_eq!(
+            apply_book_scout_reasoning("medium", None, Some(true), &[]),
+            "medium"
+        );
     }
 }

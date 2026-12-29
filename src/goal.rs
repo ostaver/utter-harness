@@ -38,6 +38,8 @@ pub struct Goal {
     pub reason: Option<String>,
     pub tokens: u64,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub has_unpriced_usage: bool,
     pub rounds: u32,
     pub token_limit: Option<u64>,
     pub cost_limit: Option<f64>,
@@ -96,6 +98,7 @@ impl Goal {
             reason: None,
             tokens: 0,
             cost_usd: 0.0,
+            has_unpriced_usage: false,
             rounds: 0,
             token_limit: Some(200_000),
             cost_limit: None,
@@ -141,21 +144,22 @@ impl Goal {
 
     pub fn exhausted(&self) -> bool {
         self.token_limit.is_some_and(|limit| self.tokens >= limit)
-            || self.cost_limit.is_some_and(|limit| self.cost_usd >= limit)
+            || self
+                .cost_limit
+                .is_some_and(|limit| self.has_unpriced_usage || self.cost_usd >= limit)
             || self
                 .time_limit_ms
                 .is_some_and(|limit| self.elapsed_ms() >= limit)
     }
 
     pub fn charge(&mut self, model: &str, usage: &Usage) {
-        let total = usage.total_tokens.unwrap_or_else(|| {
-            usage
-                .prompt_tokens
-                .unwrap_or(0)
-                .saturating_add(usage.completion_tokens.unwrap_or(0))
-        });
-        self.tokens = self.tokens.saturating_add(total);
-        self.cost_usd += estimate_usage_cost_usd(Some(model), usage);
+        self.tokens = self
+            .tokens
+            .saturating_add(crate::usage::usage_total_tokens(usage));
+        match estimate_usage_cost_usd(Some(model), usage) {
+            Some(cost) => self.cost_usd += cost,
+            None => self.has_unpriced_usage = true,
+        }
     }
 
     /// Fingerprint the ordered batch without transient call IDs or durations. A short
@@ -341,6 +345,29 @@ mod tests {
     }
 
     #[test]
+    fn unpriced_work_blocks_only_explicit_cost_budgets_even_after_restore() {
+        let mut goal = Goal::new("work".into(), 0);
+        let mut usage = Usage {
+            total_tokens: Some(123),
+            pricing: Some(Default::default()),
+            reported_cost_usd: Some(0.0),
+            ..Default::default()
+        };
+        assert!(goal.set_budget("cost 1"));
+        goal.charge("unknown", &usage);
+        assert!(!goal.exhausted());
+        usage.reported_cost_usd = None;
+        goal.charge("unknown", &usage);
+        assert!(goal.exhausted());
+        let mut restored: Goal =
+            serde_json::from_value(serde_json::to_value(goal).unwrap()).unwrap();
+        assert!(restored.exhausted());
+        assert!(restored.set_budget("cost off"));
+        assert!(!restored.exhausted());
+        assert_eq!(restored.tokens, 246);
+    }
+
+    #[test]
     fn repeated_failures_pause_without_resetting_charges_on_resume() {
         let mut goal = Goal::new("work".into(), 0);
         let mut batch = [result("failed", true)];
@@ -352,6 +379,7 @@ mod tests {
             prompt_tokens: Some(150_000),
             cached_tokens: Some(50_000),
             completion_tokens: Some(50_000),
+            reported_cost_usd: Some(0.5),
             ..Usage::default()
         };
         goal.charge("gpt-4o", &usage);
@@ -361,7 +389,7 @@ mod tests {
         assert_eq!(goal.rounds, 4);
         assert_eq!(goal.tokens, 200_000);
         assert!(goal.exhausted());
-        assert!(goal.cost_usd > 0.0);
+        assert_eq!(goal.cost_usd, 0.5);
         goal.charge(
             "gpt-4o",
             &Usage {

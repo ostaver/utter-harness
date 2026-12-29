@@ -1,11 +1,134 @@
 //! Conversation and tab lifetime, selection, rename, deletion and undo.
 
-use super::app::{ToastAction, UtterApp};
+use super::app::{TabDraftKey, ToastAction, UtterApp};
 use super::tabs::TabTarget;
+use crate::models::{Conversation, ForkOrigin, Role, SkillId};
 use chrono::Utc;
 use gpui::{Context, FollowMode};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
+use uuid::Uuid;
+
+/// Strips any existing ` (branch)` / ` (branch N)` suffix from a title so
+/// branching a branch stays readable (`Foo (branch 2)`, not `Foo (branch) (branch)`).
+fn strip_branch_suffix(title: &str) -> &str {
+    let trimmed = title.trim();
+    if let Some(stem) = trimmed.strip_suffix(" (branch)") {
+        return stem.trim_end();
+    }
+    if let Some(open) = trimmed.rfind(" (branch ")
+        && let Some(rest) = trimmed[open + " (branch ".len()..].strip_suffix(')')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return trimmed[..open].trim_end();
+    }
+    trimmed
+}
+
+/// Computes a collision-free branch title based on `parent_title`.
+pub(crate) fn fork_title<'a>(
+    parent_title: &str,
+    existing_titles: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let existing: HashSet<String> = existing_titles
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let base = strip_branch_suffix(parent_title);
+    let base = if base.is_empty() { "New chat" } else { base };
+    let first = format!("{base} (branch)");
+    if !existing.contains(&first.to_ascii_lowercase()) {
+        return first;
+    }
+    for n in 2..=9999 {
+        let candidate = format!("{base} (branch {n})");
+        if !existing.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{base} (branch {})", Uuid::new_v4().simple())
+}
+
+/// Creates a standalone branched conversation containing `source`'s history up
+/// through `message_id` (extending past any trailing tool results if `message_id`
+/// requested tool calls so tool-call pairing stays valid).
+///
+/// Every cloned message receives a fresh UUID, compaction boundaries within the
+/// kept prefix are remapped to the new IDs (boundaries beyond it are dropped),
+/// active/paused goals are cleared, and sidebar folder/tags are inherited.
+pub(crate) fn fork_conversation_at(
+    source: &Conversation,
+    message_id: &str,
+    title: String,
+    now_ms: i64,
+) -> Option<Conversation> {
+    let pos = source.messages.iter().position(|m| m.id == message_id)?;
+    let mut end_pos = pos;
+    // Never split an assistant tool-call message from its immediate tool replies.
+    if source.messages[pos]
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        while source
+            .messages
+            .get(end_pos + 1)
+            .is_some_and(|m| m.role == Role::Tool)
+        {
+            end_pos += 1;
+        }
+    }
+
+    let mut id_map: HashMap<&str, String> = HashMap::with_capacity(end_pos + 1);
+    let mut cloned_messages = Vec::with_capacity(end_pos + 1);
+    for msg in &source.messages[..=end_pos] {
+        let mut copy = msg.clone();
+        let new_id = Uuid::new_v4().to_string();
+        id_map.insert(msg.id.as_str(), new_id.clone());
+        copy.id = new_id;
+        // Clear transient running flags if any existed.
+        if let Some(info) = copy.tool_info.as_mut() {
+            info.running = false;
+        }
+        cloned_messages.push(copy);
+    }
+
+    let compaction = source.compaction.as_ref().and_then(|comp| {
+        let mapped_id = id_map.get(comp.through_message_id.as_str())?;
+        let mut c = comp.clone();
+        c.through_message_id = mapped_id.clone();
+        Some(c)
+    });
+
+    let skill = match source.skill {
+        Some(SkillId::Goal) => None,
+        other => other,
+    };
+
+    Some(Conversation {
+        id: Uuid::new_v4().to_string(),
+        title,
+        messages: cloned_messages,
+        created_at: now_ms,
+        updated_at: now_ms,
+        skill,
+        goal: None,
+        compaction,
+        prediction_usage: Vec::new(),
+        pinned: false,
+        folder: source.folder.clone(),
+        tags: source.tags.clone(),
+        forked_from: Some(ForkOrigin {
+            parent_chat_id: source.id.clone(),
+            parent_title: source.title.clone(),
+            from_message_id: message_id.to_owned(),
+            message_count: end_pos + 1,
+        }),
+        unloaded_meta: None,
+    })
+}
 
 /// Deduplicates `pinned_tabs`, removes IDs not present in `open_tabs`, and stably
 /// partitions `open_tabs` so pinned tabs always precede unpinned tabs.
@@ -132,6 +255,8 @@ pub(super) fn close_all_tabs_in_lists(
 
 impl UtterApp {
     fn reset_chat_motion(&mut self) {
+        self.approvals.opened = None;
+        self.context_popover_opened = None;
         self.reply_reveal = None;
         self.thinking_panel = None;
         self.timeline_hovered = None;
@@ -157,23 +282,29 @@ impl UtterApp {
     }
 
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.pending_project = match &self.sidebar_filter {
+            super::sidebar::SidebarFilter::Folder(name) => Some(name.clone()),
+            _ => None,
+        };
         self.tab_context_menu = None;
         self.reset_chat_motion();
-        self.active_id = None;
-        // The unsent new chat shows as a transient "New chat" tab until the
-        // first message gives it an id.
-        self.new_tab_pending = true;
-        // Mid-edit Ctrl+K / New chat behaves like a chat switch: give the
-        // stashed pre-edit draft back rather than leaving the composer
-        // holding the abandoned edit text. Staged attachments are composer
-        // state (like the draft itself) and survive a new chat, exactly as
-        // they survive `select_chat`.
-        self.restore_edit_draft(cx);
+        if self.active_id.is_some() {
+            // Preserve the outgoing chat's composer draft and attachments
+            // before activating the transient "New chat" tab.
+            self.save_current_tab_draft(cx);
+            self.active_id = None;
+            self.new_tab_pending = true;
+            self.load_tab_draft(&TabDraftKey::Pending, cx);
+        } else {
+            // Already on the empty / pending tab: unwind any edit without
+            // discarding the pending draft already in the composer.
+            self.new_tab_pending = true;
+            self.restore_edit_draft(cx);
+        }
         // Do not leave the previous chat's inline rename editor (or its
         // focus) active over the transient new-chat tab.
         self.renaming_chat_id = None;
         self.pending_composer_focus = true;
-        self.pending_skill = None;
         self.close_settings_silent(cx);
         self.details_open = false;
         self.close_slash_palette();
@@ -206,10 +337,14 @@ impl UtterApp {
 
     fn reset_to_empty_state(&mut self, cx: &mut Context<Self>) {
         self.reset_chat_motion();
-        self.active_id = None;
-        self.restore_edit_draft(cx);
+        if self.active_id.is_some() {
+            self.save_current_tab_draft(cx);
+            self.active_id = None;
+            self.load_tab_draft(&TabDraftKey::Pending, cx);
+        } else {
+            self.restore_edit_draft(cx);
+        }
         self.renaming_chat_id = None;
-        self.pending_skill = None;
         self.close_settings_silent(cx);
         self.details_open = false;
         self.close_slash_palette();
@@ -235,6 +370,7 @@ impl UtterApp {
             cx.notify();
             return;
         }
+        self.approvals.pending = None;
         let active_still_open = self
             .active_id
             .as_deref()
@@ -273,8 +409,12 @@ impl UtterApp {
             }
             TabTarget::Pending => {
                 close_other_tabs_in_lists(&mut self.open_tabs, &self.pinned_tabs, None);
+                if self.active_id.is_some() {
+                    self.save_current_tab_draft(cx);
+                    self.active_id = None;
+                    self.load_tab_draft(&TabDraftKey::Pending, cx);
+                }
                 self.new_tab_pending = true;
-                self.active_id = None;
                 self.reconcile_active_after_bulk_close(None, cx);
             }
         }
@@ -408,7 +548,7 @@ impl UtterApp {
     pub fn open_tab_in_terminal(&mut self, cx: &mut Context<Self>) {
         self.tab_context_menu = None;
         let dir = self
-            .permission_engine
+            .chat_permissions(self.active_id.as_deref())
             .roots()
             .iter()
             .find(|p| p.is_dir())
@@ -468,9 +608,12 @@ impl UtterApp {
     /// Ctrl+W: closes the active tab (or the pending "New chat" pseudo-tab).
     pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         if self.new_tab_pending {
+            self.approvals.pending = None;
+            self.pending_project = None;
+            self.clear_current_composer_draft(cx);
+            self.tab_drafts.remove(&TabDraftKey::Pending);
             if self.open_tabs.is_empty() {
                 self.new_tab_pending = false;
-                self.restore_edit_draft(cx);
                 self.persist();
                 cx.notify();
             } else {
@@ -498,7 +641,9 @@ impl UtterApp {
         }
         self.ensure_chat_loaded(&id, cx);
         self.reset_chat_motion();
+        self.save_current_tab_draft(cx);
         self.active_id = Some(id.clone());
+        self.load_tab_draft(&TabDraftKey::Chat(id.clone()), cx);
         self.record_recent_chat(&id);
         self.restore_prediction();
         if self
@@ -515,16 +660,15 @@ impl UtterApp {
         // A rename left open on the previous chat must not linger: its Esc/Enter
         // handlers would act on a chat that is no longer displayed.
         self.renaming_chat_id = None;
-        // The composer persists across chat switches; an edit session ended by
-        // switching must give the stashed draft back, not swallow it.
-        self.restore_edit_draft(cx);
-        self.pending_skill = None;
         self.close_settings_silent(cx);
         self.details_open = false;
         self.close_slash_palette();
         self.thread_find_open = false;
         self.thread_find_query.clear();
         self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
+        if let Some(cache) = self.books_cache.as_mut() {
+            cache.clear_current();
+        }
         self.messages_scroll.set_follow_mode(FollowMode::Tail);
         self.trim_markdown_cache();
         self.unload_inactive_chats();
@@ -544,6 +688,7 @@ impl UtterApp {
                 self.renaming_chat_id = None;
             }
             let removed = self.chats.remove(pos);
+            self.approvals.by_chat.remove(id);
             self.chats_rev += 1;
             self.recent_chats.retain(|cid| cid != id);
             self.settings
@@ -565,9 +710,10 @@ impl UtterApp {
                 self.open_tabs.remove(tp);
             }
             self.pinned_tabs.retain(|p| p != id);
+            self.tab_drafts.remove(&TabDraftKey::Chat(id.to_owned()));
             if deleting_active {
                 self.reset_chat_motion();
-                self.restore_edit_draft(cx);
+                self.clear_current_composer_draft(cx);
                 self.thread_find_open = false;
                 self.thread_find_query.clear();
                 self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
@@ -587,7 +733,10 @@ impl UtterApp {
                 self.active_id = neighbor;
                 if let Some(a) = &self.active_id.clone() {
                     self.ensure_chat_loaded(a, cx);
+                    self.load_tab_draft(&TabDraftKey::Chat(a.clone()), cx);
                     self.record_recent_chat(a);
+                } else {
+                    self.load_tab_draft(&TabDraftKey::Pending, cx);
                 }
                 self.restore_prediction();
                 if let Some(a) = &self.active_id
@@ -618,6 +767,7 @@ impl UtterApp {
         cx: &mut Context<Self>,
     ) {
         self.reset_chat_motion();
+        self.save_current_tab_draft(cx);
         let idx = pos.min(self.chats.len());
         let id = chat.id.clone();
         if chat.messages.is_empty() {
@@ -626,6 +776,7 @@ impl UtterApp {
         self.chats.insert(idx, chat);
         self.chats_rev += 1;
         self.active_id = Some(id.clone());
+        self.load_tab_draft(&TabDraftKey::Chat(id.clone()), cx);
         self.record_recent_chat(&id);
         self.restore_prediction();
         // Undo re-opens the restored chat as a tab.
@@ -633,9 +784,7 @@ impl UtterApp {
             self.open_tabs.push(id);
         }
         self.new_tab_pending = false;
-        self.restore_edit_draft(cx);
         self.renaming_chat_id = None;
-        self.pending_skill = None;
         self.close_settings_silent(cx);
         self.details_open = false;
         self.close_slash_palette();
@@ -646,6 +795,134 @@ impl UtterApp {
         self.trim_markdown_cache();
         self.persist();
         cx.notify();
+    }
+
+    /// Branches `chat_id` up through `message_id` into a new standalone
+    /// conversation opened in a neighboring tab.
+    pub fn fork_from_message(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        custom_title: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.settings.language;
+        if self.is_generating(chat_id) {
+            self.show_toast(lang.toast_stop_before_fork(), None, cx);
+            return;
+        }
+        if !self.ensure_chat_loaded(chat_id, cx) {
+            return;
+        }
+        let Some(source) = self.chats.iter().find(|c| c.id == chat_id).cloned() else {
+            return;
+        };
+        let title = custom_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                fork_title(&source.title, self.chats.iter().map(|c| c.title.as_str()))
+            });
+        let now_ms = Utc::now().timestamp_millis();
+        let Some(forked) = fork_conversation_at(&source, message_id, title.clone(), now_ms) else {
+            self.show_toast(lang.toast_fork_empty(), None, cx);
+            return;
+        };
+        let new_id = forked.id.clone();
+
+        self.save_current_tab_draft(cx);
+        self.reset_chat_motion();
+        self.chats.insert(0, Arc::new(forked));
+        self.chats_rev += 1;
+
+        // Place the branch tab right beside the parent tab when open (respecting pinned prefix).
+        let insert_pos = self
+            .open_tabs
+            .iter()
+            .position(|t| t == chat_id)
+            .map(|p| {
+                (p + 1)
+                    .max(self.pinned_tabs.len())
+                    .min(self.open_tabs.len())
+            })
+            .unwrap_or(self.open_tabs.len());
+        self.open_tabs.insert(insert_pos, new_id.clone());
+        normalize_tab_order(&mut self.open_tabs, &mut self.pinned_tabs);
+
+        self.active_id = Some(new_id.clone());
+        self.new_tab_pending = false;
+        self.load_tab_draft(&TabDraftKey::Chat(new_id.clone()), cx);
+        self.record_recent_chat(&new_id);
+        self.renaming_chat_id = None;
+        self.close_settings_silent(cx);
+        self.details_open = false;
+        self.close_slash_palette();
+        self.thread_find_open = false;
+        self.thread_find_query.clear();
+        self.thread_find_input.update(cx, |ti, cx| ti.clear(cx));
+        if let Some(cache) = self.books_cache.as_mut() {
+            cache.clear_current();
+        }
+        self.messages_scroll.set_follow_mode(FollowMode::Tail);
+        self.pending_composer_focus = true;
+        self.trim_markdown_cache();
+        self.unload_inactive_chats();
+        self.persist();
+        let msg = lang.toast_forked(&title);
+        self.show_toast(msg, None, cx);
+        cx.notify();
+    }
+
+    /// Branches a chat from its latest message (used by `/fork`, sidebar menu,
+    /// and Command Palette).
+    pub fn fork_chat_latest(
+        &mut self,
+        chat_id: &str,
+        custom_title: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.settings.language;
+        if self.is_generating(chat_id) {
+            self.show_toast(lang.toast_stop_before_fork(), None, cx);
+            return;
+        }
+        if !self.ensure_chat_loaded(chat_id, cx) {
+            return;
+        }
+        let last_msg_id = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .and_then(|c| c.messages.last())
+            .map(|m| m.id.clone());
+        match last_msg_id {
+            Some(msg_id) => self.fork_from_message(chat_id, &msg_id, custom_title, cx),
+            None => self.show_toast(lang.toast_fork_empty(), None, cx),
+        }
+    }
+
+    /// Toggles sidebar pinning for `id` (independent of tab-strip pinning).
+    pub fn toggle_pin_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(c) = self.chat_mut(id) else {
+            return;
+        };
+        c.pinned = !c.pinned;
+        self.persist();
+        cx.notify();
+    }
+
+    /// Counts direct child branches created from `chat_id`.
+    pub fn child_branches_of(&self, chat_id: &str) -> Vec<(String, String)> {
+        self.chats
+            .iter()
+            .filter(|c| {
+                c.forked_from
+                    .as_ref()
+                    .is_some_and(|origin| origin.parent_chat_id == chat_id)
+            })
+            .map(|c| (c.id.clone(), c.title.clone()))
+            .collect()
     }
 
     /// Starts the inline rename flow. Returns `false` (and shows a toast) while a
@@ -692,7 +969,8 @@ impl UtterApp {
 mod tests {
     use super::{
         close_all_tabs_in_lists, close_left_tabs_in_lists, close_other_tabs_in_lists,
-        close_right_tabs_in_lists, normalize_tab_order, toggle_pin_in_lists,
+        close_right_tabs_in_lists, fork_conversation_at, fork_title, normalize_tab_order,
+        toggle_pin_in_lists,
     };
 
     fn v(items: &[&str]) -> Vec<String> {
@@ -768,5 +1046,84 @@ mod tests {
         assert!(open.is_empty());
         assert!(pinned.is_empty());
         assert!(!pending);
+    }
+
+    #[test]
+    fn fork_title_increments_and_avoids_nested_branch_suffixes() {
+        assert_eq!(fork_title("Design Review", []), "Design Review (branch)");
+        assert_eq!(
+            fork_title("Design Review", ["Design Review (branch)"]),
+            "Design Review (branch 2)"
+        );
+        assert_eq!(
+            fork_title(
+                "Design Review (branch)",
+                ["Design Review (branch)", "Design Review (branch 2)"]
+            ),
+            "Design Review (branch 3)"
+        );
+        assert_eq!(
+            fork_title("Design Review (branch 2)", ["design review (branch)"]),
+            "Design Review (branch 2)"
+        );
+    }
+
+    #[test]
+    fn fork_conversation_slices_remaps_ids_compaction_and_preserves_tool_pairs() {
+        use crate::models::{CompactionState, Conversation, SkillId};
+        let source: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "parent-1",
+            "title": "Architecture",
+            "createdAt": 10,
+            "updatedAt": 20,
+            "skill": "book",
+            "pinned": true,
+            "folder": "Work",
+            "tags": ["rust", "design"],
+            "compaction": {
+                "summary": "Earlier summary",
+                "throughMessageId": "m2",
+                "createdAt": 15,
+                "savedTokens": 500
+            },
+            "messages": [
+                {"id": "m1", "role": "user", "content": "Q1"},
+                {"id": "m2", "role": "assistant", "content": "A1"},
+                {"id": "m3", "role": "assistant", "content": "", "toolCalls": [
+                    {"id": "tc1", "callType": "function", "name": "read_file", "arguments": "{}"}
+                ]},
+                {"id": "m4", "role": "tool", "content": "file body", "toolCallId": "tc1"},
+                {"id": "m5", "role": "assistant", "content": "A2"},
+                {"id": "m6", "role": "user", "content": "Q3"}
+            ]
+        }))
+        .unwrap();
+
+        // Forking before the compaction boundary drops compaction.
+        let early = fork_conversation_at(&source, "m1", "Branch 1".into(), 99).unwrap();
+        assert_ne!(early.id, source.id);
+        assert_eq!(early.messages.len(), 1);
+        assert_ne!(early.messages[0].id, "m1");
+        assert!(early.compaction.is_none());
+        assert!(!early.pinned);
+        assert_eq!(early.folder.as_deref(), Some("Work"));
+        assert_eq!(early.tags, vec!["rust", "design"]);
+        assert_eq!(early.skill, Some(SkillId::Book));
+        let origin = early.forked_from.as_ref().unwrap();
+        assert_eq!(origin.parent_chat_id, "parent-1");
+        assert_eq!(origin.from_message_id, "m1");
+        assert_eq!(origin.message_count, 1);
+
+        // Forking on an assistant tool-call message extends past its tool result
+        // so tool pairing stays valid, and remaps compaction through_message_id.
+        let mid = fork_conversation_at(&source, "m3", "Branch 2".into(), 100).unwrap();
+        assert_eq!(mid.messages.len(), 4);
+        assert_eq!(mid.messages[3].content, "file body");
+        let comp: &CompactionState = mid.compaction.as_ref().unwrap();
+        assert_eq!(comp.through_message_id, mid.messages[1].id);
+        assert_ne!(comp.through_message_id, "m2");
+
+        // Missing message ID yields None.
+        assert!(fork_conversation_at(&source, "missing", "x".into(), 101).is_none());
     }
 }

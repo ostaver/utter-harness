@@ -1615,9 +1615,20 @@ impl UtterApp {
             };
             let hp_tab = self.hover_p(&body_key, HOVER_CONTROL, cx);
             let hp_close = self.hover_p(&close_key, HOVER_CONTROL, cx);
-            let is_generating = chat_id_opt
+            let run = chat_id_opt
                 .as_deref()
-                .is_some_and(|id| self.is_generating(id));
+                .and_then(|id| self.generations.get(id));
+            let has_draft = !is_active
+                && chat_id_opt
+                    .as_deref()
+                    .is_some_and(|id| self.has_saved_tab_draft(Some(id)));
+            let tab_tooltip = if let Some(run) = run {
+                format!("{title} · {}", run.status.label(text))
+            } else if has_draft {
+                format!("{title} · {}", text.tab_has_draft())
+            } else {
+                title.clone()
+            };
             let base_inactive_bg = hover_mix(theme.sidebar, theme.surface_2, 0.48 * cf);
             let inactive_bg =
                 hover_mix(base_inactive_bg, theme.surface_2, hp_tab * (0.7 + 0.3 * cf));
@@ -1634,8 +1645,10 @@ impl UtterApp {
 
             let icon_only_pinned = is_pinned && tab_w < PINNED_ICON_ONLY_THRESHOLD;
             let hide_close_idle = !is_pinned && !is_active && tab_w < TAB_CLOSE_HIDE_THRESHOLD;
-            let show_close_overlay = hide_close_idle && (hp_tab > 0.05 || hp_close > 0.05);
-            let show_close_inline = !is_pinned && !hide_close_idle;
+            let hovered = hp_tab > 0.05 || hp_close > 0.05;
+            let show_close_overlay = hide_close_idle && hovered && run.is_none();
+            let show_close_inline = !is_pinned && (!hide_close_idle || (hovered && run.is_some()));
+            let compact_run = run.is_some() && tab_w < TAB_CLOSE_HIDE_THRESHOLD;
             let pad_left = if icon_only_pinned {
                 6.0
             } else if tab_w < TAB_CLOSE_HIDE_THRESHOLD {
@@ -1718,7 +1731,7 @@ impl UtterApp {
 
             let inner = div()
                 .id(ElementId::Name(elem_id.into()))
-                .hint_text(title.clone(), cx)
+                .hint_text(tab_tooltip, cx)
                 .relative()
                 .flex()
                 .items_end()
@@ -1796,7 +1809,9 @@ impl UtterApp {
                         .flex()
                         .items_center()
                         .when(icon_only_pinned, |el| el.justify_center())
-                        .gap(if icon_only_pinned {
+                        .gap(if compact_run {
+                            spacing::XXS
+                        } else if icon_only_pinned {
                             spacing::XS
                         } else {
                             spacing::SM
@@ -1804,8 +1819,16 @@ impl UtterApp {
                         .w_full()
                         .h(px(TAB_INACTIVE_HEIGHT))
                         .mb(px(tab_mb))
-                        .pl(px(pad_left))
-                        .pr(px(pad_right))
+                        .pl(if compact_run {
+                            spacing::XS
+                        } else {
+                            px(pad_left)
+                        })
+                        .pr(if compact_run {
+                            spacing::XS
+                        } else {
+                            px(pad_right)
+                        })
                         .rounded(radius::MD)
                         .when(cf > 0.01 && active_p < 0.99, |el| {
                             el.border(px(STAGE_BORDER)).border_color(with_alpha(
@@ -1816,13 +1839,13 @@ impl UtterApp {
                         .when(active_p < 0.99, |el| {
                             el.bg(with_alpha(inactive_bg, 1.0 - active_p))
                         })
-                        .when(is_generating, |el| {
+                        .when(run.is_none() && has_draft, |el| {
                             el.child(
                                 div()
-                                    .size(px(6.0))
+                                    .size(px(5.0))
                                     .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(theme.accent),
+                                    .rounded(px(1.5))
+                                    .bg(with_alpha(theme.accent, 0.72)),
                             )
                         })
                         .when(!icon_only_pinned, |el| {
@@ -1842,6 +1865,9 @@ impl UtterApp {
                                     .whitespace_nowrap()
                                     .child(title),
                             )
+                        })
+                        .when_some(run, |el, run| {
+                            el.child(run.tab_marker.element(self, theme.fg, cx))
                         })
                         .when(is_pinned || show_close_inline || show_close_overlay, |el| {
                             if show_close_overlay {
@@ -1989,6 +2015,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
         })
     }

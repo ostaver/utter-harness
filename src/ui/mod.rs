@@ -1,7 +1,9 @@
 pub mod animations;
 pub mod app;
 mod book_cache;
+mod chat_permissions;
 mod chat_start_suggestions;
+pub mod command_palette;
 mod completion;
 pub mod composer;
 mod conversations;
@@ -15,6 +17,7 @@ pub mod intro;
 pub mod markdown;
 pub mod messages;
 pub mod modals;
+mod performance_metrics;
 mod predictive_typing_suggestions;
 pub mod quick_overlay;
 pub mod settings;

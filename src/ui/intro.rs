@@ -423,9 +423,7 @@ impl UtterApp {
             .occlude()
             .bg(theme.sidebar)
             .opacity(1.0 - close)
-            .child(crate::ui::animations::render_slant_backdrop_inset(
-                theme, 0.0,
-            ))
+            .child(crate::ui::animations::render_slant_backdrop(theme))
             .when_some(splash, |el, splash| el.child(splash))
             .when_some(card, |el, card| el.child(card))
             .when(closing, |el| el.child(div().absolute().inset_0().occlude()))
@@ -744,9 +742,7 @@ impl UtterApp {
                 el.border_r(px(1.5)).border_color(theme.line)
             })
             .overflow_hidden()
-            .child(crate::ui::animations::render_slant_backdrop_inset(
-                theme, 0.0,
-            ))
+            .child(crate::ui::animations::render_slant_backdrop(theme))
             .child(
                 div()
                     .absolute()
@@ -1397,6 +1393,7 @@ impl UtterApp {
 
     fn intro_visual_provider(&self, theme: UtterTheme, mode: MotionMode, t: f32) -> AnyElement {
         let host = match self.effective_provider_mode() {
+            ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             ProviderMode::ChatGpt => "chatgpt.com".to_string(),
             ProviderMode::ApiKey => {
                 host_of(self.env.effective_api_base_url(&self.settings)).to_string()
@@ -1686,9 +1683,16 @@ impl UtterApp {
             cx,
         );
 
+        let local_seg = self.intro_seg(
+            "intro:provider-local",
+            text.local_mode(),
+            mode == ProviderMode::Local,
+            |this, cx| this.set_provider_mode(ProviderMode::Local, cx),
+            cx,
+        );
         let switcher = div()
             .w_full()
-            .max_w(px(230.0))
+            .max_w(px(360.0))
             .flex()
             .gap_1()
             .p_1()
@@ -1698,9 +1702,12 @@ impl UtterApp {
             })
             .bg(theme.surface)
             .child(chatgpt_seg)
+            .child(local_seg)
             .child(apikey_seg);
 
-        let body = if mode == ProviderMode::ChatGpt {
+        let body = if mode == ProviderMode::Local {
+            self.local_controls(cx)
+        } else if mode == ProviderMode::ChatGpt {
             let signed_in = self.settings.chatgpt_auth.is_signed_in();
             let signing_in = self.chatgpt_signing_in();
             let hp_cta = self.hover_p("intro:chatgpt-signin", HOVER_CONTROL, cx);

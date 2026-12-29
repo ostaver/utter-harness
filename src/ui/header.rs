@@ -17,12 +17,55 @@ impl UtterApp {
     ) -> impl IntoElement {
         let theme = self.theme();
         let text = self.settings.language;
-        let active_title = self
-            .active_chat()
+        let active = self.active_chat();
+        let title = active
             .filter(|c| !c.messages.is_empty())
-            .map(|c| c.title.clone())
+            .map(|c| c.title.as_str());
+        let project = self.project_name(self.active_id.as_deref());
+        let active_title = match (project, title) {
+            (Some(name), Some(title)) => format!("{name}  /  {title}"),
+            (Some(name), None) => name.to_owned(),
+            (None, title) => title.unwrap_or_default().to_owned(),
+        };
+        let model_badge = if self.effective_provider_mode() == crate::models::ProviderMode::Local {
+            let model = self.effective_model();
+            let label = if model.is_empty() {
+                self.settings.local_runtime.label()
+            } else {
+                model
+            };
+            let runtime = self.settings.local_runtime.label();
+            match self.effective_context_window() {
+                Some(n) => format!(
+                    "{runtime} · {label} · {}",
+                    crate::usage::format_compact_tokens(n)
+                ),
+                None if model.is_empty() => self.settings.language.local_mode().to_owned(),
+                None => format!("{runtime} · {label}"),
+            }
+        } else {
+            self.effective_model().to_owned()
+        };
+        let forked_origin = self
+            .active_chat()
+            .and_then(|c| c.forked_from.clone())
+            .map(|origin| {
+                let parent_exists = self.chats.iter().any(|c| c.id == origin.parent_chat_id);
+                let live_title = self
+                    .chats
+                    .iter()
+                    .find(|c| c.id == origin.parent_chat_id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or(origin.parent_title);
+                (origin.parent_chat_id, live_title, parent_exists)
+            });
+        let child_branches = self
+            .active_id
+            .as_deref()
+            .map(|id| self.child_branches_of(id))
             .unwrap_or_default();
-        let model_badge = self.effective_model().to_owned();
+        let hp_fork_parent = self.hover_p("hdr:fork-parent", HOVER_CONTROL, cx);
+        let hp_fork_child = self.hover_p("hdr:fork-child", HOVER_CONTROL, cx);
         let collapsed_p = 1.0 - self.sidebar_anim;
         let motion = self.settings.motion;
         let hp_expand = self.hover_p("hdr:expand", HOVER_ICON, cx);
@@ -147,25 +190,186 @@ impl UtterApp {
                         ),
                 )
             })
-            // Active chat title
+            // Active chat title + optional branch provenance / child branch pill
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(typography::BODY)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg)
-                    .child(active_title),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(typography::BODY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .child(active_title),
+                    )
+                    .when_some(forked_origin, |el, (parent_id, parent_title, exists)| {
+                        let label = text.forked_from_parent(&parent_title);
+                        let tooltip = text.forked_from_tooltip(&parent_title);
+                        el.child(
+                            div()
+                                .id("hdr-fork-origin")
+                                .hint_text(tooltip, cx)
+                                .flex_shrink_0()
+                                .max_w(px(200.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(radius::SM)
+                                .border(px(theme.border_width()))
+                                .border_color(if exists {
+                                    hover_mix(theme.hairline(), theme.accent, hp_fork_parent)
+                                } else {
+                                    theme.hairline()
+                                })
+                                .bg(if exists {
+                                    hover_mix(theme.surface_2, theme.accent_soft, hp_fork_parent)
+                                } else {
+                                    theme.surface_2
+                                })
+                                .when(exists, |b| {
+                                    b.cursor_pointer()
+                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                            this.set_hover("hdr:fork-parent", *hovered, cx);
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select_chat(parent_id.clone(), cx);
+                                            }),
+                                        )
+                                })
+                                .child(
+                                    svg()
+                                        .path("icons/git-branch.svg")
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(if exists {
+                                            hover_mix(theme.muted, theme.accent_ink, hp_fork_parent)
+                                        } else {
+                                            theme.muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if exists {
+                                            hover_mix(theme.muted, theme.accent_ink, hp_fork_parent)
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .child(label),
+                                ),
+                        )
+                    })
+                    .when(!child_branches.is_empty(), |el| {
+                        let first_child_id = child_branches[0].0.clone();
+                        let tooltip = child_branches
+                            .iter()
+                            .map(|(_, t)| t.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let badge = text.branch_count_badge(child_branches.len());
+                        el.child(
+                            div()
+                                .id("hdr-fork-children")
+                                .hint_text(tooltip, cx)
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(radius::SM)
+                                .border(px(theme.border_width()))
+                                .border_color(hover_mix(
+                                    theme.hairline(),
+                                    theme.accent,
+                                    hp_fork_child,
+                                ))
+                                .bg(hover_mix(theme.surface_2, theme.accent_soft, hp_fork_child))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    this.set_hover("hdr:fork-child", *hovered, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.select_chat(first_child_id.clone(), cx);
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/git-branch.svg")
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(hover_mix(
+                                            theme.muted,
+                                            theme.accent_ink,
+                                            hp_fork_child,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hover_mix(
+                                            theme.muted,
+                                            theme.accent_ink,
+                                            hp_fork_child,
+                                        ))
+                                        .child(badge),
+                                ),
+                        )
+                    }),
             )
-            // Right controls: Export, Settings, Model Badge (Details)
+            // Right controls: Dev build badge, Export, Settings, Model Badge (Details)
             .child({
                 let can_export = self.active_chat().is_some_and(|c| !c.messages.is_empty());
+                let is_dev_build = crate::updater::is_development_build();
                 div()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
                     .gap_1p5()
+                    .when(is_dev_build, |el| {
+                        el.child(
+                            div()
+                                .id("hdr-dev-build-badge")
+                                .hint(text.dev_build_badge_tooltip(), cx)
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(radius::XS)
+                                .border(px(theme.border_width()))
+                                .border_color(if theme.contrast {
+                                    Hsla::from(theme.accent)
+                                } else {
+                                    with_alpha(theme.accent, 0.35)
+                                })
+                                .bg(theme.accent_soft)
+                                .font_family(FONT_MONO)
+                                .text_size(typography::MICRO)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.accent_ink)
+                                .whitespace_nowrap()
+                                .child(text.dev_build_badge()),
+                        )
+                    })
                     .child(
                         div()
                             .id("export-chat-btn")
@@ -318,6 +522,7 @@ impl UtterApp {
                                     if this.details_open {
                                         this.close_settings(cx);
                                         this.start_header_popover(PopoverExit::Details);
+                                        this.maybe_refresh_usage_quota(cx);
                                     }
                                     cx.notify();
                                 }),
@@ -362,7 +567,6 @@ impl UtterApp {
         let text = self.settings.language;
         let breakdown = self.context_breakdown();
         let limit = breakdown.limit;
-        let model = self.effective_model().to_owned();
         let fmt = crate::usage::format_compact_tokens;
 
         let pct = limit
@@ -403,7 +607,16 @@ impl UtterApp {
         };
         let headline_right = match limit {
             Some(max) => text.context_of_limit(&fmt(breakdown.total as u64), &fmt(max)),
-            None => model.clone(),
+            None => {
+                let model = self.effective_model();
+                if model.is_empty()
+                    && self.effective_provider_mode() == crate::models::ProviderMode::Local
+                {
+                    self.settings.local_runtime.label().to_owned()
+                } else {
+                    model.to_owned()
+                }
+            }
         };
         let free_label = match limit {
             Some(max) => fmt(max.saturating_sub(breakdown.total as u64)),
@@ -476,7 +689,7 @@ impl UtterApp {
                 div()
                     .w_full()
                     .h(px(5.0))
-                    .rounded_full()
+                    .rounded(radius::XS / 2.0)
                     .bg(theme.surface_2)
                     .overflow_hidden()
                     .flex()
@@ -497,7 +710,7 @@ impl UtterApp {
                         div()
                             .size(px(7.0))
                             .flex_shrink_0()
-                            .rounded_full()
+                            .rounded(radius::XS / 2.0)
                             .bg(instr_color),
                         text.context_instructions_tools(),
                         fmt(breakdown.instructions_and_tools as u64),
@@ -507,7 +720,7 @@ impl UtterApp {
                         div()
                             .size(px(7.0))
                             .flex_shrink_0()
-                            .rounded_full()
+                            .rounded(radius::XS / 2.0)
                             .bg(conv_color),
                         text.context_conversation(),
                         fmt(breakdown.conversation as u64),
@@ -517,7 +730,7 @@ impl UtterApp {
                         div()
                             .size(px(7.0))
                             .flex_shrink_0()
-                            .rounded_full()
+                            .rounded(radius::XS / 2.0)
                             .border(px(1.5))
                             .border_color(theme.muted),
                         text.context_free(),
@@ -526,156 +739,69 @@ impl UtterApp {
                     )),
             );
 
-        let now_unix = chrono::Utc::now().timestamp();
-        let quota_header = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.provider_label.clone())
-            .unwrap_or(model);
-        let quota_windows = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.windows.clone())
-            .unwrap_or_default();
-
-        let mut usage_section = div()
-            .px_4()
-            .py_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(typography::CAPTION)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted)
-                    .child(text.settings_tab_usage()),
-            )
-            .child(
-                div()
-                    .truncate()
-                    .text_size(typography::MD)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg)
-                    .child(quota_header),
-            );
-
-        if !quota_windows.is_empty() {
-            for w in quota_windows {
-                let rem = w.remaining_percent();
-                let reset_text = w.format_reset(now_unix).map(|cd| text.usage_resets_in(&cd));
-                let ring_fill: Hsla = if rem == 0 {
-                    with_alpha(theme.muted, 0.30)
-                } else if rem <= 20 {
-                    theme.accent.into()
-                } else {
-                    theme.diff_add().into()
-                };
-                usage_section = usage_section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(typography::SM)
-                                        .text_color(theme.muted)
-                                        .child(w.label),
-                                )
-                                .when_some(reset_text, |el, rs| {
-                                    el.child(
-                                        div()
-                                            .text_size(typography::CAPTION)
-                                            .text_color(theme.muted)
-                                            .child(rs),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(typography::CAPTION)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if rem <= 10 {
-                                            theme.accent_ink
-                                        } else {
-                                            theme.fg
-                                        })
-                                        .child(text.usage_percent_left(rem)),
-                                )
-                                .child(super::composer::render_progress_ring(
-                                    14.0,
-                                    1.8,
-                                    rem as f32 / 100.0,
-                                    with_alpha(theme.muted, 0.30),
-                                    ring_fill,
-                                )),
-                        ),
-                );
-            }
-        } else {
-            let activity = self.activity_summary();
-            let local_rows = [
-                (
-                    text.usage_window_5h(),
-                    activity.rolling_5h.requests,
-                    activity.rolling_5h.tokens,
-                ),
-                (
-                    text.usage_window_7d(),
-                    activity.rolling_7d.requests,
-                    activity.rolling_7d.tokens,
-                ),
-            ];
-            for (label, reqs, toks) in local_rows {
-                usage_section = usage_section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(typography::SM)
-                                .text_color(theme.muted)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::CAPTION)
-                                .text_color(theme.fg)
-                                .child(format!(
-                                    "{} · {}",
-                                    text.usage_requests_count(reqs),
-                                    fmt(toks)
-                                )),
-                        ),
-                );
-            }
-        }
-
         div()
             .w(px(304.0))
             .flex()
             .flex_col()
             .child(context_section)
             .child(div().w_full().h(px(1.0)).bg(theme.hairline()))
-            .child(usage_section)
+            .child(self.render_usage_report(theme, None, true).px_4().py_3())
+    }
+
+    pub(super) fn render_context_popover(
+        &mut self,
+        at: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme();
+        let motion = self.settings.motion;
+        let (alpha, rise) = motion.reveal(MotionCue::PopoverIn, self.motion_age(at));
+        let card = self
+            .context_hint_body()
+            .id("context-popover")
+            .occlude()
+            .rounded(radius::MD)
+            .border(px(theme.border_width()))
+            .border_color(theme.border_strong())
+            .bg(theme.surface)
+            .shadow(theme.shadow_lg())
+            .opacity(alpha)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("context-popover-dismiss")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_popover_opened = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_popover_opened = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                anchored()
+                    .attach(self.context_popover_anchor.get(), Anchor::TopRight)
+                    .anchor(Anchor::BottomRight)
+                    .offset(point(px(0.0), px(-10.0 + rise * motion.travel(6.0, 2.0))))
+                    .snap_to_window_with_margin(px(12.0))
+                    .child(card),
+            )
+            .into_any_element()
     }
 
     fn session_rows<P: ParentElement + FluentBuilder>(&self, panel: P, msg_count: usize) -> P {
@@ -770,7 +896,13 @@ impl UtterApp {
                 text.session_override_badge()
             )
         } else {
-            self.effective_model().to_owned()
+            let m = self.effective_model();
+            if m.is_empty() && self.effective_provider_mode() == crate::models::ProviderMode::Local
+            {
+                self.settings.local_runtime.label().to_owned()
+            } else {
+                m.to_owned()
+            }
         };
         let ctx_win = self.effective_context_window();
         let used_tokens = self.estimate_chat_tokens();

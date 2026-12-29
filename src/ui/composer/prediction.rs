@@ -105,8 +105,12 @@ impl UtterApp {
             return None;
         }
         let input = self.composer_input.read(cx);
-        if let Some(command) = self.slash_palette.selected() {
-            let suffix = command.trigger.strip_prefix(&input.value)?;
+        if let Some(sel) = self.slash_palette.selected_item() {
+            let trigger: std::borrow::Cow<'_, str> = match sel {
+                super::SlashSelection::Command(cmd) => cmd.trigger.into(),
+                super::SlashSelection::LocalSkill(skill) => format!("/skill:{}", skill.name).into(),
+            };
+            let suffix = trigger.strip_prefix(&input.value)?.to_owned();
             return (!suffix.is_empty() && at_draft_end(input)).then(|| InlineHint {
                 suffix: suffix.into(),
                 marker: None,

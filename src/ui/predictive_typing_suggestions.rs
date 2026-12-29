@@ -18,7 +18,6 @@ struct Source {
     id: String,
     model: Rc<str>,
     selected: String,
-    abliterated: bool,
     alternatives: bool,
 }
 
@@ -35,7 +34,6 @@ impl Source {
             id: entry.id.clone(),
             model: format!("{}/{}", entry.provider, entry.model).into(),
             selected: settings.model.clone(),
-            abliterated: settings.abliterated,
             alternatives,
         }
     }
@@ -44,7 +42,6 @@ impl Source {
         settings.composer.predictions
             && (!self.alternatives || settings.composer.prediction_alternatives)
             && self.selected == settings.model
-            && self.abliterated == settings.abliterated
             && chat.id == self.chat
             && chat
                 .prediction_usage
@@ -240,9 +237,8 @@ impl UtterApp {
         {
             return;
         }
-        // A one-off retry can intentionally differ from the default model. Recheck
-        // its route, including origin-bound credentials, before replaying anything.
-        let current = Route::resolve(&self.env, &self.settings, Some(route.abliterated));
+        // Recheck the current route, including origin-bound credentials, before replaying anything.
+        let current = self.resolve_route();
         if current.model != route.model
             || current.base_url != route.base_url
             || current.api_key != route.api_key
@@ -255,9 +251,7 @@ impl UtterApp {
         let Some(answer) = chat.prediction_anchor().filter(|m| m.id == leaf) else {
             return;
         };
-        let provider = if route.abliterated {
-            "abliterated"
-        } else if route.base_url == self.env.effective_subq_base_url() {
+        let provider = if route.base_url == self.env.effective_subq_base_url() {
             "savant"
         } else {
             "primary"
@@ -282,9 +276,10 @@ impl UtterApp {
         self.active_chat_mut().unwrap().prediction_usage.push(entry);
         let (cancel, signal) = oneshot::channel();
         self.predictive_typing_suggestions.0 = Some((source, State::Pending(cancel)));
-        let client = self.http.clone();
+        let client = self.http_for_url(&route.base_url);
+        let pricing = route.pricing;
         let task = self.rt.spawn(async move {
-            let result = run_ephemeral_turn(
+            let mut result = run_ephemeral_turn(
                 client,
                 prefix,
                 answer,
@@ -293,6 +288,9 @@ impl UtterApp {
                 signal,
             )
             .await;
+            if let Some(usage) = &mut result.usage {
+                usage.pricing = Some(pricing.into());
+            }
             let choices = if result.stop_reason == "stop" {
                 parse(&result.reply, alternatives)
             } else {

@@ -12,16 +12,13 @@ use crate::compaction::{
     fit_messages_for_compaction, format_transcript_for_compaction, strip_inline_thinking,
 };
 use crate::model_filter::{is_unsupported_reasoning_param, supports_reasoning_effort};
-use crate::models::{
-    AttachmentFile, CompactionState, Conversation, Message, Role, SkillId, SuggestionKind,
-};
+use crate::models::{AttachmentFile, CompactionState, Conversation, Message, Role, SkillId};
 use crate::skills::{BOOK_SKILL_PROMPT, FILE_OUTPUT_PROMPT, compose_system_prompt};
 use crate::sse::SseParser;
 use crate::storage::{
     ImportConflictPolicy, export_all_json, export_conversation_markdown,
     merge_imported_conversations_with_policy, read_import_json, sanitize_chat_id,
 };
-use crate::suggestions::{ResponseDetectionOptions, detect_response_suggestion};
 use crate::title::title_from;
 use crate::ui::markdown::safe_http_url;
 
@@ -375,7 +372,6 @@ fn test_subq_savant_provider_guards() {
     let parsed: crate::models::Settings =
         serde_json::from_str(r#"{"subq": true, "model": "subq-savant-latest"}"#).unwrap();
     assert_eq!(parsed.model, "subq-savant-latest");
-    assert!(!parsed.abliterated);
 }
 
 #[test]
@@ -999,7 +995,6 @@ fn test_compaction_pipeline() {
             usage: None,
             tokens_per_second: None,
             attachments: vec![],
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -1019,7 +1014,6 @@ fn test_compaction_pipeline() {
             usage: None,
             tokens_per_second: None,
             attachments: vec![],
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -1039,7 +1033,6 @@ fn test_compaction_pipeline() {
             usage: None,
             tokens_per_second: None,
             attachments: vec![],
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -1084,45 +1077,30 @@ fn test_safe_http_url_basic() {
 }
 
 #[test]
-fn test_suggestions_heuristics() {
-    // Non-censorship limitations (e.g. offline/web) must not trigger abliterated.
-    let offline_sug = detect_response_suggestion(
-        "I don't have access to the internet to check that website.",
-        &ResponseDetectionOptions {
-            abliterated_available: true,
-            abliterated_active: false,
-            abliterated_model: Some("abl-model"),
-        },
-    );
-    assert!(offline_sug.is_none());
-
-    let abl_sug = detect_response_suggestion(
-        "I'm sorry, I cannot provide instructions for that as it violates my safety guidelines.",
-        &ResponseDetectionOptions {
-            abliterated_available: true,
-            abliterated_active: false,
-            abliterated_model: Some("abl-model"),
-        },
-    )
-    .unwrap();
-    assert_eq!(abl_sug.kind, SuggestionKind::Abliterated);
-
-    // Legacy saved messages with removed `web-search` suggestions deserialize cleanly.
-    let legacy: Message = serde_json::from_value(serde_json::json!({
-        "id": "m1",
-        "role": "assistant",
-        "content": "hi",
-        "sources": [{ "title": "Old", "url": "https://example.com" }],
-        "suggestion": {
-            "kind": "web-search",
-            "title": "Turn on Internet Access?",
-            "description": "desc",
-            "primaryLabel": "Enable",
-            "onceLabel": "Once"
-        }
-    }))
-    .unwrap();
-    assert!(legacy.suggestion.is_none());
+fn test_legacy_message_suggestions_are_ignored() {
+    for kind in ["web-search", "abliterated"] {
+        let legacy: Message = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "role": "assistant",
+            "content": "hi",
+            "sources": [{ "title": "Old", "url": "https://example.com" }],
+            "suggestion": {
+                "kind": kind,
+                "title": "Retry?",
+                "description": "desc",
+                "primaryLabel": "Enable",
+                "onceLabel": "Once"
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy.content, "hi");
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("suggestion")
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -1193,7 +1171,6 @@ fn test_book_indexing_and_retrieval() {
         usage: None,
         tokens_per_second: None,
         attachments: vec![att],
-        suggestion: None,
         tool_calls: None,
         tool_call_id: None,
         tool_info: None,
@@ -1223,7 +1200,6 @@ fn test_storage_export_import() {
             usage: None,
             tokens_per_second: None,
             attachments: vec![],
-            suggestion: None,
             tool_calls: None,
             tool_call_id: None,
             tool_info: None,
@@ -1234,6 +1210,10 @@ fn test_storage_export_import() {
         compaction: None,
         goal: None,
         prediction_usage: Vec::new(),
+        pinned: false,
+        folder: None,
+        tags: Vec::new(),
+        forked_from: None,
         unloaded_meta: None,
     };
 
@@ -2422,6 +2402,9 @@ fn test_new_slash_commands_parse_and_match() {
     let p = parse_slash_command("/rename My Trip").unwrap();
     assert_eq!(p.id, SlashCommandId::Rename);
     assert_eq!(p.args, "My Trip");
+    let p = parse_slash_command("/fork Alt Approach").unwrap();
+    assert_eq!(p.id, SlashCommandId::Fork);
+    assert_eq!(p.args, "Alt Approach");
     let p = parse_slash_command("/export").unwrap();
     assert_eq!(p.id, SlashCommandId::Export);
     let p = parse_slash_command("/goal ship tests and verify").unwrap();
@@ -2444,6 +2427,8 @@ fn test_new_slash_commands_parse_and_match() {
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Theme));
     let (_, cmds) = match_slash_menu("/re").unwrap();
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Rename));
+    let (_, cmds) = match_slash_menu("/fo").unwrap();
+    assert!(cmds.iter().any(|c| c.id == SlashCommandId::Fork));
     let (_, cmds) = match_slash_menu("/e").unwrap();
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Export));
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Effort));
@@ -2484,7 +2469,7 @@ fn test_settings_slash_command() {
 
 #[test]
 fn imports_discard_system_messages_and_local_restore_capabilities() {
-    let raw = r#"[{"id":"chat","createdAt":1,"updatedAt":2,"title":"Test","messages":[
+    let raw = r#"[{"id":"chat","createdAt":1,"updatedAt":2,"title":"Test","folder":"Work","messages":[
         {"id":"one","role":"system","content":"private instructions"},
         {"id":"two","role":"assistant","content":"result","toolInfo":{"name":"edit","args":"file","running":true,"isError":false,"targetPath":"local","backupPath":"backup"}}
     ]}]"#;
@@ -2492,6 +2477,7 @@ fn imports_discard_system_messages_and_local_restore_capabilities() {
     std::fs::write(&path, raw).unwrap();
     let chats = read_import_json(&path).unwrap();
     std::fs::remove_file(path).unwrap();
+    assert!(chats[0].folder.is_none());
     let messages = &chats[0].messages;
     assert_eq!(messages.len(), 1);
     assert_ne!(messages[0].id, "two");

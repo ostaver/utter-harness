@@ -453,6 +453,10 @@ pub fn is_chat_capable_model(id: &str) -> bool {
         && !n.contains("transcribe")
         && !n.contains("speech")
         && !n.contains("image-gen")
+        && !n.contains("gpt-image")
+        && !n.contains("realtime")
+        && !n.contains("audio")
+        && !n.ends_with(":batch")
         && !is_subq_snap_model(&n)
         && !n.starts_with("babbage")
         && !n.starts_with("davinci")
@@ -500,39 +504,6 @@ pub fn is_unsupported_reasoning_param(status: u16, detail: &str) -> bool {
         return false;
     }
     re.is_match(detail)
-}
-
-pub fn fallback_chatgpt_models(default_model: &str) -> Vec<String> {
-    let candidates = [
-        default_model.trim(),
-        crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
-    ];
-    let mut seen = HashSet::new();
-    let mut list = Vec::with_capacity(candidates.len());
-    for item in candidates {
-        if !item.is_empty() && seen.insert(item.to_ascii_lowercase()) {
-            list.push(item.to_string());
-        }
-    }
-    list
-}
-
-pub fn fallback_picker_models(default_model: &str) -> Vec<String> {
-    let candidates = [
-        default_model.trim(),
-        "zai-glm-5-3-flash",
-        "zai-glm-5-3",
-        "zai-glm-5-4",
-        "codestral-latest",
-    ];
-    let mut seen = HashSet::new();
-    let mut list = Vec::with_capacity(candidates.len());
-    for item in candidates {
-        if !item.is_empty() && seen.insert(item.to_ascii_lowercase()) {
-            list.push(item.to_string());
-        }
-    }
-    list
 }
 
 #[cfg(test)]

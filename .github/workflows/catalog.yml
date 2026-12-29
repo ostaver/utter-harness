@@ -1,0 +1,91 @@
+name: Model catalog
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['assets/providers/**', 'assets/catalog-date.txt', '.github/workflows/catalog.yml']
+permissions:
+  contents: read
+jobs:
+  review:
+    if: github.event_name != 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Compare public feeds
+        id: compare
+        shell: bash
+        run: |
+          node --test scripts/catalog.test.mjs
+          node scripts/import-models.mjs --write > "$RUNNER_TEMP/catalog.md"
+          head -c 50000 "$RUNNER_TEMP/catalog.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $(date -u +%u) == 1 || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'weekly=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: catalog-review
+          path: ${{ runner.temp }}/catalog.md
+      - name: Validate proposed models with the desktop schema
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP 'catalog-tests'
+          $env:UTTER_STATE_DIR = Join-Path $tmp 'state'
+          $env:UTTER_ENV_FILE = Join-Path $tmp 'missing.env'
+          New-Item -ItemType Directory -Path $env:UTTER_STATE_DIR -Force | Out-Null
+          $env:TEMP = $tmp; $env:TMP = $tmp
+          foreach ($name in 'API_KEY','ABL_API_KEY','SUBQ_API_KEY','TAVILY_API_KEY') {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+          }
+          cargo test --locked -- catalog:: providers:: provider:: usage::tests
+      - name: Propose reviewed changes
+        if: steps.compare.outputs.weekly == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: automation/model-catalog
+          title: Refresh model limits, capabilities and pricing
+          commit-message: Refresh public model metadata
+          add-paths: |
+            assets/providers/*.json
+            assets/catalog-date.txt
+          body: |
+            Review the [provider-by-provider report and full artifact](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+            Check price jumps, cache and long-context rates, availability and unlisted IDs. No defaults or connections are changed automatically.
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    concurrency: catalog-publication
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: node --test scripts/catalog.test.mjs && node scripts/import-models.mjs --pack
+      - name: Publish data only to an isolated branch
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const repo = context.repo;
+            const git = github.rest.git;
+            const ref = 'heads/catalog-v1';
+            const previous = await git.getRef({...repo, ref}).catch(e => { if (e.status !== 404) throw e; });
+            const tree = ['index.json','models.json'].map(path => ({path,mode:'100644',type:'blob',content:fs.readFileSync('catalog-dist/'+path,'utf8')}));
+            const snapshot = await git.createTree({...repo,tree});
+            const commit = await git.createCommit({...repo,tree:snapshot.data.sha,message:'Publish catalog '+context.sha,parents:previous ? [previous.data.object.sha] : []});
+            if (previous) await git.updateRef({...repo,ref,sha:commit.data.sha});
+            else await git.createRef({...repo,ref:'refs/'+ref,sha:commit.data.sha});

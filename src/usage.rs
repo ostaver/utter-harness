@@ -1,26 +1,35 @@
 //! Usage quota tracking (ChatGPT/Codex WHAM + HTTP rate-limit headers) and
 //! 53-week local activity aggregation for the `/usage` dashboard.
 
-use crate::api::{MAX_RESPONSE_BODY_BYTES, read_body_capped};
-use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, base64url_decode, refresh_tokens};
-use crate::models::{ActivityUsageEvent, Conversation, Role, Usage};
+mod accounts;
+mod cache;
+mod headers;
+mod probe;
+
+use crate::models::{ActivityUsageEvent, Conversation, RequestCost, Role, Usage};
+use crate::providers::auth::chatgpt::base64url_decode;
+pub(crate) use cache::{QuotaCache, Scope};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
+pub(crate) use probe::{QuotaError, probe, supports_probe};
 use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Instant;
 
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-pub const CHATGPT_SETTINGS_USAGE_URL: &str = "https://chatgpt.com/#settings/Usage";
+pub const CHATGPT_SETTINGS_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 pub const ACTIVITY_WEEKS: usize = 53;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuotaSource {
+    Account,
+    Balance,
     WhamEndpoint,
+    CodexHeaders,
     ResponseHeaders,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub label: String,
     /// Percentage of the quota window already consumed (`0.0..=100.0`).
@@ -41,6 +50,7 @@ impl QuotaWindow {
     }
 
     /// Compact reset countdown matching `2h10m` / `3d13h` / `45m`.
+    #[cfg(test)]
     pub fn format_reset(&self, now_unix: i64) -> Option<String> {
         let reset_at = self.reset_at_unix?;
         let secs = reset_at.saturating_sub(now_unix).max(0) as u64;
@@ -48,7 +58,7 @@ impl QuotaWindow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderQuotaSnapshot {
     pub provider_label: String,
     pub plan_type: Option<String>,
@@ -124,6 +134,9 @@ fn parse_reset_timestamp(val: &Value, now_unix: i64) -> Option<i64> {
         });
     }
     if let Some(secs) = val.as_f64() {
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
         let secs = secs.round() as i64;
         return Some(if secs > 10_000_000_000 {
             secs / 1_000
@@ -156,7 +169,7 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
         return None;
     }
     if let Ok(n) = s.parse::<f64>() {
-        return Some(n.max(0.0).round() as u64);
+        return (n.is_finite() && n >= 0.0).then(|| n.round() as u64);
     }
     let mut total_secs = 0.0f64;
     let mut matched = false;
@@ -166,6 +179,9 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
+        if i >= bytes.len() {
+            break;
+        }
         let num_start = i;
         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
             i += 1;
@@ -174,6 +190,9 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
             return None;
         }
         let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
         let unit_start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
             i += 1;
@@ -190,7 +209,7 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
         total_secs += val * mult;
         matched = true;
     }
-    matched.then(|| total_secs.max(0.0).ceil() as u64)
+    (matched && total_secs.is_finite() && total_secs >= 0.0).then(|| total_secs.ceil() as u64)
 }
 
 fn parse_wham_window(obj: &Value, default_window_secs: u64, now_unix: i64) -> Option<QuotaWindow> {
@@ -299,7 +318,11 @@ fn parse_codex_header_window(
     now_unix: i64,
 ) -> Option<QuotaWindow> {
     let used_str = header_str(headers, &format!("x-codex-{prefix}-used-percent"))?;
-    let used_percent = used_str.parse::<f64>().ok()?.clamp(0.0, 100.0) as f32;
+    let used_percent = used_str
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())?
+        .clamp(0.0, 100.0) as f32;
     let window_mins = header_str(headers, &format!("x-codex-{prefix}-window-minutes"))
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&m| m > 0)
@@ -336,50 +359,26 @@ pub fn parse_rate_limit_headers(
     if let Some(w) = parse_codex_header_window(headers, "secondary", 10_080, now_unix) {
         windows.push(w);
     }
-    let plan_type = header_str(headers, "x-codex-plan-type").map(str::to_owned);
-
-    if windows.is_empty() {
-        // Fallback to standard OpenAI-compatible `x-ratelimit-*` headers.
-        if let (Some(limit), Some(rem)) = (
-            header_str(headers, "x-ratelimit-limit-requests")
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|&n| n > 0.0),
-            header_str(headers, "x-ratelimit-remaining-requests")
-                .and_then(|s| s.parse::<f64>().ok()),
-        ) {
-            let used_pct = (((limit - rem) / limit) * 100.0).clamp(0.0, 100.0) as f32;
-            let reset_at = header_str(headers, "x-ratelimit-reset-requests")
-                .and_then(parse_duration_string_secs)
-                .map(|secs| now_unix.saturating_add(secs as i64));
-            windows.push(QuotaWindow {
-                label: "Requests".to_string(),
-                used_percent: used_pct,
-                reset_at_unix: reset_at,
-                window_secs: None,
-            });
+    let source = if windows.is_empty() {
+        QuotaSource::ResponseHeaders
+    } else {
+        QuotaSource::CodexHeaders
+    };
+    let plan_type = if windows.is_empty() {
+        windows = headers::api_windows(headers, now_unix);
+        if windows.is_empty() {
+            return None;
         }
-        if let (Some(limit), Some(rem)) = (
-            header_str(headers, "x-ratelimit-limit-tokens")
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|&n| n > 0.0),
-            header_str(headers, "x-ratelimit-remaining-tokens").and_then(|s| s.parse::<f64>().ok()),
-        ) {
-            let used_pct = (((limit - rem) / limit) * 100.0).clamp(0.0, 100.0) as f32;
-            let reset_at = header_str(headers, "x-ratelimit-reset-tokens")
-                .and_then(parse_duration_string_secs)
-                .map(|secs| now_unix.saturating_add(secs as i64));
-            windows.push(QuotaWindow {
-                label: "Tokens".to_string(),
-                used_percent: used_pct,
-                reset_at_unix: reset_at,
-                window_secs: None,
-            });
-        }
-    }
-
-    if windows.is_empty() {
-        return None;
-    }
+        None
+    } else {
+        header_str(headers, "x-codex-plan-type")
+            .filter(|s| {
+                s.len() <= 40
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_ ".contains(&b))
+            })
+            .map(str::to_owned)
+    };
 
     Some(ProviderQuotaSnapshot {
         provider_label: provider_label.to_string(),
@@ -387,7 +386,7 @@ pub fn parse_rate_limit_headers(
         windows,
         checked_at_unix_ms: now_unix_ms,
         latency_ms: None,
-        source: QuotaSource::ResponseHeaders,
+        source,
     })
 }
 
@@ -405,79 +404,31 @@ fn extract_chatgpt_account_id(access_token: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Actively fetch ChatGPT/Codex quota windows from `wham/usage` using the
-/// signed-in OAuth session. Never logs tokens or contacts untrusted hosts.
-pub async fn fetch_chatgpt_usage_quota(
-    client: &reqwest::Client,
-    auth: &ChatGptAuth,
-    endpoint_override: Option<&str>,
-) -> Result<(ProviderQuotaSnapshot, Option<ChatGptAuth>), String> {
-    let mut active_auth = auth.clone();
-    let mut refreshed_auth: Option<ChatGptAuth> = None;
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivityCosts {
+    pub reported_usd: Option<f64>,
+    pub estimated_usd: Option<f64>,
+    pub unpriced_requests: u64,
+}
 
-    if active_auth.needs_refresh(Utc::now().timestamp())
-        && active_auth.can_refresh()
-        && let Ok(refreshed) =
-            refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await
-    {
-        active_auth = refreshed.clone();
-        refreshed_auth = Some(refreshed);
+impl ActivityCosts {
+    fn record(&mut self, cost: RequestCost) {
+        match cost {
+            RequestCost::Reported(usd) => *self.reported_usd.get_or_insert(0.0) += usd,
+            RequestCost::Estimated(usd) => *self.estimated_usd.get_or_insert(0.0) += usd,
+            RequestCost::Unknown => self.unpriced_requests += 1,
+        }
     }
 
-    if active_auth.access_token.trim().is_empty() {
-        return Err("Sign in with ChatGPT to check live quota.".to_string());
+    fn merge(&mut self, other: &Self) {
+        if let Some(usd) = other.reported_usd {
+            self.record(RequestCost::Reported(usd));
+        }
+        if let Some(usd) = other.estimated_usd {
+            self.record(RequestCost::Estimated(usd));
+        }
+        self.unpriced_requests += other.unpriced_requests;
     }
-
-    let url = endpoint_override.unwrap_or(CHATGPT_USAGE_URL);
-    let started = Instant::now();
-    let mut auth_retried = false;
-
-    let bytes = loop {
-        let mut req = client
-            .get(url)
-            .bearer_auth(&active_auth.access_token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(std::time::Duration::from_secs(8));
-        if let Some(account_id) = extract_chatgpt_account_id(&active_auth.access_token) {
-            req = req.header("ChatGPT-Account-Id", account_id);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Usage check failed: {e}"))?;
-
-        let status = resp.status();
-        if status.as_u16() == 401 && !auth_retried && active_auth.can_refresh() {
-            auth_retried = true;
-            if let Ok(refreshed) =
-                refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await
-            {
-                active_auth = refreshed.clone();
-                refreshed_auth = Some(refreshed);
-                continue;
-            }
-        }
-        if !status.is_success() {
-            return Err(format!("Quota endpoint returned HTTP {}", status.as_u16()));
-        }
-        if resp
-            .content_length()
-            .is_some_and(|n| n as usize > MAX_RESPONSE_BODY_BYTES)
-        {
-            return Err("Quota response exceeded size limit.".to_string());
-        }
-        break read_body_capped(resp)
-            .await
-            .map_err(|e| format!("Could not read quota response: {e}"))?;
-    };
-
-    let latency_ms = started.elapsed().as_millis() as u64;
-    let val: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "Quota response was not valid JSON.".to_string())?;
-    let now_unix_ms = Utc::now().timestamp_millis();
-    let snapshot = parse_wham_usage_json(&val, "OpenAI Codex", now_unix_ms, Some(latency_ms))
-        .ok_or_else(|| "Quota response contained no active limit windows.".to_string())?;
-    Ok((snapshot, refreshed_auth))
 }
 
 #[derive(Debug, Clone)]
@@ -485,7 +436,7 @@ pub struct ActivityDay {
     pub date: NaiveDate,
     pub requests: u32,
     pub tokens: u64,
-    pub cost_usd: f64,
+    pub costs: ActivityCosts,
     /// Visual intensity bucket `0..=4`.
     pub level: u8,
 }
@@ -494,7 +445,6 @@ pub struct ActivityDay {
 pub struct RollingWindowStats {
     pub requests: u64,
     pub tokens: u64,
-    pub cost_usd: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -502,7 +452,7 @@ pub struct ActivitySummary {
     pub weeks: usize,
     pub total_requests: u64,
     pub total_tokens: u64,
-    pub estimated_cost_usd: f64,
+    pub costs: ActivityCosts,
     pub rolling_5h: RollingWindowStats,
     pub rolling_7d: RollingWindowStats,
     /// `(week_column_index, "Jan" | ...)` positioned above the heatmap.
@@ -516,46 +466,54 @@ const MONTH_ABBR: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// Approximate USD per 1M `(input, cached_input, output)` tokens for cost rollups.
-fn model_pricing_per_million(model: Option<&str>) -> (f64, f64, f64) {
-    let m = model.unwrap_or("").trim().to_ascii_lowercase();
-    if m.contains("luna-6") || m.contains("gpt-4.1") || m.contains("gpt-4o") {
-        (2.50, 0.625, 10.00)
-    } else if m.contains("o4-mini") || m.contains("o3-mini") || m.contains("mini") {
-        (1.10, 0.275, 4.40)
-    } else if m.contains("o3") || m.contains("o1") {
-        (10.00, 2.50, 40.00)
-    } else if m.contains("claude") && m.contains("opus") {
-        (15.00, 1.50, 75.00)
-    } else if m.contains("claude") && m.contains("haiku") {
-        (0.80, 0.08, 4.00)
-    } else if m.contains("claude") {
-        (3.00, 0.30, 15.00)
-    } else if m.contains("gemini") && m.contains("flash") {
-        (0.15, 0.0375, 0.60)
-    } else if m.contains("gemini") {
-        (1.25, 0.31, 10.00)
-    } else if m.contains("deepseek") {
-        (0.27, 0.07, 1.10)
-    } else if m.contains("glm") {
-        (0.50, 0.125, 2.00)
-    } else if m.contains("codestral") || m.contains("mistral") {
-        (0.30, 0.075, 0.90)
-    } else {
-        (1.00, 0.25, 4.00)
+pub fn estimate_usage_cost_usd(model: Option<&str>, usage: &Usage) -> Option<f64> {
+    match request_cost(model, Some(usage)) {
+        RequestCost::Reported(usd) | RequestCost::Estimated(usd) => Some(usd),
+        RequestCost::Unknown => None,
     }
 }
 
-pub fn estimate_usage_cost_usd(model: Option<&str>, usage: &Usage) -> f64 {
-    let (in_rate, cache_rate, out_rate) = model_pricing_per_million(model);
-    let prompt = usage.prompt_tokens.unwrap_or(0);
-    let cached = usage.cached_tokens.unwrap_or(0).min(prompt);
-    let uncached = prompt.saturating_sub(cached);
-    let completion = usage
+fn request_cost(model: Option<&str>, usage: Option<&Usage>) -> RequestCost {
+    let Some(usage) = usage else {
+        return RequestCost::Unknown;
+    };
+    if let Some(cost) = usage
+        .reported_cost_usd
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    {
+        return RequestCost::Reported(cost);
+    }
+    catalog_usage_cost(model, usage).map_or(RequestCost::Unknown, RequestCost::Estimated)
+}
+
+fn catalog_usage_cost(model: Option<&str>, usage: &Usage) -> Option<f64> {
+    // Only pre-snapshot records may use today's catalog. A pinned unknown
+    // price must never inherit another provider's rate for the same model ID.
+    let pricing = usage
+        .pricing
+        .as_deref()
+        .or_else(|| crate::catalog::legacy(model?)?.pricing.as_ref())?;
+    if !pricing.known() {
+        return None;
+    }
+    let prompt = crate::prediction_usage::prompt_tokens(usage)?;
+    let output = usage
         .completion_tokens
-        .unwrap_or_else(|| usage.total_tokens.unwrap_or(0).saturating_sub(prompt));
-    (uncached as f64 * in_rate + cached as f64 * cache_rate + completion as f64 * out_rate)
-        / 1_000_000.0
+        .or_else(|| usage.total_tokens?.checked_sub(prompt))?;
+    let cached = usage.cached_tokens.unwrap_or(0);
+    let writes = usage.cache_write_tokens.unwrap_or(0);
+    if cached.checked_add(writes)? > prompt {
+        return None;
+    }
+    Some(pricing.estimate(prompt, cached, writes, output))
+}
+
+pub fn format_activity_cost(usd: Option<f64>) -> String {
+    match usd {
+        Some(usd) if usd >= 1.0 => format!("${usd:.2}"),
+        Some(usd) => format_cost_compact(usd),
+        None => "—".into(),
+    }
 }
 
 pub fn format_cost_compact(usd: f64) -> String {
@@ -593,12 +551,7 @@ fn timestamp_ms_to_local_date(ts_ms: i64) -> Option<NaiveDate> {
 }
 
 pub(crate) fn usage_total_tokens(usage: &Usage) -> u64 {
-    usage.total_tokens.unwrap_or_else(|| {
-        usage
-            .prompt_tokens
-            .unwrap_or(0)
-            .saturating_add(usage.completion_tokens.unwrap_or(0))
-    })
+    crate::prediction_usage::reported_tokens(usage).unwrap_or(0)
 }
 
 /// Computes activity heatmap events identically for loaded conversations,
@@ -612,7 +565,8 @@ pub(crate) fn collect_activity_events_from_messages<'a>(
     let assistants: Vec<(Option<i64>, Option<&'a str>, Option<&'a Usage>)> = messages
         .into_iter()
         .filter_map(|(role, is_error, msg_ts, model, usage)| {
-            (role == Role::Assistant && !is_error).then_some((msg_ts, model, usage))
+            (role == Role::Assistant && (!is_error || usage.is_some()))
+                .then_some((msg_ts, model, usage))
         })
         .collect();
     let n_assistant = assistants.len();
@@ -629,26 +583,18 @@ pub(crate) fn collect_activity_events_from_messages<'a>(
                 span_start + ((span_end - span_start) as f64 * frac).round() as i64
             }
         });
-        let (tokens, cost_usd) = match usage {
-            Some(u) => (usage_total_tokens(u), estimate_usage_cost_usd(model, u)),
-            None => (0, 0.0),
-        };
         events.push(ActivityUsageEvent {
             ts_ms,
-            tokens,
-            cost_usd,
+            tokens: usage.map_or(0, usage_total_tokens),
+            cost: request_cost(model, usage),
         });
     }
 
     for (raw_model, usage) in predictions {
-        let Some(u) = usage else {
-            continue;
-        };
-        let model = (!raw_model.trim().is_empty()).then_some(raw_model);
         events.push(ActivityUsageEvent {
             ts_ms: updated_at,
-            tokens: usage_total_tokens(u),
-            cost_usd: estimate_usage_cost_usd(model, u),
+            tokens: usage.map_or(0, usage_total_tokens),
+            cost: request_cost(Some(raw_model), usage),
         });
     }
 
@@ -682,41 +628,37 @@ pub fn build_activity_summary_at(
                 date,
                 requests: 0,
                 tokens: 0,
-                cost_usd: 0.0,
+                costs: ActivityCosts::default(),
                 level: 0,
             })
         })
         .collect();
 
-    let mut record = |ts_ms: i64, date: NaiveDate, requests: u32, tokens: u64, cost_usd: f64| {
-        if ts_ms >= cutoff_5h {
-            rolling_5h.requests = rolling_5h.requests.saturating_add(u64::from(requests));
-            rolling_5h.tokens = rolling_5h.tokens.saturating_add(tokens);
-            rolling_5h.cost_usd += cost_usd;
+    let mut record = |ev: ActivityUsageEvent| {
+        let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) else {
+            return;
+        };
+        if ev.ts_ms >= cutoff_5h {
+            rolling_5h.requests = rolling_5h.requests.saturating_add(1);
+            rolling_5h.tokens = rolling_5h.tokens.saturating_add(ev.tokens);
         }
-        if ts_ms >= cutoff_7d {
-            rolling_7d.requests = rolling_7d.requests.saturating_add(u64::from(requests));
-            rolling_7d.tokens = rolling_7d.tokens.saturating_add(tokens);
-            rolling_7d.cost_usd += cost_usd;
+        if ev.ts_ms >= cutoff_7d {
+            rolling_7d.requests = rolling_7d.requests.saturating_add(1);
+            rolling_7d.tokens = rolling_7d.tokens.saturating_add(ev.tokens);
         }
         let offset = (date - start_monday).num_days();
         if offset >= 0
-            && (offset as usize) < total_slots
-            && let Some(cell) = days[offset as usize].as_mut()
+            && let Some(Some(cell)) = days.get_mut(offset as usize)
         {
-            cell.requests = cell.requests.saturating_add(requests);
-            cell.tokens = cell.tokens.saturating_add(tokens);
-            cell.cost_usd += cost_usd;
+            cell.requests = cell.requests.saturating_add(1);
+            cell.tokens = cell.tokens.saturating_add(ev.tokens);
+            cell.costs.record(ev.cost);
         }
     };
 
     for chat in chats {
         if let Some(meta) = &chat.unloaded_meta {
-            for ev in &meta.activity_events {
-                if let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) {
-                    record(ev.ts_ms, date, 1, ev.tokens, ev.cost_usd);
-                }
-            }
+            meta.activity_events.iter().copied().for_each(&mut record);
             continue;
         }
         let events = collect_activity_events_from_messages(
@@ -735,22 +677,18 @@ pub fn build_activity_summary_at(
                 .iter()
                 .map(|p| (p.model.as_str(), p.usage.as_ref())),
         );
-        for ev in events {
-            if let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) {
-                record(ev.ts_ms, date, 1, ev.tokens, ev.cost_usd);
-            }
-        }
+        events.into_iter().for_each(&mut record);
     }
 
     let mut total_requests = 0u64;
     let mut total_tokens = 0u64;
-    let mut estimated_cost_usd = 0.0f64;
+    let mut costs = ActivityCosts::default();
     let mut max_daily_requests = 0u32;
 
     for cell in days.iter().flatten() {
         total_requests = total_requests.saturating_add(u64::from(cell.requests));
         total_tokens = total_tokens.saturating_add(cell.tokens);
-        estimated_cost_usd += cell.cost_usd;
+        costs.merge(&cell.costs);
         max_daily_requests = max_daily_requests.max(cell.requests);
     }
 
@@ -797,7 +735,7 @@ pub fn build_activity_summary_at(
         weeks: ACTIVITY_WEEKS,
         total_requests,
         total_tokens,
-        estimated_cost_usd,
+        costs,
         rolling_5h,
         rolling_7d,
         month_labels,
@@ -880,6 +818,7 @@ mod tests {
             HeaderValue::from_static("pro"),
         );
         let snap = parse_rate_limit_headers(&codex, "OpenAI Codex", now_ms).unwrap();
+        assert_eq!(snap.source, QuotaSource::CodexHeaders);
         assert_eq!(snap.plan_type.as_deref(), Some("pro"));
         assert_eq!(snap.windows.len(), 2);
         assert_eq!(snap.windows[0].label, "5 hours");
@@ -905,6 +844,7 @@ mod tests {
             HeaderValue::from_static("12m30s"),
         );
         let std_snap = parse_rate_limit_headers(&std_hdrs, "OpenAI", now_ms).unwrap();
+        assert_eq!(std_snap.source, QuotaSource::ResponseHeaders);
         assert_eq!(std_snap.windows.len(), 1);
         assert_eq!(std_snap.windows[0].label, "Requests");
         assert_eq!(std_snap.windows[0].remaining_percent(), 80);
@@ -919,7 +859,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/wham/usage", listener.local_addr().unwrap());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let auth = ChatGptAuth {
+        let auth = crate::providers::auth::chatgpt::ChatGptAuth {
             access_token: "test-token".into(),
             ..Default::default()
         };
@@ -938,14 +878,100 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let (snap, refreshed) = fetch_chatgpt_usage_quota(&client, &auth, Some(&url))
+        let data = probe::request(&client, &url, &auth.access_token, None)
             .await
             .unwrap();
+        let snap = parse_wham_usage_json(&data, "ChatGPT", 0, None).unwrap();
         server.await.unwrap();
-        assert!(refreshed.is_none());
         assert_eq!(snap.windows.len(), 2);
         assert_eq!(snap.windows[0].remaining_percent(), 77);
         assert_eq!(snap.windows[1].remaining_percent(), 31);
+    }
+
+    #[test]
+    fn reported_cost_wins_and_pinned_unknown_does_not_fall_back() {
+        let mut usage = Usage {
+            prompt_tokens: Some(1_000_000),
+            completion_tokens: Some(0),
+            reported_cost_usd: Some(0.0),
+            pricing: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(estimate_usage_cost_usd(Some("gpt-4o"), &usage), Some(0.0));
+        usage.reported_cost_usd = None;
+        assert_eq!(estimate_usage_cost_usd(Some("gpt-4o"), &usage), None);
+        usage.pricing = None;
+        assert_eq!(
+            estimate_usage_cost_usd(Some("private-gpt-4o-mini-copy"), &usage),
+            None
+        );
+    }
+
+    #[test]
+    fn pricing_recovers_either_split_and_counts_cache_once() {
+        let mut usage = Usage {
+            total_tokens: Some(2_000_000),
+            completion_tokens: Some(1_000_000),
+            cached_tokens: Some(500_000),
+            cache_write_tokens: Some(250_000),
+            pricing: Some(crate::catalog::Pricing::new(2.0, 8.0, Some(1.0), Some(4.0)).into()),
+            ..Default::default()
+        };
+        assert_eq!(estimate_usage_cost_usd(None, &usage), Some(10.0));
+        usage.completion_tokens = None;
+        assert_eq!(estimate_usage_cost_usd(None, &usage), None);
+        usage.prompt_tokens = Some(1_000_000);
+        assert_eq!(estimate_usage_cost_usd(None, &usage), Some(10.0));
+        usage.cached_tokens = Some(1_000_000);
+        assert_eq!(estimate_usage_cost_usd(None, &usage), None);
+    }
+
+    #[test]
+    fn activity_separates_reported_estimated_and_unknown_costs() {
+        let mut chat: Conversation = serde_json::from_value(json!({
+            "id":"chat", "title":"example", "createdAt":0, "updatedAt":0,
+            "messages":[{"id":"answer", "role":"assistant", "content":"Done"},
+                {"id":"estimated", "role":"assistant", "content":"Done"},
+                {"id":"zero", "role":"assistant", "content":"Done"}]
+        }))
+        .unwrap();
+        let priced_usage = Usage {
+            prompt_tokens: Some(1_000_000),
+            completion_tokens: Some(0),
+            pricing: Some(crate::catalog::Pricing::new(2.0, 8.0, None, None).into()),
+            ..Default::default()
+        };
+        chat.messages[1].usage = Some(priced_usage.clone());
+        chat.messages[2].usage = Some(Usage {
+            reported_cost_usd: Some(0.0),
+            ..priced_usage.clone()
+        });
+        chat.prediction_usage
+            .push(crate::prediction_usage::PredictionUsage {
+                usage: Some(Usage {
+                    reported_cost_usd: Some(0.25),
+                    ..priced_usage
+                }),
+                ..Default::default()
+            });
+        let today = timestamp_ms_to_local_date(0).unwrap();
+        let summary = build_activity_summary_at(&[Arc::new(chat)], today, 0);
+        assert_eq!(summary.total_requests, 4);
+        let expected = ActivityCosts {
+            reported_usd: Some(0.25),
+            estimated_usd: Some(2.0),
+            unpriced_requests: 1,
+        };
+        assert_eq!(summary.costs, expected);
+        let day = summary
+            .days
+            .iter()
+            .flatten()
+            .find(|d| d.date == today)
+            .unwrap();
+        assert_eq!(day.costs, expected);
+        assert_eq!(format_activity_cost(None), "—");
+        assert_eq!(format_activity_cost(Some(0.0)), "$0");
     }
 
     #[test]
@@ -971,6 +997,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
             messages: vec![
                 Message {
@@ -990,11 +1020,11 @@ mod tests {
                         cached_tokens: Some(50_000),
                         completion_tokens: Some(10_000),
                         total_tokens: Some(110_000),
-                        completion_tokens_details: None,
+                        reported_cost_usd: Some(0.25),
+                        ..Default::default()
                     }),
                     tokens_per_second: None,
                     attachments: Vec::new(),
-                    suggestion: None,
                     tool_calls: None,
                     tool_call_id: None,
                     tool_info: None,
@@ -1016,11 +1046,11 @@ mod tests {
                         cached_tokens: None,
                         completion_tokens: Some(20_000),
                         total_tokens: Some(220_000),
-                        completion_tokens_details: None,
+                        reported_cost_usd: Some(0.50),
+                        ..Default::default()
                     }),
                     tokens_per_second: None,
                     attachments: Vec::new(),
-                    suggestion: None,
                     tool_calls: None,
                     tool_call_id: None,
                     tool_info: None,
@@ -1033,7 +1063,9 @@ mod tests {
         assert_eq!(summary.days.len(), 53 * 7);
         assert_eq!(summary.total_requests, 2);
         assert_eq!(summary.total_tokens, 330_000);
-        assert!(summary.estimated_cost_usd > 0.5);
+        assert_eq!(summary.costs.reported_usd, Some(0.75));
+        assert_eq!(summary.costs.estimated_usd, None);
+        assert_eq!(summary.costs.unpriced_requests, 0);
         assert_eq!(summary.rolling_5h.requests, 1);
         assert_eq!(summary.rolling_7d.requests, 2);
 
