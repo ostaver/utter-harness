@@ -505,7 +505,7 @@ impl UtterApp {
                                     }
                                 }
                                 StreamEvent::Quota(quota) => {
-                                    this.record_quota_headers(*quota, route.chatgpt_auth.is_some());
+                                    this.record_quota_headers(&route, *quota);
                                 }
                                 StreamEvent::ToolCall(call) => {
                                     calls.push(call);

@@ -337,12 +337,22 @@ labels! {
     usage_activity_heading => "usage.activity_heading", "Activity";
     usage_reported_spend => "usage.reported_spend", "Provider-reported spend";
     usage_estimated_api_cost => "usage.estimated_api_cost", "Estimated API cost";
-    usage_chatgpt_quota => "usage.chatgpt_quota", "ChatGPT quota";
-    usage_chatgpt_quota_unavailable => "usage.chatgpt_quota_unavailable", "Live quota unavailable. Check ChatGPT Usage for official plan limits.";
+    usage_quota => "usage.quota", "Account quota";
+    usage_rate_limits => "usage.rate_limits", "API rate limits";
+    usage_balance => "usage.balance", "Balance";
+    usage_stale => "usage.stale", "Last known data";
+    usage_reset_passed => "usage.reset_passed", "Reset time passed";
+    usage_more_windows => "usage.more_windows", "See all limits in Usage";
+    usage_auth => "usage.auth", "Authentication failed. Check your provider credentials.";
+    usage_forbidden => "usage.forbidden", "This account cannot access usage data.";
+    usage_network => "usage.network", "Could not reach the provider. Check your connection.";
+    usage_rate_limited => "usage.rate_limited", "Too many usage checks. Try again later.";
+    usage_missing_key => "usage.missing_key", "Add an API key in Providers to check usage.";
+    usage_headers_only => "usage.headers_only", "API limits appear when the provider reports them in a response.";
+    usage_local => "usage.local", "Local models have no provider quota.";
     usage_chatgpt_quota_signed_out => "usage.chatgpt_quota_signed_out", "Sign in with ChatGPT to see plan quota.";
     usage_last_53_weeks => "usage.last_53_weeks", "last 53 weeks";
-    usage_quota_unavailable => "usage.quota_unavailable", "Local rolling activity from this workspace. Open ChatGPT Usage for official plan caps.";
-    usage_local_badge => "usage.local_badge", "LOCAL";
+    usage_quota_unavailable => "usage.quota_unavailable", "Provider usage data is unavailable.";
     usage_window_5h => "usage.window_5h", "5 hours";
     usage_window_7d => "usage.window_7d", "7 days";
     usage_open_chatgpt_settings => "usage.open_chatgpt_settings", "ChatGPT Usage";
@@ -487,7 +497,7 @@ labels! {
     settings_sub_model => "settings.sub.model", "Choose your default model, reasoning depth, temperature, and system instructions.";
     settings_sub_providers => "settings.sub.providers", "Choose how Utter connects to models and configure web search.";
     settings_sub_harness => "settings.sub.harness", "Manage local agent tools, trusted folders, execution limits, permission rules, and MCP servers.";
-    settings_sub_usage => "settings.sub.usage", "Monitor workspace token activity, estimated spend, and provider quota windows.";
+    settings_sub_usage => "settings.sub.usage", "Review provider limits or balance and workspace activity.";
     settings_sub_performance => "settings.sub.performance", "Live resource usage for the Utter process.";
     settings_sub_data => "settings.sub.data", "Back up conversations, import archives, or restore settings to defaults.";
     performance_cpu => "performance.cpu", "CPU usage";
@@ -516,7 +526,7 @@ labels! {
     settings_group_defaults => "settings.group.defaults", "Defaults";
     settings_group_shortcuts_workspace => "settings.group.shortcuts_workspace", "Workspace & Tabs";
     settings_group_shortcuts_composer => "settings.group.shortcuts_composer", "Chat & Composer";
-    settings_group_quota => "settings.group.quota", "Quota & Rolling Windows";
+    settings_group_quota => "settings.group.quota", "Provider usage";
     settings_group_activity => "settings.group.activity", "Workspace Activity";
     settings_app_version => "settings.app_version", "App version";
     dev_build_badge => "app.dev_build_badge", "DEVELOPMENT";
@@ -1159,14 +1169,6 @@ impl Language {
         } else {
             phrase!(self, "usage.request_plural", "{count} requests", count)
         }
-    }
-
-    pub fn usage_remaining_percent(self, percent: u8) -> String {
-        phrase!(self, "usage.remaining_percent", "{percent}% left", percent)
-    }
-
-    pub fn usage_quota_reset(self, time: &str) -> String {
-        phrase!(self, "usage.quota_reset", "Reset: {time}", time)
     }
 
     pub fn usage_unpriced_requests(self, count: u64) -> String {

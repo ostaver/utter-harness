@@ -967,7 +967,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Usage,
             title: text.settings_tab_usage(),
             description: text.settings_sub_usage(),
-            keywords: "usage tokens quota heatmap activity spend cost rolling 5h 7d",
+            keywords: "usage tokens quota balance rate limits heatmap activity spend cost rolling 5h 7d",
         },
         SettingsSearchEntry {
             id: "performance",
@@ -1266,7 +1266,7 @@ pub(super) fn settings_stagger_el(
         .into_any_element()
 }
 
-pub(super) fn bar_fill_progress(
+fn bar_fill_progress(
     opened_at: Option<Instant>,
     index: usize,
     motion: MotionMode,
@@ -1460,6 +1460,7 @@ impl UtterApp {
         }
 
         let prov_mode = self.effective_provider_mode();
+        let usage_checking_active = self.usage_checking_active();
         let ui = &mut self.settings_ui;
         running |= mode.approach(
             MotionCue::SettingsNav,
@@ -1664,7 +1665,7 @@ impl UtterApp {
             || ui.provider_body_opened_at.is_some()
             || ui.usage_bars_opened_at.is_some()
             || !ui.value_pulses.is_empty()
-            || (self.usage_checking && ui.active_tab == SettingsTab::Usage)
+            || (usage_checking_active && ui.active_tab == SettingsTab::Usage)
             || (matches!(
                 self.update_state,
                 UpdateState::Checking | UpdateState::Verifying | UpdateState::Installing
@@ -6290,6 +6291,166 @@ impl UtterApp {
             .into_any_element()
     }
 
+    pub(super) fn render_usage_report(
+        &self,
+        theme: UtterTheme,
+        bars_at: Option<Instant>,
+        compact: bool,
+    ) -> Div {
+        use crate::usage::{QuotaError, QuotaSource};
+
+        let text = self.settings.language;
+        let quota = self.active_usage_quota();
+        let provider = quota
+            .map(|q| q.provider_label.clone())
+            .unwrap_or_else(|| self.active_provider_summary());
+        let now = chrono::Utc::now();
+        let status = self.active_usage_error().map(|error| match error {
+            QuotaError::Auth if self.usage_is_chatgpt() => text.usage_chatgpt_quota_signed_out(),
+            QuotaError::Auth => text.usage_auth(),
+            QuotaError::Forbidden => text.usage_forbidden(),
+            QuotaError::Network => text.usage_network(),
+            QuotaError::RateLimited => text.usage_rate_limited(),
+            QuotaError::Unavailable => text.usage_quota_unavailable(),
+            QuotaError::MissingKey => text.usage_missing_key(),
+            QuotaError::HeadersOnly => text.usage_headers_only(),
+            QuotaError::Local => text.usage_local(),
+        });
+        let mut report = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .text_size(typography::CAPTION)
+            .text_color(theme.muted)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(typography::MD)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .child(provider),
+                    )
+                    .when_some(quota, |el, q| {
+                        let kind = match q.source {
+                            QuotaSource::ResponseHeaders => text.usage_rate_limits(),
+                            QuotaSource::Balance => text.usage_balance(),
+                            QuotaSource::Account
+                            | QuotaSource::WhamEndpoint
+                            | QuotaSource::CodexHeaders => text.usage_quota(),
+                        };
+                        el.child(kind).when_some(q.plan_type.clone(), |el, value| {
+                            el.child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(typography::SM)
+                                    .text_color(theme.accent_ink)
+                                    .child(value),
+                            )
+                        })
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .when(self.usage_checking_active(), |el| {
+                        let alpha = if self.settings.motion.animated() {
+                            0.72 + 0.27 * (self.decor_clock.now_s(Instant::now()) * 5.2).sin()
+                        } else {
+                            1.0
+                        };
+                        el.child(
+                            div()
+                                .text_color(with_alpha(theme.accent_ink, alpha))
+                                .child(text.usage_checking()),
+                        )
+                    })
+                    .when_some(quota, |el, q| {
+                        let elapsed = now.timestamp_millis().saturating_sub(q.checked_at_unix_ms);
+                        el.when(status.is_some(), |el| {
+                            el.child(div().text_color(theme.accent_ink).child(text.usage_stale()))
+                        })
+                        .child(text.usage_checked_ago(&crate::usage::format_checked_ago(
+                            elapsed.max(0) as u64,
+                        )))
+                    })
+                    .when_some(status, |el, message| el.child(message))
+                    .when(quota.is_none() && !self.usage_checking_active() && status.is_none(), |el| {
+                        el.child(text.usage_not_checked())
+                    }),
+            );
+        let Some(q) = quota else {
+            return report;
+        };
+        for (index, window) in q.windows.iter().enumerate() {
+            // A hover hint cannot be scrolled; the dashboard shows the full list.
+            if compact && index == 2 {
+                return report.child(text.usage_more_windows());
+            }
+            let remaining = 1.0 - window.used_fraction();
+            let fill = remaining * bar_fill_progress(bars_at, index, self.settings.motion);
+            report = report.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .justify_between()
+                            .gap_x_2()
+                            .gap_y_1()
+                            .child(
+                                div()
+                                    .text_size(typography::SM)
+                                    .text_color(theme.fg)
+                                    .child(window.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child(text.usage_percent_left(window.remaining_percent())),
+                            )
+                            .when_some(window.reset_at_unix, |el, reset| {
+                                if reset <= now.timestamp() {
+                                    el.child(text.usage_reset_passed())
+                                } else {
+                                    let secs = reset.saturating_sub(now.timestamp()) as u64;
+                                    el.child(text.usage_resets_in(&crate::usage::format_countdown_secs(secs)))
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .rounded(radius::XS)
+                            .bg(theme.surface_2)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(fill)).bg(theme.accent)),
+                    ),
+            );
+        }
+        report
+    }
+
     fn render_settings_usage_pane(
         &mut self,
         theme: UtterTheme,
@@ -6299,286 +6460,52 @@ impl UtterApp {
         let motion = self.settings.motion;
         let pane_at = self.settings_ui.pane_opened_at;
         let pane_dir = self.settings_ui.pane_dir;
-        let bars_at = self.settings_ui.usage_bars_opened_at;
-        let pulse_alpha = if self.usage_checking && motion.animated() {
-            0.45 + 0.55 * (0.5 + 0.5 * (self.decor_clock.now_s(Instant::now()) * 5.2).sin())
-        } else {
-            1.0
-        };
         let activity = self.activity_summary();
-        let now_unix = chrono::Utc::now().timestamp();
-
-        let checked_line = if self.usage_checking {
-            text.usage_checking().to_string()
-        } else if let Some(inst) = self.usage_checked_instant {
-            let elapsed = inst.elapsed().as_millis() as u64;
-            let display_ms = if elapsed < 1_000 {
-                self.active_usage_quota()
-                    .and_then(|q| q.latency_ms)
-                    .or(self.usage_last_latency_ms)
-                    .unwrap_or(elapsed)
-            } else {
-                elapsed
-            };
-            text.usage_checked_ago(&crate::usage::format_checked_ago(display_ms))
-        } else {
-            text.usage_not_checked().to_string()
-        };
-
-        let is_chatgpt_mode = self.effective_provider_mode() == ProviderMode::ChatGpt;
-        let provider_label = self
-            .active_usage_quota()
-            .map(|q| q.provider_label.clone())
-            .unwrap_or_else(|| {
-                if is_chatgpt_mode {
-                    "OpenAI Codex".to_string()
-                } else {
-                    self.active_provider_summary()
-                }
-            });
-        let plan_badge = self
-            .active_usage_quota()
-            .and_then(|q| q.plan_type.clone())
-            .map(|p| p.to_ascii_uppercase())
-            .unwrap_or_else(|| text.usage_local_badge().to_string());
-        let windows = self
-            .active_usage_quota()
-            .map(|q| q.windows.clone())
-            .unwrap_or_default();
-        let has_windows = !windows.is_empty();
-        let usage_error = self.usage_error.clone();
-
-        let hp_refresh = self.hover_p("set:usage:refresh", HOVER_CONTROL, cx);
-        let hp_chatgpt_link = self.hover_p("set:usage:chatgpt", HOVER_CONTROL, cx);
         let hp_heatmap = self.hover_p("set:usage:heatmap", HOVER_CONTROL, cx);
-
-        let mut bars = div().flex().flex_col().gap_2p5();
-        if has_windows {
-            for (bar_idx, w) in windows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                let frac = (w.used_fraction() * bp).clamp(0.0, 1.0);
-                let rem_pct = w.remaining_percent();
-                let reset_str = w.format_reset(now_unix);
-                let bar_color = if w.used_percent >= 85.0 {
-                    theme.accent_hover
-                } else {
-                    theme.accent
-                };
-                bars = bars.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(div().text_color(theme.fg).child(w.label))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_ink)
-                                                .child(format!("{rem_pct}%")),
-                                        )
-                                        .when_some(reset_str, |el, reset| {
-                                            el.child(div().text_color(theme.muted).child(reset))
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(8.0))
-                                .rounded(radius::XS)
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(relative(frac)).bg(bar_color)),
-                        ),
-                );
-            }
-        } else {
-            let ref_7d = activity.rolling_7d.requests.max(1) as f32;
-            let ref_53w = activity.total_requests.max(1) as f32;
-            let local_rows = [
-                (
-                    text.usage_window_5h(),
-                    if activity.rolling_5h.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_5h.requests as f32 / ref_7d).clamp(0.05, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_5h.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_5h.tokens)
-                    ),
-                ),
-                (
-                    text.usage_window_7d(),
-                    if activity.rolling_7d.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_7d.requests as f32 / ref_53w).clamp(0.05, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_7d.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_7d.tokens)
-                    ),
-                ),
-            ];
-            for (bar_idx, (label, frac, reqs_str, toks_str)) in local_rows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                let anim_frac = (frac * bp).clamp(0.0, 1.0);
-                bars = bars.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(div().text_color(theme.fg).child(label))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_ink)
-                                                .child(reqs_str),
-                                        )
-                                        .child(div().text_color(theme.muted).child(toks_str)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(8.0))
-                                .rounded(radius::XS)
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(relative(anim_frac)).bg(theme.accent)),
-                        ),
-                );
-            }
-        }
-
+        let chatgpt = self.usage_is_chatgpt();
+        let refresh = self.usage_can_refresh() && !self.usage_checking_active();
         let quota_card = div()
             .px_4()
             .py_3()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::MD)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.fg)
-                                            .child(provider_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(radius::XS)
-                                            .bg(theme.accent_soft)
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::MICRO)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.accent_ink)
-                                            .child(plan_badge),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when(self.usage_checking, |el| {
-                                        el.child(
-                                            div()
-                                                .size(px(6.0))
-                                                .rounded_full()
-                                                .bg(with_alpha(theme.accent, pulse_alpha)),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .text_color(theme.muted)
-                                            .child(checked_line),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(is_chatgpt_mode, |el| {
-                                el.child(settings_action_btn(
-                                    "set-usage-chatgpt-link",
-                                    text.usage_open_chatgpt_settings(),
-                                    hp_chatgpt_link,
-                                    false,
-                                    theme,
-                                    cx.listener(|this, h: &bool, _, cx| {
-                                        this.set_hover("set:usage:chatgpt", *h, cx);
-                                    }),
-                                    cx.listener(|this, _, _, cx| {
-                                        if !this.settings_open {
-                                            return;
-                                        }
-                                        cx.stop_propagation();
-                                        this.pending_settings_focus = true;
-                                        crate::theme::open_external_url(
-                                            crate::usage::CHATGPT_SETTINGS_USAGE_URL,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
-                            .child(settings_action_btn(
+            .child(self.render_usage_report(theme, self.settings_ui.usage_bars_opened_at, false))
+            .when(chatgpt || refresh, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .when(chatgpt, |el| {
+                            el.child(settings_action_btn(
+                                "set-usage-chatgpt-link",
+                                text.usage_open_chatgpt_settings(),
+                                self.hover_p("set:usage:chatgpt", HOVER_CONTROL, cx),
+                                false,
+                                theme,
+                                cx.listener(|this, h: &bool, _, cx| {
+                                    this.set_hover("set:usage:chatgpt", *h, cx);
+                                }),
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.settings_open || !this.usage_is_chatgpt() {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    this.pending_settings_focus = true;
+                                    crate::theme::open_external_url(
+                                        crate::usage::CHATGPT_SETTINGS_USAGE_URL,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        })
+                        .when(refresh, |el| {
+                            el.child(settings_action_btn(
                                 "set-usage-refresh-btn",
                                 text.usage_refresh(),
-                                hp_refresh,
+                                self.hover_p("set:usage:refresh", HOVER_CONTROL, cx),
                                 true,
                                 theme,
                                 cx.listener(|this, h: &bool, _, cx| {
@@ -6594,20 +6521,8 @@ impl UtterApp {
                                         .trigger_usage_bars(Instant::now(), this.settings.motion);
                                     this.refresh_usage_quota(cx);
                                 }),
-                            )),
-                    ),
-            )
-            .child(bars)
-            .when(!has_windows, |el| {
-                el.child(
-                    div()
-                        .text_size(typography::CAPTION)
-                        .line_height(typography::LEADING_SNUG)
-                        .text_color(theme.muted)
-                        .child(
-                            usage_error
-                                .unwrap_or_else(|| text.usage_quota_unavailable().to_string()),
-                        ),
+                            ))
+                        }),
                 )
             });
 
@@ -6677,6 +6592,29 @@ impl UtterApp {
                         text.usage_estimated_api_cost(),
                         crate::usage::format_activity_cost(activity.costs.estimated_usd),
                     )),
+            )
+            .children(
+                [
+                    (text.usage_window_5h(), &activity.rolling_5h),
+                    (text.usage_window_7d(), &activity.rolling_7d),
+                ]
+                .into_iter()
+                .map(|(label, stats)| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_2()
+                        .text_size(typography::SM)
+                        .text_color(theme.muted)
+                        .child(label)
+                        .child(format!(
+                            "{} · {} {}",
+                            text.usage_requests_count(stats.requests),
+                            crate::usage::format_compact_tokens(stats.tokens),
+                            text.tokens_unit(),
+                        ))
+                }),
             )
             .when(activity.costs.unpriced_requests > 0, |el| {
                 el.child(

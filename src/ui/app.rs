@@ -784,12 +784,9 @@ pub struct UtterApp {
     pub details_open: bool,
     pub book_index_open: bool,
     pub usage_open: bool,
-    usage_quota: Option<crate::usage::ProviderQuotaSnapshot>,
-    pub(super) chatgpt_usage_quota: Option<crate::usage::ProviderQuotaSnapshot>,
+    usage_cache: crate::usage::QuotaCache,
     pub usage_checking: bool,
-    pub usage_checked_instant: Option<Instant>,
-    pub usage_last_latency_ms: Option<u64>,
-    pub usage_error: Option<String>,
+    usage_checking_scope: Option<crate::usage::Scope>,
     pub usage_fetch_gen: u64,
     pub usage_hovered_day: Option<usize>,
     pub usage_activity_cache: Option<(u64, chrono::NaiveDate, Arc<crate::usage::ActivitySummary>)>,
@@ -1344,6 +1341,7 @@ impl UtterApp {
                         this.models.clear();
                     }
                     this.model_refresh = this.model_refresh.wrapping_add(1);
+                    this.on_usage_scope_changed();
                     this.schedule_persist();
                     cx.notify();
                 }
@@ -1386,6 +1384,7 @@ impl UtterApp {
                         this.reset_model_selection();
                     }
                     this.model_refresh = this.model_refresh.wrapping_add(1);
+                    this.on_usage_scope_changed();
                     this.schedule_persist();
                     cx.notify();
                 }
@@ -1692,12 +1691,9 @@ impl UtterApp {
             details_open: false,
             book_index_open: false,
             usage_open: false,
-            usage_quota: None,
-            chatgpt_usage_quota: None,
+            usage_cache: crate::usage::QuotaCache::load(&crate::storage::data_dir()),
             usage_checking: false,
-            usage_checked_instant: None,
-            usage_last_latency_ms: None,
-            usage_error: None,
+            usage_checking_scope: None,
             usage_fetch_gen: 0,
             usage_hovered_day: None,
             usage_activity_cache: None,
@@ -3366,6 +3362,7 @@ impl UtterApp {
         self.settings_ui
             .trigger_provider_body(Instant::now(), self.settings.motion);
         self.chatgpt_sign_in_error = None;
+        self.on_usage_scope_changed();
         self.cancel_prediction();
         self.persist();
         self.refresh_models(cx);
@@ -3378,6 +3375,7 @@ impl UtterApp {
         self.reset_model_selection();
         self.api_base_url_input
             .update(cx, |ti, cx| ti.set_value(base_url, cx));
+        self.on_usage_scope_changed();
         self.cancel_prediction();
         self.persist();
         self.refresh_models(cx);
@@ -3508,7 +3506,7 @@ impl UtterApp {
                         Ok(auth) => {
                             this.reset_model_selection();
                             crate::provider::sign_in_chatgpt(&mut this.settings, auth);
-                            this.reset_chatgpt_usage_quota();
+                            this.on_usage_scope_changed();
                             this.chatgpt_sign_in_error = None;
                             this.cancel_prediction();
                             this.persist();
@@ -3535,8 +3533,18 @@ impl UtterApp {
         self.chatgpt_sign_in_url = None;
         self.chatgpt_sign_in_error = None;
         let previous_mode = self.effective_provider_mode();
+        let old_scope = crate::usage::Scope::for_selection(
+            crate::models::ProviderMode::ChatGpt,
+            "",
+            "",
+            Some(&self.settings.chatgpt_auth),
+        );
         self.settings.chatgpt_auth.clear();
-        self.reset_chatgpt_usage_quota();
+        if let Some(scope) = old_scope {
+            self.usage_cache.remove(&scope);
+            self.persist_usage_cache();
+        }
+        self.on_usage_scope_changed();
         if previous_mode != self.effective_provider_mode() {
             self.reset_model_selection();
         }
@@ -5307,9 +5315,8 @@ impl UtterApp {
         self.pending_settings_focus = true;
         self.cancel_hotkey_recording();
         self.sync_settings_performance(cx);
-        if tab == SettingsTab::Usage && self.usage_checked_instant.is_none() && !self.usage_checking
-        {
-            self.refresh_usage_quota(cx);
+        if tab == SettingsTab::Usage {
+            self.maybe_refresh_usage_quota(cx);
         }
         cx.notify();
     }
@@ -5342,11 +5349,8 @@ impl UtterApp {
         self.pending_settings_search_focus = false;
         self.pending_settings_focus = true;
         self.sync_settings_performance(cx);
-        if self.settings_ui.active_tab == SettingsTab::Usage
-            && self.usage_checked_instant.is_none()
-            && !self.usage_checking
-        {
-            self.refresh_usage_quota(cx);
+        if self.settings_ui.active_tab == SettingsTab::Usage {
+            self.maybe_refresh_usage_quota(cx);
         }
         cx.notify();
     }
@@ -5426,7 +5430,7 @@ impl UtterApp {
         self.popover_opened_at = now;
         self.usage_bars_opened_at = self.settings.motion.animated().then_some(now);
         self.begin_modal_open(ModalKind::Usage);
-        self.refresh_usage_quota(cx);
+        self.maybe_refresh_usage_quota(cx);
         cx.notify();
     }
 
@@ -5543,94 +5547,214 @@ impl UtterApp {
         }
     }
 
-    fn reset_chatgpt_usage_quota(&mut self) {
-        self.chatgpt_usage_quota = None;
+    fn on_usage_scope_changed(&mut self) {
         self.usage_checking = false;
-        self.usage_checked_instant = None;
-        self.usage_last_latency_ms = None;
-        self.usage_error = None;
+        self.usage_checking_scope = None;
         self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
     }
 
-    pub(super) fn active_usage_quota(&self) -> Option<&crate::usage::ProviderQuotaSnapshot> {
-        if self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt {
-            self.chatgpt_usage_quota.as_ref()
-        } else {
-            self.usage_quota.as_ref()
+    fn persist_usage_cache(&self) {
+        let dir = crate::storage::data_dir();
+        let entries = self.usage_cache.save_snapshot_map();
+        drop(self.rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::usage::QuotaCache::write_to_dir(&dir, entries)
+            })
+            .await;
+        }));
+    }
+
+    fn usage_target(
+        &self,
+    ) -> (
+        crate::models::ProviderMode,
+        String,
+        String,
+        Option<crate::providers::auth::chatgpt::ChatGptAuth>,
+    ) {
+        let selection = self.model_selection();
+        if selection.subq {
+            return (
+                crate::models::ProviderMode::ApiKey,
+                selection.base_url.to_string(),
+                self.env.effective_subq_key().to_string(),
+                None,
+            );
         }
+        match selection.mode {
+            crate::models::ProviderMode::Local => (
+                crate::models::ProviderMode::Local,
+                selection.base_url.to_string(),
+                String::new(),
+                None,
+            ),
+            crate::models::ProviderMode::ChatGpt => (
+                crate::models::ProviderMode::ChatGpt,
+                selection.base_url.to_string(),
+                String::new(),
+                Some(self.settings.chatgpt_auth.clone()),
+            ),
+            crate::models::ProviderMode::ApiKey => (
+                crate::models::ProviderMode::ApiKey,
+                selection.base_url.to_string(),
+                self.env.effective_api_key(&self.settings).to_string(),
+                None,
+            ),
+        }
+    }
+
+    pub(super) fn active_usage_scope(&self) -> Option<crate::usage::Scope> {
+        let (mode, base_url, api_key, auth) = self.usage_target();
+        crate::usage::Scope::for_selection(mode, &base_url, &api_key, auth.as_ref())
+    }
+
+    pub(super) fn usage_is_chatgpt(&self) -> bool {
+        let (mode, _, _, _) = self.usage_target();
+        mode == crate::models::ProviderMode::ChatGpt
+    }
+
+    pub(super) fn usage_can_refresh(&self) -> bool {
+        let (mode, base_url, api_key, auth) = self.usage_target();
+        if !crate::usage::supports_probe(mode, &base_url) {
+            return false;
+        }
+        match mode {
+            crate::models::ProviderMode::Local => false,
+            crate::models::ProviderMode::ChatGpt => auth.as_ref().is_some_and(|a| a.is_signed_in()),
+            crate::models::ProviderMode::ApiKey => !api_key.trim().is_empty(),
+        }
+    }
+
+    pub(super) fn usage_checking_active(&self) -> bool {
+        self.usage_checking
+            && self.usage_checking_scope.is_some()
+            && self.usage_checking_scope == self.active_usage_scope()
+    }
+
+    pub(super) fn active_usage_quota(&self) -> Option<&crate::usage::ProviderQuotaSnapshot> {
+        let scope = self.active_usage_scope()?;
+        self.usage_cache.snapshot(&scope)
+    }
+
+    pub(super) fn active_usage_error(&self) -> Option<crate::usage::QuotaError> {
+        use crate::models::ProviderMode;
+        use crate::usage::QuotaError;
+
+        let (mode, base_url, api_key, auth) = self.usage_target();
+        if mode == ProviderMode::Local {
+            return Some(QuotaError::Local);
+        }
+        if mode == ProviderMode::ChatGpt && !auth.as_ref().is_some_and(|a| a.is_signed_in()) {
+            return Some(QuotaError::Auth);
+        }
+        if mode == ProviderMode::ApiKey && api_key.trim().is_empty() {
+            return Some(QuotaError::MissingKey);
+        }
+        let scope = crate::usage::Scope::for_selection(mode, &base_url, &api_key, auth.as_ref())?;
+        if let Some(err) = self.usage_cache.last_error(&scope) {
+            return Some(err);
+        }
+        if self.usage_cache.snapshot(&scope).is_none()
+            && !crate::usage::supports_probe(mode, &base_url)
+        {
+            return Some(QuotaError::HeadersOnly);
+        }
+        None
     }
 
     pub(super) fn record_quota_headers(
         &mut self,
+        route: &crate::provider::Route,
         quota: crate::usage::ProviderQuotaSnapshot,
-        chatgpt_route: bool,
     ) {
         use crate::usage::QuotaSource;
 
-        if chatgpt_route {
-            if quota.source != QuotaSource::CodexHeaders
-                || !self.settings.chatgpt_auth.is_signed_in()
-            {
-                return;
-            }
-            self.chatgpt_usage_quota = Some(quota);
-            self.usage_error = None;
-        } else {
-            self.usage_quota = Some(quota);
+        if route.chatgpt_auth.is_some()
+            && (quota.source != QuotaSource::CodexHeaders
+                || !self.settings.chatgpt_auth.is_signed_in())
+        {
+            return;
         }
-        self.usage_checked_instant = Some(Instant::now());
+        let Some(scope) = crate::usage::Scope::for_route(route) else {
+            return;
+        };
+        self.usage_cache.record_headers(scope, quota);
+        self.persist_usage_cache();
+    }
+
+    pub fn maybe_refresh_usage_quota(&mut self, cx: &mut Context<Self>) {
+        self.refresh_usage_quota_inner(false, cx);
     }
 
     pub fn refresh_usage_quota(&mut self, cx: &mut Context<Self>) {
-        self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
-        let fetch_gen = self.usage_fetch_gen;
-        if !self.settings.chatgpt_auth.is_signed_in() {
-            self.usage_checking = false;
-            self.usage_checked_instant = Some(Instant::now());
-            self.usage_last_latency_ms = Some(0);
-            self.usage_error = None;
+        self.refresh_usage_quota_inner(true, cx);
+    }
+
+    fn refresh_usage_quota_inner(&mut self, force: bool, cx: &mut Context<Self>) {
+        let (mode, base_url, api_key, auth) = self.usage_target();
+        let Some(scope) =
+            crate::usage::Scope::for_selection(mode, &base_url, &api_key, auth.as_ref())
+        else {
+            self.on_usage_scope_changed();
+            cx.notify();
+            return;
+        };
+        if !crate::usage::supports_probe(mode, &base_url) {
             cx.notify();
             return;
         }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if !force && !self.usage_cache.should_auto_refresh(&scope, now_ms) {
+            return;
+        }
+        if force && self.usage_cache.is_rate_limited(&scope, now_ms) {
+            cx.notify();
+            return;
+        }
+        if self.usage_checking && self.usage_checking_scope.as_ref() == Some(&scope) {
+            return;
+        }
+        self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
+        let fetch_gen = self.usage_fetch_gen;
         self.usage_checking = true;
-        self.usage_error = None;
-        let started = Instant::now();
-        let client = self.http.clone();
-        let auth = self.settings.chatgpt_auth.clone();
+        self.usage_checking_scope = Some(scope.clone());
+        let client = self.http_for_url(&base_url);
         let task = self.rt.spawn(async move {
-            crate::usage::fetch_chatgpt_usage_quota(&client, &auth, None).await
+            crate::usage::probe(&client, mode, &base_url, &api_key, auth).await
         });
         cx.spawn(async move |this, cx| {
-            let outcome = task
-                .await
-                .unwrap_or_else(|e| Err(format!("Usage check interrupted: {e}")));
-            let latency_ms = started.elapsed().as_millis() as u64;
+            let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.usage_fetch_gen != fetch_gen {
                     return;
                 }
                 this.usage_checking = false;
-                this.usage_checked_instant = Some(Instant::now());
-                this.usage_last_latency_ms = Some(latency_ms);
+                this.usage_checking_scope = None;
+                let completed_ms = chrono::Utc::now().timestamp_millis();
                 match outcome {
-                    Ok((snapshot, refreshed_auth)) => {
-                        if let Some(refreshed) = refreshed_auth {
-                            this.settings.chatgpt_auth = refreshed;
-                            this.persist();
+                    Ok(Ok(result)) => {
+                        if let Some(refreshed) = result.refreshed_auth {
+                            this.apply_refreshed_chatgpt_auth(refreshed);
                         }
-                        this.chatgpt_usage_quota = Some(snapshot);
-                        this.usage_error = None;
+                        this.usage_cache
+                            .record_probe_success(scope, result.snapshot);
+                        this.persist_usage_cache();
                     }
-                    Err(err) => {
-                        // Direct `chatgpt.tokens.use.direct` OAuth tokens target
-                        // `api.openai.com/v1` and normally receive HTTP 401/403 from
-                        // `chatgpt.com/backend-api/wham/usage`. Keep any quota
-                        // reported by Codex headers; never use local activity as quota.
-                        let expected_oauth_scope_gap =
-                            err.contains("HTTP 401") || err.contains("HTTP 403");
-                        if this.chatgpt_usage_quota.is_none() && !expected_oauth_scope_gap {
-                            this.usage_error = Some(err);
-                        }
+                    Ok(Err(failure)) => {
+                        this.usage_cache.record_error(
+                            scope,
+                            failure.error,
+                            failure.retry_after_secs,
+                            completed_ms,
+                        );
+                    }
+                    Err(_) => {
+                        this.usage_cache.record_error(
+                            scope,
+                            crate::usage::QuotaError::Unavailable,
+                            None,
+                            completed_ms,
+                        );
                     }
                 }
                 cx.notify();

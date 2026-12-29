@@ -389,7 +389,7 @@ impl UtterApp {
                     StreamEvent::Quota(q) => {
                         let _ = this.update(cx, |app, _| {
                             if app.is_current(&id, &token) {
-                                app.record_quota_headers(*q, route.chatgpt_auth.is_some());
+                                app.record_quota_headers(&route, *q);
                             }
                         });
                     }

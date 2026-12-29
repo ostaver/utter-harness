@@ -522,6 +522,7 @@ impl UtterApp {
                                     if this.details_open {
                                         this.close_settings(cx);
                                         this.start_header_popover(PopoverExit::Details);
+                                        this.maybe_refresh_usage_quota(cx);
                                     }
                                     cx.notify();
                                 }),
@@ -566,15 +567,6 @@ impl UtterApp {
         let text = self.settings.language;
         let breakdown = self.context_breakdown();
         let limit = breakdown.limit;
-        let model = {
-            let m = self.effective_model();
-            if m.is_empty() && self.effective_provider_mode() == crate::models::ProviderMode::Local
-            {
-                self.settings.local_runtime.label().to_owned()
-            } else {
-                m.to_owned()
-            }
-        };
         let fmt = crate::usage::format_compact_tokens;
 
         let pct = limit
@@ -615,7 +607,14 @@ impl UtterApp {
         };
         let headline_right = match limit {
             Some(max) => text.context_of_limit(&fmt(breakdown.total as u64), &fmt(max)),
-            None => model.clone(),
+            None => {
+                let model = self.effective_model();
+                if model.is_empty() && self.effective_provider_mode() == crate::models::ProviderMode::Local {
+                    self.settings.local_runtime.label().to_owned()
+                } else {
+                    model.to_owned()
+                }
+            }
         };
         let free_label = match limit {
             Some(max) => fmt(max.saturating_sub(breakdown.total as u64)),
@@ -688,7 +687,7 @@ impl UtterApp {
                 div()
                     .w_full()
                     .h(px(5.0))
-                    .rounded_full()
+                    .rounded(radius::XS / 2.0)
                     .bg(theme.surface_2)
                     .overflow_hidden()
                     .flex()
@@ -709,7 +708,7 @@ impl UtterApp {
                         div()
                             .size(px(7.0))
                             .flex_shrink_0()
-                            .rounded_full()
+                            .rounded(radius::XS / 2.0)
                             .bg(instr_color),
                         text.context_instructions_tools(),
                         fmt(breakdown.instructions_and_tools as u64),
@@ -719,7 +718,7 @@ impl UtterApp {
                         div()
                             .size(px(7.0))
                             .flex_shrink_0()
-                            .rounded_full()
+                            .rounded(radius::XS / 2.0)
                             .bg(conv_color),
                         text.context_conversation(),
                         fmt(breakdown.conversation as u64),
@@ -729,7 +728,7 @@ impl UtterApp {
                         div()
                             .size(px(7.0))
                             .flex_shrink_0()
-                            .rounded_full()
+                            .rounded(radius::XS / 2.0)
                             .border(px(1.5))
                             .border_color(theme.muted),
                         text.context_free(),
@@ -738,154 +737,13 @@ impl UtterApp {
                     )),
             );
 
-        let now_unix = chrono::Utc::now().timestamp();
-        let quota_header = self
-            .active_usage_quota()
-            .map(|q| q.provider_label.clone())
-            .unwrap_or(model);
-        let quota_windows = self
-            .active_usage_quota()
-            .map(|q| q.windows.clone())
-            .unwrap_or_default();
-
-        let mut usage_section = div()
-            .px_4()
-            .py_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(typography::CAPTION)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted)
-                    .child(text.settings_tab_usage()),
-            )
-            .child(
-                div()
-                    .truncate()
-                    .text_size(typography::MD)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg)
-                    .child(quota_header),
-            );
-
-        if !quota_windows.is_empty() {
-            for w in quota_windows {
-                let rem = w.remaining_percent();
-                let reset_text = w.format_reset(now_unix).map(|cd| text.usage_resets_in(&cd));
-                let ring_fill: Hsla = if rem == 0 {
-                    with_alpha(theme.muted, 0.30)
-                } else if rem <= 20 {
-                    theme.accent.into()
-                } else {
-                    theme.diff_add().into()
-                };
-                usage_section = usage_section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(typography::SM)
-                                        .text_color(theme.muted)
-                                        .child(w.label),
-                                )
-                                .when_some(reset_text, |el, rs| {
-                                    el.child(
-                                        div()
-                                            .text_size(typography::CAPTION)
-                                            .text_color(theme.muted)
-                                            .child(rs),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(typography::CAPTION)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if rem <= 10 {
-                                            theme.accent_ink
-                                        } else {
-                                            theme.fg
-                                        })
-                                        .child(text.usage_percent_left(rem)),
-                                )
-                                .child(super::composer::render_progress_ring(
-                                    14.0,
-                                    1.8,
-                                    rem as f32 / 100.0,
-                                    with_alpha(theme.muted, 0.30),
-                                    ring_fill,
-                                )),
-                        ),
-                );
-            }
-        } else {
-            let activity = self.activity_summary();
-            let local_rows = [
-                (
-                    text.usage_window_5h(),
-                    activity.rolling_5h.requests,
-                    activity.rolling_5h.tokens,
-                ),
-                (
-                    text.usage_window_7d(),
-                    activity.rolling_7d.requests,
-                    activity.rolling_7d.tokens,
-                ),
-            ];
-            for (label, reqs, toks) in local_rows {
-                usage_section = usage_section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(typography::SM)
-                                .text_color(theme.muted)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::CAPTION)
-                                .text_color(theme.fg)
-                                .child(format!(
-                                    "{} · {}",
-                                    text.usage_requests_count(reqs),
-                                    fmt(toks)
-                                )),
-                        ),
-                );
-            }
-        }
-
         div()
             .w(px(304.0))
             .flex()
             .flex_col()
             .child(context_section)
             .child(div().w_full().h(px(1.0)).bg(theme.hairline()))
-            .child(usage_section)
+            .child(self.render_usage_report(theme, None, true).px_4().py_3())
     }
 
     fn session_rows<P: ParentElement + FluentBuilder>(&self, panel: P, msg_count: usize) -> P {

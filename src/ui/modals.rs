@@ -8,7 +8,7 @@ use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue};
 use crate::ui::app::{CompletionOverrides, ModalKind, ToastAction, UtterApp};
 use crate::ui::book_cache::{BookReadiness, IndexVersion};
 use crate::ui::icons::Icon;
-use crate::ui::settings::{bar_fill_progress, static_input_preview};
+use crate::ui::settings::static_input_preview;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::time::Instant;
@@ -1029,38 +1029,9 @@ impl UtterApp {
         let raw_p = self.modal_anim_progress(ModalKind::Usage);
         let (p, rise) = reveal(raw_p);
         let travel = motion.travel(14.0, 4.0);
-        let bars_at = self.usage_bars_opened_at;
         let activity = self.activity_summary();
-        let now = chrono::Utc::now();
-        let signed_in = self.settings.chatgpt_auth.is_signed_in();
-        let quota = self.chatgpt_usage_quota.as_ref().filter(|_| signed_in);
-        let checked_line = if self.usage_checking {
-            text.usage_checking().to_string()
-        } else if let Some(q) = quota {
-            let elapsed = now
-                .timestamp_millis()
-                .saturating_sub(q.checked_at_unix_ms)
-                .max(0);
-            text.usage_checked_ago(&crate::usage::format_checked_ago(elapsed as u64))
-        } else {
-            text.usage_not_checked().to_string()
-        };
-
-        let plan_badge = quota
-            .and_then(|q| q.plan_type.as_deref())
-            .map(str::to_ascii_uppercase);
-        let windows = quota.map(|q| q.windows.clone()).unwrap_or_default();
-        let quota_empty = windows.is_empty().then(|| {
-            if !signed_in {
-                text.usage_chatgpt_quota_signed_out().to_string()
-            } else if self.usage_checking {
-                text.usage_checking().to_string()
-            } else {
-                self.usage_error
-                    .clone()
-                    .unwrap_or_else(|| text.usage_chatgpt_quota_unavailable().to_string())
-            }
-        });
+        let refresh = self.usage_can_refresh() && !self.usage_checking_active();
+        let chatgpt = self.usage_is_chatgpt();
 
         let activity_meta = format!(
             "{} · {}",
@@ -1172,7 +1143,7 @@ impl UtterApp {
                         let inner = if day.requests == 0 {
                             div()
                                 .size(px(if is_hovered { 4.5 } else { 2.5 }))
-                                .rounded_full()
+                                .rounded(radius::XS / 4.0)
                                 .bg(if is_hovered {
                                     theme.accent_ink.into()
                                 } else {
@@ -1209,52 +1180,6 @@ impl UtterApp {
                 col = col.child(cell_el);
             }
             grid_cols = grid_cols.child(col);
-        }
-
-        let has_quota_rows = !windows.is_empty();
-        let mut quota_rows = div().flex().flex_col().gap_1p5();
-        for (bar_idx, w) in windows.into_iter().enumerate() {
-            let fill = w.used_fraction() * bar_fill_progress(bars_at, bar_idx, motion);
-            let reset = w.format_reset(now.timestamp());
-            let percent = text.usage_remaining_percent(w.remaining_percent());
-            quota_rows = quota_rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .font_family(FONT_MONO)
-                    .text_size(typography::SM)
-                    .child(
-                        div()
-                            .w(px(76.0))
-                            .flex_none()
-                            .text_color(theme.muted)
-                            .child(w.label),
-                    )
-                    .child(
-                        div()
-                            .w(px(196.0))
-                            .h(px(12.0))
-                            .flex_none()
-                            .rounded(radius::XS)
-                            .bg(theme.surface_2)
-                            .overflow_hidden()
-                            .child(div().h_full().w(relative(fill)).bg(theme.accent)),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.accent_ink)
-                            .child(percent),
-                    )
-                    .when_some(reset, |el, reset| {
-                        el.child(
-                            div()
-                                .text_color(theme.muted)
-                                .child(text.usage_quota_reset(&reset)),
-                        )
-                    }),
-            );
         }
 
         div()
@@ -1299,7 +1224,7 @@ impl UtterApp {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Top header row: "Usage" + Refresh + Close
                     .child(
@@ -1308,35 +1233,21 @@ impl UtterApp {
                             .items_center()
                             .justify_between()
                             .gap_3()
+                            .flex_shrink_0()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::TITLE)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.accent_ink)
-                                            .child(text.usage_modal_title()),
-                                    )
-                                    .when(signed_in, |el| {
-                                        el.child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(typography::CAPTION)
-                                                .text_color(theme.muted)
-                                                .child(checked_line),
-                                        )
-                                    }),
+                                    .font_family(FONT_MONO)
+                                    .text_size(typography::TITLE)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child(text.usage_modal_title()),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .when(signed_in, |el| el.child(
+                                    .when(refresh, |el| el.child(
                                         div()
                                             .id("usage-refresh-btn")
                                             .cursor_pointer()
@@ -1417,6 +1328,7 @@ impl UtterApp {
                     // Provider quota block
                     .child(
                         div()
+                            .flex_shrink_0()
                             .rounded(radius::LG)
                             .border(px(theme.border_width()))
                             .border_color(theme.hairline())
@@ -1426,42 +1338,13 @@ impl UtterApp {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(typography::MD)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme.fg)
-                                                    .child(text.usage_chatgpt_quota()),
-                                            )
-                                            .when_some(plan_badge, |el, badge| {
-                                                el.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(radius::XS)
-                                                        .bg(theme.accent_soft)
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(typography::MICRO)
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(theme.accent_ink)
-                                                        .child(badge),
-                                                )
-                                            }),
-                                    )
-                                    .when(signed_in, |el| {
-                                        el.child(
+                            .child(self.render_usage_report(theme, self.usage_bars_opened_at, false))
+                            .when(chatgpt && interactive, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(
                                             div()
                                                 .id("usage-open-chatgpt-link")
                                                 .cursor_pointer()
@@ -1507,22 +1390,13 @@ impl UtterApp {
                                                         .text_color(theme.accent_ink),
                                                 ),
                                         )
-                                    }),
-                            )
-                            .when_some(quota_empty, |el, message| {
-                                el.child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(typography::CAPTION)
-                                        .text_color(theme.muted)
-                                        .child(message),
                                 )
-                            })
-                            .when(has_quota_rows, |el| el.child(quota_rows)),
+                            }),
                     )
                     // Activity section header + 53-week heatmap
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap_2p5()

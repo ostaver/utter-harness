@@ -1546,14 +1546,20 @@ impl Completion<'_> {
                 cache_key.map(|key| (key, key)),
             )
             .await?;
-            let quota_label = if params.protocol == ApiProtocol::OpenAiResponses {
-                "OpenAI Codex".to_string()
-            } else {
-                reqwest::Url::parse(&params.base_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_owned))
-                    .unwrap_or_else(|| "Provider".to_string())
-            };
+            let quota_label =
+                crate::providers::registry::for_route(&params.base_url, params.protocol)
+                    .or_else(|| crate::providers::registry::resolve(&params.base_url))
+                    .map(|p| p.label.to_string())
+                    .unwrap_or_else(|| {
+                        if params.protocol == ApiProtocol::OpenAiResponses {
+                            "OpenAI Codex".to_string()
+                        } else {
+                            reqwest::Url::parse(&params.base_url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_owned))
+                                .unwrap_or_else(|| "Provider".to_string())
+                        }
+                    });
             if let Some(quota) = crate::usage::parse_rate_limit_headers(
                 resp.headers(),
                 &quota_label,

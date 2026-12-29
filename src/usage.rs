@@ -1,29 +1,35 @@
 //! Usage quota tracking (ChatGPT/Codex WHAM + HTTP rate-limit headers) and
 //! 53-week local activity aggregation for the `/usage` dashboard.
 
-use crate::api::{MAX_RESPONSE_BODY_BYTES, read_body_capped};
+mod accounts;
+mod cache;
+mod headers;
+mod probe;
+
 use crate::models::{ActivityUsageEvent, Conversation, RequestCost, Role, Usage};
-use crate::providers::auth::chatgpt::{
-    ChatGptAuth, OAuthEndpoints, base64url_decode, refresh_tokens,
-};
+use crate::providers::auth::chatgpt::base64url_decode;
+pub(crate) use cache::{QuotaCache, Scope};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
+pub(crate) use probe::{QuotaError, probe, supports_probe};
 use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Instant;
 
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub const CHATGPT_SETTINGS_USAGE_URL: &str = "https://chatgpt.com/#settings/Usage";
 pub const ACTIVITY_WEEKS: usize = 53;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuotaSource {
+    Account,
+    Balance,
     WhamEndpoint,
     CodexHeaders,
     ResponseHeaders,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub label: String,
     /// Percentage of the quota window already consumed (`0.0..=100.0`).
@@ -44,6 +50,7 @@ impl QuotaWindow {
     }
 
     /// Compact reset countdown matching `2h10m` / `3d13h` / `45m`.
+    #[cfg(test)]
     pub fn format_reset(&self, now_unix: i64) -> Option<String> {
         let reset_at = self.reset_at_unix?;
         let secs = reset_at.saturating_sub(now_unix).max(0) as u64;
@@ -51,7 +58,7 @@ impl QuotaWindow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderQuotaSnapshot {
     pub provider_label: String,
     pub plan_type: Option<String>,
@@ -127,6 +134,9 @@ fn parse_reset_timestamp(val: &Value, now_unix: i64) -> Option<i64> {
         });
     }
     if let Some(secs) = val.as_f64() {
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
         let secs = secs.round() as i64;
         return Some(if secs > 10_000_000_000 {
             secs / 1_000
@@ -159,7 +169,7 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
         return None;
     }
     if let Ok(n) = s.parse::<f64>() {
-        return Some(n.max(0.0).round() as u64);
+        return (n.is_finite() && n >= 0.0).then(|| n.round() as u64);
     }
     let mut total_secs = 0.0f64;
     let mut matched = false;
@@ -169,6 +179,9 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
+        if i >= bytes.len() {
+            break;
+        }
         let num_start = i;
         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
             i += 1;
@@ -177,6 +190,9 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
             return None;
         }
         let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
         let unit_start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
             i += 1;
@@ -193,7 +209,7 @@ fn parse_duration_string_secs(raw: &str) -> Option<u64> {
         total_secs += val * mult;
         matched = true;
     }
-    matched.then(|| total_secs.max(0.0).ceil() as u64)
+    (matched && total_secs.is_finite() && total_secs >= 0.0).then(|| total_secs.ceil() as u64)
 }
 
 fn parse_wham_window(obj: &Value, default_window_secs: u64, now_unix: i64) -> Option<QuotaWindow> {
@@ -302,7 +318,11 @@ fn parse_codex_header_window(
     now_unix: i64,
 ) -> Option<QuotaWindow> {
     let used_str = header_str(headers, &format!("x-codex-{prefix}-used-percent"))?;
-    let used_percent = used_str.parse::<f64>().ok()?.clamp(0.0, 100.0) as f32;
+    let used_percent = used_str
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())?
+        .clamp(0.0, 100.0) as f32;
     let window_mins = header_str(headers, &format!("x-codex-{prefix}-window-minutes"))
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&m| m > 0)
@@ -344,50 +364,21 @@ pub fn parse_rate_limit_headers(
     } else {
         QuotaSource::CodexHeaders
     };
-    let plan_type = header_str(headers, "x-codex-plan-type").map(str::to_owned);
-
-    if windows.is_empty() {
-        // Fallback to standard OpenAI-compatible `x-ratelimit-*` headers.
-        if let (Some(limit), Some(rem)) = (
-            header_str(headers, "x-ratelimit-limit-requests")
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|&n| n > 0.0),
-            header_str(headers, "x-ratelimit-remaining-requests")
-                .and_then(|s| s.parse::<f64>().ok()),
-        ) {
-            let used_pct = (((limit - rem) / limit) * 100.0).clamp(0.0, 100.0) as f32;
-            let reset_at = header_str(headers, "x-ratelimit-reset-requests")
-                .and_then(parse_duration_string_secs)
-                .map(|secs| now_unix.saturating_add(secs as i64));
-            windows.push(QuotaWindow {
-                label: "Requests".to_string(),
-                used_percent: used_pct,
-                reset_at_unix: reset_at,
-                window_secs: None,
-            });
+    let plan_type = if windows.is_empty() {
+        windows = headers::api_windows(headers, now_unix);
+        if windows.is_empty() {
+            return None;
         }
-        if let (Some(limit), Some(rem)) = (
-            header_str(headers, "x-ratelimit-limit-tokens")
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|&n| n > 0.0),
-            header_str(headers, "x-ratelimit-remaining-tokens").and_then(|s| s.parse::<f64>().ok()),
-        ) {
-            let used_pct = (((limit - rem) / limit) * 100.0).clamp(0.0, 100.0) as f32;
-            let reset_at = header_str(headers, "x-ratelimit-reset-tokens")
-                .and_then(parse_duration_string_secs)
-                .map(|secs| now_unix.saturating_add(secs as i64));
-            windows.push(QuotaWindow {
-                label: "Tokens".to_string(),
-                used_percent: used_pct,
-                reset_at_unix: reset_at,
-                window_secs: None,
-            });
-        }
-    }
-
-    if windows.is_empty() {
-        return None;
-    }
+        None
+    } else {
+        header_str(headers, "x-codex-plan-type")
+            .filter(|s| {
+                s.len() <= 40
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_ ".contains(&b))
+            })
+            .map(str::to_owned)
+    };
 
     Some(ProviderQuotaSnapshot {
         provider_label: provider_label.to_string(),
@@ -411,81 +402,6 @@ fn extract_chatgpt_account_id(access_token: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-/// Actively fetch ChatGPT/Codex quota windows from `wham/usage` using the
-/// signed-in OAuth session. Never logs tokens or contacts untrusted hosts.
-pub async fn fetch_chatgpt_usage_quota(
-    client: &reqwest::Client,
-    auth: &ChatGptAuth,
-    endpoint_override: Option<&str>,
-) -> Result<(ProviderQuotaSnapshot, Option<ChatGptAuth>), String> {
-    let mut active_auth = auth.clone();
-    let mut refreshed_auth: Option<ChatGptAuth> = None;
-
-    if active_auth.needs_refresh(Utc::now().timestamp())
-        && active_auth.can_refresh()
-        && let Ok(refreshed) =
-            refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await
-    {
-        active_auth = refreshed.clone();
-        refreshed_auth = Some(refreshed);
-    }
-
-    if active_auth.access_token.trim().is_empty() {
-        return Err("Sign in with ChatGPT to check live quota.".to_string());
-    }
-
-    let url = endpoint_override.unwrap_or(CHATGPT_USAGE_URL);
-    let started = Instant::now();
-    let mut auth_retried = false;
-
-    let bytes = loop {
-        let mut req = client
-            .get(url)
-            .bearer_auth(&active_auth.access_token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(std::time::Duration::from_secs(8));
-        if let Some(account_id) = extract_chatgpt_account_id(&active_auth.access_token) {
-            req = req.header("ChatGPT-Account-Id", account_id);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Usage check failed: {e}"))?;
-
-        let status = resp.status();
-        if status.as_u16() == 401 && !auth_retried && active_auth.can_refresh() {
-            auth_retried = true;
-            if let Ok(refreshed) =
-                refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await
-            {
-                active_auth = refreshed.clone();
-                refreshed_auth = Some(refreshed);
-                continue;
-            }
-        }
-        if !status.is_success() {
-            return Err(format!("Quota endpoint returned HTTP {}", status.as_u16()));
-        }
-        if resp
-            .content_length()
-            .is_some_and(|n| n as usize > MAX_RESPONSE_BODY_BYTES)
-        {
-            return Err("Quota response exceeded size limit.".to_string());
-        }
-        break read_body_capped(resp)
-            .await
-            .map_err(|e| format!("Could not read quota response: {e}"))?;
-    };
-
-    let latency_ms = started.elapsed().as_millis() as u64;
-    let val: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "Quota response was not valid JSON.".to_string())?;
-    let now_unix_ms = Utc::now().timestamp_millis();
-    let snapshot = parse_wham_usage_json(&val, "OpenAI Codex", now_unix_ms, Some(latency_ms))
-        .ok_or_else(|| "Quota response contained no active limit windows.".to_string())?;
-    Ok((snapshot, refreshed_auth))
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -943,7 +859,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/wham/usage", listener.local_addr().unwrap());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let auth = ChatGptAuth {
+        let auth = crate::providers::auth::chatgpt::ChatGptAuth {
             access_token: "test-token".into(),
             ..Default::default()
         };
@@ -962,11 +878,11 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let (snap, refreshed) = fetch_chatgpt_usage_quota(&client, &auth, Some(&url))
+        let data = probe::request(&client, &url, &auth.access_token, None)
             .await
             .unwrap();
+        let snap = parse_wham_usage_json(&data, "ChatGPT", 0, None).unwrap();
         server.await.unwrap();
-        assert!(refreshed.is_none());
         assert_eq!(snap.windows.len(), 2);
         assert_eq!(snap.windows[0].remaining_percent(), 77);
         assert_eq!(snap.windows[1].remaining_percent(), 31);
