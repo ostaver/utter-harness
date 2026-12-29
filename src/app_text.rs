@@ -134,6 +134,7 @@ labels! {
     provider_model_missing => "provider.model_missing", "No chat model available. Refresh Models in Settings or set MODEL in .env.";
     model_output_limit => "model.output_limit", "Max output";
     model_rates => "model.rates", "USD per 1M tokens (input / output)";
+    model_catalog_date => "model.catalog_date", "Offline catalog";
     model_no_selection => "model.no_selection", "No model selected";
     chatgpt_sign_in_required => "chatgpt.sign_in_required", "Sign in with ChatGPT or switch to an API key in Settings → Providers.";
     chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT plan usage limit reached. Try again later, adjust your app limit in ChatGPT settings, or switch to an API key.";
@@ -324,6 +325,11 @@ labels! {
     usage_not_checked => "usage.not_checked", "not checked yet";
     usage_refresh => "usage.refresh", "Refresh";
     usage_activity_heading => "usage.activity_heading", "Activity";
+    usage_reported_spend => "usage.reported_spend", "Provider-reported spend";
+    usage_estimated_api_cost => "usage.estimated_api_cost", "Estimated API cost";
+    usage_chatgpt_quota => "usage.chatgpt_quota", "ChatGPT quota";
+    usage_chatgpt_quota_unavailable => "usage.chatgpt_quota_unavailable", "Live quota unavailable. Check ChatGPT Usage for official plan limits.";
+    usage_chatgpt_quota_signed_out => "usage.chatgpt_quota_signed_out", "Sign in with ChatGPT to see plan quota.";
     usage_last_53_weeks => "usage.last_53_weeks", "last 53 weeks";
     usage_quota_unavailable => "usage.quota_unavailable", "Local rolling activity from this workspace. Open ChatGPT Usage for official plan caps.";
     usage_local_badge => "usage.local_badge", "LOCAL";
@@ -555,7 +561,7 @@ labels! {
     settings_usage_tokens => "settings.usage.tokens", "Tokens";
     settings_usage_est_cost => "settings.usage.est_cost", "Est. spend";
     settings_usage_heatmap_title => "settings.usage.heatmap_title", "53-week activity heatmap";
-    settings_usage_heatmap_desc => "settings.usage.heatmap_desc", "Inspect daily request volume, token totals, and estimated spend across the past year.";
+    settings_usage_heatmap_desc => "settings.usage.heatmap_desc", "Inspect daily requests, tokens, provider-reported spend, and estimated API cost across the past year.";
     settings_usage_open_heatmap => "settings.usage.open_heatmap", "Open heatmap";
     settings_export_all_desc => "settings.export_all.desc", "Save every conversation to a JSON archive. API keys are never exported.";
     settings_import_desc => "settings.import.desc", "Restore or merge conversations from an Utter JSON export.";
@@ -1129,7 +1135,40 @@ impl Language {
         }
     }
 
-    pub fn usage_day_detail(self, date: &str, requests: u32, tokens: &str, cost: &str) -> String {
+    pub fn usage_remaining_percent(self, percent: u8) -> String {
+        phrase!(self, "usage.remaining_percent", "{percent}% left", percent)
+    }
+
+    pub fn usage_quota_reset(self, time: &str) -> String {
+        phrase!(self, "usage.quota_reset", "Reset: {time}", time)
+    }
+
+    pub fn usage_unpriced_requests(self, count: u64) -> String {
+        if count == 1 {
+            phrase!(
+                self,
+                "usage.unpriced.one",
+                "{count} request without cost data",
+                count
+            )
+        } else {
+            phrase!(
+                self,
+                "usage.unpriced.other",
+                "{count} requests without cost data",
+                count
+            )
+        }
+    }
+
+    pub fn usage_day_detail(
+        self,
+        date: &str,
+        requests: u32,
+        tokens: &str,
+        reported: &str,
+        estimated: &str,
+    ) -> String {
         if requests == 0 {
             let none = self.usage_no_requests_day();
             phrase!(self, "usage.day_empty", "{date} · {none}", date, none)
@@ -1138,11 +1177,12 @@ impl Language {
             phrase!(
                 self,
                 "usage.day_detail",
-                "{date} · {reqs} · {tokens} tok · ~{cost}",
+                "{date} · {reqs} · {tokens} tok · Reported {reported} · Est. {estimated}",
                 date,
                 reqs,
                 tokens,
-                cost
+                reported,
+                estimated
             )
         }
     }

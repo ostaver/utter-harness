@@ -1,6 +1,5 @@
 use crate::app_text::Notice;
 use crate::book::{BOOK_SCOUT_SYSTEM_PROMPT, BookScoutResult, parse_book_scout_response};
-use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, refresh_tokens};
 use crate::compaction::{
     COMPACTION_SYSTEM_PROMPT, MAX_COMPACT_INPUT_CHARS, ModelMessage,
     format_transcript_for_compaction, strip_inline_thinking,
@@ -17,6 +16,7 @@ use crate::model_filter::{
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
+use crate::providers::auth::chatgpt::{ChatGptAuth, OAuthEndpoints, refresh_tokens};
 use crate::sse::SseParser;
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -30,9 +30,13 @@ use tokio::sync::oneshot;
 
 #[path = "providers/protocols/anthropic.rs"]
 mod anthropic;
+#[path = "providers/protocols/chat_completions.rs"]
+mod chat_completions;
 #[path = "providers/protocols/gemini.rs"]
 mod gemini;
 mod prediction;
+#[path = "providers/protocols/responses.rs"]
+mod responses;
 pub(crate) use prediction::{PredictionPrefix, PredictionResult, run_ephemeral_turn};
 
 #[derive(Debug, Clone)]
@@ -173,16 +177,7 @@ pub async fn fetch_models(
     }
 
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let mut request = client.get(&url);
-    if !key.is_empty() {
-        request = match protocol {
-            ApiProtocol::Anthropic => request
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01"),
-            ApiProtocol::Gemini => request.header("x-goog-api-key", key),
-            _ => request.bearer_auth(key),
-        };
-    }
+    let request = crate::providers::auth::api_key::authorize(client.get(&url), protocol, key);
     let resp = request.timeout(Duration::from_secs(10)).send().await;
 
     if let Ok(r) = resp
@@ -1525,80 +1520,10 @@ impl Completion<'_> {
                     params.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
                 )
             }
-            ApiProtocol::ChatCompletions => {
-                let url = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
-                let mut payload = json!({
-                    "model": params.model,
-                    "stream": true,
-                });
-                if supports_temperature(&params.base_url, &params.model) {
-                    payload["temperature"] =
-                        json!(effective_temperature(&params.model, params.temperature));
-                }
-                payload["messages"] = build_api_messages(&params.system_prompt, &params.messages);
-                drop(params.messages);
-                if let Some(effort) = resolve_effort_for_model(
-                    &params.base_url,
-                    &params.model,
-                    &params.reasoning_effort,
-                    false,
-                ) {
-                    payload["reasoning_effort"] = Value::String(effort.to_string());
-                }
-                if params.stream_include_usage
-                    && supports_stream_options(&params.base_url, &params.model)
-                {
-                    payload["stream_options"] = json!({ "include_usage": true });
-                }
-                let tools = params.tools.filter(|t| !t.is_empty());
-                let tools_offered = tools.is_some();
-                if let Some(tools) = tools {
-                    payload["tools"] = Value::Array(tools);
-                    payload["tool_choice"] =
-                        Value::String(params.tool_choice.unwrap_or_else(|| "auto".into()));
-                }
-                (url, payload, tools_offered)
-            }
-            ApiProtocol::OpenAiResponses => {
-                let url = format!("{}/responses", params.base_url.trim_end_matches('/'));
-                let mut payload = json!({
-                    "model": params.model,
-                    "stream": true,
-                    "store": false,
-                });
-                if !params.system_prompt.trim().is_empty() {
-                    payload["instructions"] = Value::String(params.system_prompt);
-                }
-                payload["input"] = build_responses_input(&params.messages);
-                drop(params.messages);
-                if let Some(effort) = resolve_effort_for_model(
-                    &params.base_url,
-                    &params.model,
-                    &params.reasoning_effort,
-                    true,
-                ) {
-                    payload["reasoning"] = json!({
-                        "effort": effort,
-                        "summary": "auto",
-                    });
-                } else if supports_temperature(&params.base_url, &params.model) {
-                    payload["temperature"] =
-                        json!(effective_temperature(&params.model, params.temperature));
-                }
-                let tools = params.tools.filter(|t| !t.is_empty());
-                let tools_offered = tools.is_some();
-                if let Some(tools) = tools {
-                    let mut converted = convert_tools_for_responses(tools);
-                    if !supports_native_web_search(&params.base_url, &params.model) {
-                        replace_native_web_search_with_local(&mut converted);
-                    }
-                    payload["tools"] = Value::Array(converted);
-                    payload["tool_choice"] =
-                        Value::String(params.tool_choice.unwrap_or_else(|| "auto".into()));
-                }
-                (url, payload, tools_offered)
-            }
+            ApiProtocol::ChatCompletions => chat_completions::request(&mut params),
+            ApiProtocol::OpenAiResponses => responses::request(&mut params),
         };
+        drop(params.messages);
         let cache_key = snapshot.as_ref().map(|(key, _)| key.as_str());
         if matches!(
             params.protocol,
@@ -1955,69 +1880,25 @@ async fn post_for(
     payload: &Value,
     routing: Option<(&str, &str)>,
 ) -> Result<reqwest::Response, StreamEvent> {
-    if matches!(
-        protocol,
-        ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
-    ) {
-        return post_chat(client, url, api_key, payload, routing).await;
-    }
     let body = serde_json::to_vec(payload)
         .map_err(|_| StreamEvent::Error(Notice::ProviderRequestFailed))?;
     if body.len() > MAX_REQUEST_BODY_BYTES {
         return Err(StreamEvent::Error(Notice::RequestTooLarge));
     }
-    let mut req = client
+    let request = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
-    let key = api_key.trim();
-    if !key.is_empty() {
-        req = match protocol {
-            ApiProtocol::Anthropic => req
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01"),
-            ApiProtocol::Gemini => req.header("x-goog-api-key", key),
-            _ => req,
-        };
-    }
-    if routing.is_some() {
-        tokio::task::yield_now().await;
-    }
-    req.send().await.map_err(|e| {
-        let notice = if e.is_timeout() && e.is_connect() {
-            Notice::ConnectionTimeout
-        } else if e.is_timeout() {
-            Notice::StreamIdleTimeout
-        } else {
-            Notice::ProviderRequestFailed
-        };
-        StreamEvent::Error(notice)
-    })
-}
-
-async fn post_chat(
-    client: &reqwest::Client,
-    url: &str,
-    api_key: &str,
-    payload: &Value,
-    routing: Option<(&str, &str)>,
-) -> Result<reqwest::Response, StreamEvent> {
-    let body = serde_json::to_vec(payload)
-        .map_err(|_| StreamEvent::Error(Notice::ProviderRequestFailed))?;
-    if body.len() > MAX_REQUEST_BODY_BYTES {
-        return Err(StreamEvent::Error(Notice::RequestTooLarge));
-    }
-    let mut req = client
-        .post(url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body);
-    if !api_key.trim().is_empty() {
-        req = req.bearer_auth(api_key.trim());
-    }
+    let mut req = crate::providers::auth::api_key::authorize(request, protocol, api_key);
     if let Some((key, session)) = routing {
-        req = req
-            .header("X-Prompt-Cache-Key", key)
-            .header("X-Session-Id", session);
+        if matches!(
+            protocol,
+            ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
+        ) {
+            req = req
+                .header("X-Prompt-Cache-Key", key)
+                .header("X-Session-Id", session);
+        }
         // Re-poll cancellation after serializing a potentially large prefix
         // and before initiating a billed request.
         tokio::task::yield_now().await;
@@ -2781,9 +2662,16 @@ mod responses_api_tests {
                 .await
                 .unwrap();
         });
-        post_chat(&client, &url, "", &json!({"stream": true}), None)
-            .await
-            .unwrap();
+        post_for(
+            &client,
+            &url,
+            ApiProtocol::ChatCompletions,
+            "",
+            &json!({"stream": true}),
+            None,
+        )
+        .await
+        .unwrap();
         server.await.unwrap();
     }
 

@@ -1,6 +1,14 @@
 //! Embeds the app icon and version metadata into the Windows executable.
 
+#[path = "build/providers.rs"]
+mod providers;
+#[path = "src/providers/schema.rs"]
+mod schema;
+
 fn main() {
+    println!("cargo:rerun-if-changed=build/providers.rs");
+    println!("cargo:rerun-if-changed=src/providers/schema.rs");
+    providers::compile();
     // Re-run when the icon changes.
     println!("cargo:rerun-if-changed=assets/system/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");

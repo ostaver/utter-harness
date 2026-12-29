@@ -1,0 +1,47 @@
+{
+  "id": "subq",
+  "name": "SubQ",
+  "order": 19,
+  "baseUrl": "https://api.subq.ai/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "subq-savant-latest"
+  },
+  "legacyPriority": 8,
+  "source": "subq",
+  "models": {
+    "subq-savant-1.4": {
+      "name": "SubQ Savant 1.4",
+      "contextWindow": 4000000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "tools": true
+    },
+    "subq-savant-latest": {
+      "name": "SubQ Savant Latest",
+      "contextWindow": 4000000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "tools": true
+    }
+  }
+}

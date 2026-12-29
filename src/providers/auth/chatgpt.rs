@@ -14,13 +14,13 @@ use tokio::net::TcpListener;
 
 pub const AUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
 pub const AUTH_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
-pub const CHATGPT_API_BASE_URL: &str = "https://api.openai.com/v1";
-pub const CHATGPT_RESOURCE: &str = "https://api.openai.com/v1";
+use crate::providers::registry::OPENAI_CODEX;
+pub const CHATGPT_API_BASE_URL: &str = OPENAI_CODEX.base_url;
+pub const CHATGPT_RESOURCE: &str = CHATGPT_API_BASE_URL;
 pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 pub const AGENT_NAME_HINT: &str = "Utter Harness";
-pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-6.3-astra";
-pub const DEFAULT_CHATGPT_REASONING_EFFORT: &str = "low";
-pub const DEFAULT_OPENAI_REASONING_EFFORT: &str = "medium";
+pub const DEFAULT_CHATGPT_MODEL: &str = OPENAI_CODEX.default_model;
+pub const DEFAULT_CHATGPT_REASONING_EFFORT: &str = OPENAI_CODEX.reasoning_effort.unwrap();
 pub const REQUIRED_PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const REQUESTED_SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";

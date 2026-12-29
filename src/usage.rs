@@ -2,8 +2,10 @@
 //! 53-week local activity aggregation for the `/usage` dashboard.
 
 use crate::api::{MAX_RESPONSE_BODY_BYTES, read_body_capped};
-use crate::chatgpt_auth::{ChatGptAuth, OAuthEndpoints, base64url_decode, refresh_tokens};
-use crate::models::{ActivityUsageEvent, Conversation, Role, Usage};
+use crate::models::{ActivityUsageEvent, Conversation, RequestCost, Role, Usage};
+use crate::providers::auth::chatgpt::{
+    ChatGptAuth, OAuthEndpoints, base64url_decode, refresh_tokens,
+};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use reqwest::header::HeaderMap;
 use serde_json::Value;
@@ -17,6 +19,7 @@ pub const ACTIVITY_WEEKS: usize = 53;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaSource {
     WhamEndpoint,
+    CodexHeaders,
     ResponseHeaders,
 }
 
@@ -336,6 +339,11 @@ pub fn parse_rate_limit_headers(
     if let Some(w) = parse_codex_header_window(headers, "secondary", 10_080, now_unix) {
         windows.push(w);
     }
+    let source = if windows.is_empty() {
+        QuotaSource::ResponseHeaders
+    } else {
+        QuotaSource::CodexHeaders
+    };
     let plan_type = header_str(headers, "x-codex-plan-type").map(str::to_owned);
 
     if windows.is_empty() {
@@ -387,7 +395,7 @@ pub fn parse_rate_limit_headers(
         windows,
         checked_at_unix_ms: now_unix_ms,
         latency_ms: None,
-        source: QuotaSource::ResponseHeaders,
+        source,
     })
 }
 
@@ -480,13 +488,39 @@ pub async fn fetch_chatgpt_usage_quota(
     Ok((snapshot, refreshed_auth))
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivityCosts {
+    pub reported_usd: Option<f64>,
+    pub estimated_usd: Option<f64>,
+    pub unpriced_requests: u64,
+}
+
+impl ActivityCosts {
+    fn record(&mut self, cost: RequestCost) {
+        match cost {
+            RequestCost::Reported(usd) => *self.reported_usd.get_or_insert(0.0) += usd,
+            RequestCost::Estimated(usd) => *self.estimated_usd.get_or_insert(0.0) += usd,
+            RequestCost::Unknown => self.unpriced_requests += 1,
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if let Some(usd) = other.reported_usd {
+            self.record(RequestCost::Reported(usd));
+        }
+        if let Some(usd) = other.estimated_usd {
+            self.record(RequestCost::Estimated(usd));
+        }
+        self.unpriced_requests += other.unpriced_requests;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ActivityDay {
     pub date: NaiveDate,
     pub requests: u32,
     pub tokens: u64,
-    pub cost_usd: f64,
-    pub has_unpriced_usage: bool,
+    pub costs: ActivityCosts,
     /// Visual intensity bucket `0..=4`.
     pub level: u8,
 }
@@ -495,8 +529,6 @@ pub struct ActivityDay {
 pub struct RollingWindowStats {
     pub requests: u64,
     pub tokens: u64,
-    pub cost_usd: f64,
-    pub has_unpriced_usage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -504,8 +536,7 @@ pub struct ActivitySummary {
     pub weeks: usize,
     pub total_requests: u64,
     pub total_tokens: u64,
-    pub estimated_cost_usd: f64,
-    pub has_unpriced_usage: bool,
+    pub costs: ActivityCosts,
     pub rolling_5h: RollingWindowStats,
     pub rolling_7d: RollingWindowStats,
     /// `(week_column_index, "Jan" | ...)` positioned above the heatmap.
@@ -520,12 +551,26 @@ const MONTH_ABBR: [&str; 12] = [
 ];
 
 pub fn estimate_usage_cost_usd(model: Option<&str>, usage: &Usage) -> Option<f64> {
+    match request_cost(model, Some(usage)) {
+        RequestCost::Reported(usd) | RequestCost::Estimated(usd) => Some(usd),
+        RequestCost::Unknown => None,
+    }
+}
+
+fn request_cost(model: Option<&str>, usage: Option<&Usage>) -> RequestCost {
+    let Some(usage) = usage else {
+        return RequestCost::Unknown;
+    };
     if let Some(cost) = usage
         .reported_cost_usd
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
     {
-        return Some(cost);
+        return RequestCost::Reported(cost);
     }
+    catalog_usage_cost(model, usage).map_or(RequestCost::Unknown, RequestCost::Estimated)
+}
+
+fn catalog_usage_cost(model: Option<&str>, usage: &Usage) -> Option<f64> {
     // Only pre-snapshot records may use today's catalog. A pinned unknown
     // price must never inherit another provider's rate for the same model ID.
     let pricing = usage
@@ -547,13 +592,11 @@ pub fn estimate_usage_cost_usd(model: Option<&str>, usage: &Usage) -> Option<f64
     Some(pricing.estimate(prompt, cached, writes, output))
 }
 
-pub fn format_activity_cost(usd: f64, has_unpriced_usage: bool) -> String {
-    if !has_unpriced_usage {
-        format_cost_compact(usd)
-    } else if usd > 0.0 {
-        format!("{}+", format_cost_compact(usd))
-    } else {
-        "—".into()
+pub fn format_activity_cost(usd: Option<f64>) -> String {
+    match usd {
+        Some(usd) if usd >= 1.0 => format!("${usd:.2}"),
+        Some(usd) => format_cost_compact(usd),
+        None => "—".into(),
     }
 }
 
@@ -624,14 +667,10 @@ pub(crate) fn collect_activity_events_from_messages<'a>(
                 span_start + ((span_end - span_start) as f64 * frac).round() as i64
             }
         });
-        let (tokens, cost_usd) = match usage {
-            Some(u) => (usage_total_tokens(u), estimate_usage_cost_usd(model, u)),
-            None => (0, None),
-        };
         events.push(ActivityUsageEvent {
             ts_ms,
-            tokens,
-            cost_usd,
+            tokens: usage.map_or(0, usage_total_tokens),
+            cost: request_cost(model, usage),
         });
     }
 
@@ -639,7 +678,7 @@ pub(crate) fn collect_activity_events_from_messages<'a>(
         events.push(ActivityUsageEvent {
             ts_ms: updated_at,
             tokens: usage.map_or(0, usage_total_tokens),
-            cost_usd: usage.and_then(|u| estimate_usage_cost_usd(Some(raw_model), u)),
+            cost: request_cost(Some(raw_model), usage),
         });
     }
 
@@ -673,47 +712,37 @@ pub fn build_activity_summary_at(
                 date,
                 requests: 0,
                 tokens: 0,
-                cost_usd: 0.0,
-                has_unpriced_usage: false,
+                costs: ActivityCosts::default(),
                 level: 0,
             })
         })
         .collect();
 
-    let mut record =
-        |ts_ms: i64, date: NaiveDate, requests: u32, tokens: u64, cost: Option<f64>| {
-            let cost_usd = cost.unwrap_or_default();
-            if ts_ms >= cutoff_5h {
-                rolling_5h.requests = rolling_5h.requests.saturating_add(u64::from(requests));
-                rolling_5h.tokens = rolling_5h.tokens.saturating_add(tokens);
-                rolling_5h.cost_usd += cost_usd;
-                rolling_5h.has_unpriced_usage |= cost.is_none();
-            }
-            if ts_ms >= cutoff_7d {
-                rolling_7d.requests = rolling_7d.requests.saturating_add(u64::from(requests));
-                rolling_7d.tokens = rolling_7d.tokens.saturating_add(tokens);
-                rolling_7d.cost_usd += cost_usd;
-                rolling_7d.has_unpriced_usage |= cost.is_none();
-            }
-            let offset = (date - start_monday).num_days();
-            if offset >= 0
-                && (offset as usize) < total_slots
-                && let Some(cell) = days[offset as usize].as_mut()
-            {
-                cell.requests = cell.requests.saturating_add(requests);
-                cell.tokens = cell.tokens.saturating_add(tokens);
-                cell.cost_usd += cost_usd;
-                cell.has_unpriced_usage |= cost.is_none();
-            }
+    let mut record = |ev: ActivityUsageEvent| {
+        let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) else {
+            return;
         };
+        if ev.ts_ms >= cutoff_5h {
+            rolling_5h.requests = rolling_5h.requests.saturating_add(1);
+            rolling_5h.tokens = rolling_5h.tokens.saturating_add(ev.tokens);
+        }
+        if ev.ts_ms >= cutoff_7d {
+            rolling_7d.requests = rolling_7d.requests.saturating_add(1);
+            rolling_7d.tokens = rolling_7d.tokens.saturating_add(ev.tokens);
+        }
+        let offset = (date - start_monday).num_days();
+        if offset >= 0
+            && let Some(Some(cell)) = days.get_mut(offset as usize)
+        {
+            cell.requests = cell.requests.saturating_add(1);
+            cell.tokens = cell.tokens.saturating_add(ev.tokens);
+            cell.costs.record(ev.cost);
+        }
+    };
 
     for chat in chats {
         if let Some(meta) = &chat.unloaded_meta {
-            for ev in &meta.activity_events {
-                if let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) {
-                    record(ev.ts_ms, date, 1, ev.tokens, ev.cost_usd);
-                }
-            }
+            meta.activity_events.iter().copied().for_each(&mut record);
             continue;
         }
         let events = collect_activity_events_from_messages(
@@ -732,24 +761,18 @@ pub fn build_activity_summary_at(
                 .iter()
                 .map(|p| (p.model.as_str(), p.usage.as_ref())),
         );
-        for ev in events {
-            if let Some(date) = timestamp_ms_to_local_date(ev.ts_ms) {
-                record(ev.ts_ms, date, 1, ev.tokens, ev.cost_usd);
-            }
-        }
+        events.into_iter().for_each(&mut record);
     }
 
     let mut total_requests = 0u64;
     let mut total_tokens = 0u64;
-    let mut estimated_cost_usd = 0.0f64;
-    let mut has_unpriced_usage = false;
+    let mut costs = ActivityCosts::default();
     let mut max_daily_requests = 0u32;
 
     for cell in days.iter().flatten() {
         total_requests = total_requests.saturating_add(u64::from(cell.requests));
         total_tokens = total_tokens.saturating_add(cell.tokens);
-        estimated_cost_usd += cell.cost_usd;
-        has_unpriced_usage |= cell.has_unpriced_usage;
+        costs.merge(&cell.costs);
         max_daily_requests = max_daily_requests.max(cell.requests);
     }
 
@@ -796,8 +819,7 @@ pub fn build_activity_summary_at(
         weeks: ACTIVITY_WEEKS,
         total_requests,
         total_tokens,
-        estimated_cost_usd,
-        has_unpriced_usage,
+        costs,
         rolling_5h,
         rolling_7d,
         month_labels,
@@ -880,6 +902,7 @@ mod tests {
             HeaderValue::from_static("pro"),
         );
         let snap = parse_rate_limit_headers(&codex, "OpenAI Codex", now_ms).unwrap();
+        assert_eq!(snap.source, QuotaSource::CodexHeaders);
         assert_eq!(snap.plan_type.as_deref(), Some("pro"));
         assert_eq!(snap.windows.len(), 2);
         assert_eq!(snap.windows[0].label, "5 hours");
@@ -905,6 +928,7 @@ mod tests {
             HeaderValue::from_static("12m30s"),
         );
         let std_snap = parse_rate_limit_headers(&std_hdrs, "OpenAI", now_ms).unwrap();
+        assert_eq!(std_snap.source, QuotaSource::ResponseHeaders);
         assert_eq!(std_snap.windows.len(), 1);
         assert_eq!(std_snap.windows[0].label, "Requests");
         assert_eq!(std_snap.windows[0].remaining_percent(), 80);
@@ -987,28 +1011,51 @@ mod tests {
     }
 
     #[test]
-    fn prediction_activity_keeps_reported_cost_and_marks_unpriced_requests() {
+    fn activity_separates_reported_estimated_and_unknown_costs() {
         let mut chat: Conversation = serde_json::from_value(json!({
             "id":"chat", "title":"example", "createdAt":0, "updatedAt":0,
-            "messages":[{"id":"answer", "role":"assistant", "content":"Done"}]
+            "messages":[{"id":"answer", "role":"assistant", "content":"Done"},
+                {"id":"estimated", "role":"assistant", "content":"Done"},
+                {"id":"zero", "role":"assistant", "content":"Done"}]
         }))
         .unwrap();
+        let priced_usage = Usage {
+            prompt_tokens: Some(1_000_000),
+            completion_tokens: Some(0),
+            pricing: Some(crate::catalog::Pricing::new(2.0, 8.0, None, None).into()),
+            ..Default::default()
+        };
+        chat.messages[1].usage = Some(priced_usage.clone());
+        chat.messages[2].usage = Some(Usage {
+            reported_cost_usd: Some(0.0),
+            ..priced_usage.clone()
+        });
         chat.prediction_usage
             .push(crate::prediction_usage::PredictionUsage {
                 usage: Some(Usage {
                     reported_cost_usd: Some(0.25),
-                    ..Default::default()
+                    ..priced_usage
                 }),
                 ..Default::default()
             });
-        let summary =
-            build_activity_summary_at(&[Arc::new(chat)], timestamp_ms_to_local_date(0).unwrap(), 0);
-        assert_eq!(summary.total_requests, 2);
-        assert_eq!(summary.estimated_cost_usd, 0.25);
-        assert!(summary.has_unpriced_usage);
-        assert!(summary.rolling_5h.has_unpriced_usage);
-        assert_eq!(format_activity_cost(0.0, true), "—");
-        assert_eq!(format_activity_cost(0.0, false), "$0");
+        let today = timestamp_ms_to_local_date(0).unwrap();
+        let summary = build_activity_summary_at(&[Arc::new(chat)], today, 0);
+        assert_eq!(summary.total_requests, 4);
+        let expected = ActivityCosts {
+            reported_usd: Some(0.25),
+            estimated_usd: Some(2.0),
+            unpriced_requests: 1,
+        };
+        assert_eq!(summary.costs, expected);
+        let day = summary
+            .days
+            .iter()
+            .flatten()
+            .find(|d| d.date == today)
+            .unwrap();
+        assert_eq!(day.costs, expected);
+        assert_eq!(format_activity_cost(None), "—");
+        assert_eq!(format_activity_cost(Some(0.0)), "$0");
     }
 
     #[test]
@@ -1100,8 +1147,9 @@ mod tests {
         assert_eq!(summary.days.len(), 53 * 7);
         assert_eq!(summary.total_requests, 2);
         assert_eq!(summary.total_tokens, 330_000);
-        assert_eq!(summary.estimated_cost_usd, 0.75);
-        assert!(!summary.has_unpriced_usage);
+        assert_eq!(summary.costs.reported_usd, Some(0.75));
+        assert_eq!(summary.costs.estimated_usd, None);
+        assert_eq!(summary.costs.unpriced_requests, 0);
         assert_eq!(summary.rolling_5h.requests, 1);
         assert_eq!(summary.rolling_7d.requests, 2);
 

@@ -740,13 +740,11 @@ impl UtterApp {
 
         let now_unix = chrono::Utc::now().timestamp();
         let quota_header = self
-            .usage_quota
-            .as_ref()
+            .active_usage_quota()
             .map(|q| q.provider_label.clone())
             .unwrap_or(model);
         let quota_windows = self
-            .usage_quota
-            .as_ref()
+            .active_usage_quota()
             .map(|q| q.windows.clone())
             .unwrap_or_default();
 

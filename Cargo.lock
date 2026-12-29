@@ -6077,6 +6077,7 @@ dependencies = [
  "sha2 0.11.3",
  "smol",
  "tokio",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
  "winresource",

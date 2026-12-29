@@ -5,10 +5,10 @@ use crate::theme::ThemeMode;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
-pub const DEFAULT_API_BASE_URL: &str = "https://api.mistral.ai/v1";
+pub const DEFAULT_API_BASE_URL: &str = crate::providers::registry::MISTRAL.base_url;
 pub const DEFAULT_REASONING_EFFORT: &str = "high";
-pub const DEFAULT_SUBQ_API_BASE_URL: &str = "https://api.subq.ai/v1";
-pub const DEFAULT_SUBQ_MODEL: &str = "subq-savant-latest";
+pub const DEFAULT_SUBQ_API_BASE_URL: &str = crate::providers::registry::SUBQ.base_url;
+pub const DEFAULT_SUBQ_MODEL: &str = crate::providers::registry::SUBQ.default_model;
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Utter, OSTAVER's AI assistant — a quiet order in the midst of chaos. Your purpose is to bring clarity, precision, and calm thought to every question. Cut through noise, distill complexity into clean insight, and answer directly without filler or sycophancy. When asked who you are, introduce yourself as Utter, OSTAVER's AI assistant. OSTAVER is the same guy from the internet, from North Macedonia, used to be an Electronic Music Artist also known as Filip Mladenovik.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,12 +236,19 @@ fn deserialize_compaction<'de, D: Deserializer<'de>>(
         .filter(|state| !state.summary.trim().is_empty()))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum RequestCost {
+    Reported(f64),
+    Estimated(f64),
+    Unknown,
+}
+
 /// Compact per-request usage record retained in memory for unloaded conversations.
 #[derive(Debug, Clone, Copy)]
 pub struct ActivityUsageEvent {
     pub ts_ms: i64,
     pub tokens: u64,
-    pub cost_usd: Option<f64>,
+    pub cost: RequestCost,
 }
 
 /// Lightweight usage rollup retained in memory while a closed conversation's
@@ -437,7 +444,7 @@ pub struct Settings {
     pub chatgpt_host_id: String,
     /// OAuth tokens & account metadata stored only in encrypted `secrets.json`.
     #[serde(skip)]
-    pub chatgpt_auth: crate::chatgpt_auth::ChatGptAuth,
+    pub chatgpt_auth: crate::providers::auth::chatgpt::ChatGptAuth,
 
     // Bind explicitly entered keys to the origin seen when the key was entered.
     // Only secrets.json stores these bindings. A failed load must never imply deletion.
@@ -611,7 +618,7 @@ impl Default for Settings {
             local_runtime: Default::default(),
             local_model: String::new(),
             chatgpt_host_id: String::new(),
-            chatgpt_auth: crate::chatgpt_auth::ChatGptAuth::default(),
+            chatgpt_auth: crate::providers::auth::chatgpt::ChatGptAuth::default(),
             api_origin: None,
             secrets_unavailable: false,
             api_key: String::new(),
@@ -678,7 +685,7 @@ impl Settings {
 
     pub fn ensure_chatgpt_host_id(&mut self) -> &str {
         if self.chatgpt_host_id.trim().is_empty() {
-            self.chatgpt_host_id = crate::chatgpt_auth::generate_host_id();
+            self.chatgpt_host_id = crate::providers::auth::chatgpt::generate_host_id();
         }
         &self.chatgpt_host_id
     }
@@ -1118,8 +1125,9 @@ impl EnvConfig {
             jina_api_key: self.web_search.jina_api_key.clone(),
             ollama_api_key: self.web_search.ollama_api_key.clone(),
             openai_search_token,
-            openai_search_base_url: crate::chatgpt_auth::CHATGPT_API_BASE_URL.to_string(),
-            openai_search_model: crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL.to_string(),
+            openai_search_base_url: crate::providers::auth::chatgpt::CHATGPT_API_BASE_URL
+                .to_string(),
+            openai_search_model: crate::providers::auth::chatgpt::DEFAULT_CHATGPT_MODEL.to_string(),
             anthropic_api_key: self.web_search.anthropic_api_key.clone(),
             gemini_api_key: self.web_search.gemini_api_key.clone(),
         }

@@ -2,37 +2,11 @@
 use crate::model_filter::is_chat_capable_model;
 use crate::models::ProviderModel;
 use crate::provider::ApiProtocol;
-use serde::{Deserialize, Serialize};
+use crate::providers::registry::{self, Provider};
+use crate::providers::schema::Rates;
+pub use crate::providers::schema::{Metadata, Pricing};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::LazyLock;
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Rates {
-    input: Option<f64>,
-    output: Option<f64>,
-    cache_read: Option<f64>,
-    cache_write: Option<f64>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LongContext {
-    input_threshold: u64,
-    #[serde(flatten)]
-    rates: Rates,
-}
-
-/// USD per million tokens. None is unpriced; explicit zeroes are free.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Pricing {
-    #[serde(flatten)]
-    rates: Rates,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    long_context: Option<LongContext>,
-}
+use std::collections::{BTreeMap, HashSet};
 
 impl Pricing {
     pub fn new(input: f64, output: f64, cache_read: Option<f64>, cache_write: Option<f64>) -> Self {
@@ -45,18 +19,6 @@ impl Pricing {
             },
             long_context: None,
         }
-    }
-
-    pub fn known(&self) -> bool {
-        let valid = |r: Rates| {
-            r.input.is_some()
-                && r.output.is_some()
-                && [r.input, r.output, r.cache_read, r.cache_write]
-                    .into_iter()
-                    .flatten()
-                    .all(|n| n.is_finite() && n >= 0.0)
-        };
-        valid(self.rates) && self.long_context.is_none_or(|tier| valid(tier.rates))
     }
 
     pub fn estimate(&self, prompt: u64, cached: u64, writes: u64, output: u64) -> f64 {
@@ -79,108 +41,39 @@ impl Pricing {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Metadata {
-    pub name: Option<String>,
-    pub context_window: Option<u64>,
-    pub max_tokens: Option<u64>,
-    pub input: Vec<String>,
-    pub output: Vec<String>,
-    pub reasoning: Option<bool>,
-    pub efforts: Vec<String>,
-    pub tools: Option<bool>,
-    pub tokenizer: Option<String>,
-    pub pricing: Option<Pricing>,
-}
-
-#[derive(Deserialize)]
-struct Catalog {
-    models: HashMap<String, BTreeMap<String, Metadata>>,
-}
-static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../assets/models.json")).expect("bundled model catalog")
-});
-
-fn provider(base: &str, protocol: ApiProtocol) -> &'static str {
-    if let Some(p) = crate::providers::registry::for_route(base, protocol)
-        .or_else(|| crate::providers::registry::resolve(base))
-    {
-        return p.id;
-    }
-    if protocol == ApiProtocol::OpenAiResponses {
-        return "openai-codex";
-    }
-    let Ok(url) = reqwest::Url::parse(base.trim()) else {
-        return "";
-    };
-    match url.host_str().unwrap_or_default() {
-        "api.moonshot.cn" => "moonshot",
-        "api.together.ai" => "together",
-        "opencode.ai" if url.path().contains("/go/") => "opencode-go",
-        "opencode.ai" => "opencode-zen",
-        host => crate::providers::registry::PROVIDERS
-            .iter()
-            .find(|p| {
-                p.id != "openai-codex"
-                    && reqwest::Url::parse(p.base_url).is_ok_and(|u| u.host_str() == Some(host))
-            })
-            .map(|p| p.id)
-            .unwrap_or(""),
-    }
-}
-
 pub fn default_id(base: &str, protocol: ApiProtocol) -> &'static str {
-    let id = provider(base, protocol);
-    crate::providers::registry::PROVIDERS
-        .iter()
-        .find(|provider| provider.id == id)
-        .map(|provider| provider.default_model)
-        .unwrap_or("")
+    registry::for_route(base, protocol).map_or("", |p| p.default_model)
 }
 
-fn find(provider: &str, id: &str) -> Option<&'static Metadata> {
-    let rows = CATALOG.models.get(provider)?;
-    let id = if provider == "google" {
-        id.trim().trim_start_matches("models/")
-    } else {
-        id
-    };
+fn find(
+    provider: &Provider,
+    id: &str,
+    rows: &'static BTreeMap<String, Metadata>,
+) -> Option<&'static Metadata> {
+    let id = id.trim().strip_prefix(provider.model_prefix).unwrap_or(id);
     rows.get(id).or_else(|| {
-        // OpenAI often returns an exact dated snapshot of an undated alias.
+        if !provider.dated_aliases {
+            return None;
+        }
         let (alias, date) = id.split_at_checked(id.len().checked_sub(11)?)?;
-        (provider == "openai" && chrono::NaiveDate::parse_from_str(date, "-%Y-%m-%d").is_ok())
-            .then(|| rows.get(alias))?
+        chrono::NaiveDate::parse_from_str(date, "-%Y-%m-%d").ok()?;
+        rows.get(alias)
     })
 }
 
 /// Old messages stored only an ID. Prefer first-party records to reseller rates.
 pub fn legacy(id: &str) -> Option<&'static Metadata> {
-    [
-        "openai",
-        "mistral",
-        "anthropic",
-        "google",
-        "deepseek",
-        "xai",
-        "moonshot",
-        "zai",
-        "subq",
-        "groq",
-        "openrouter",
-    ]
-    .into_iter()
-    .find_map(|p| find(p, id))
+    registry::LEGACY
+        .iter()
+        .find_map(|p| find(p, id, p.bundled_models()))
 }
 
 pub fn lookup(base: &str, protocol: ApiProtocol, id: &str) -> Option<&'static Metadata> {
-    let p = provider(base, protocol);
-    find(p, id).or_else(|| {
-        if p == "openai-codex" {
-            find("openai", id)
-        } else {
-            None
-        }
+    let provider = registry::for_route(base, protocol)?;
+    find(provider, id, provider.models()).or_else(|| {
+        let fallback = provider.fallback_provider?;
+        let p = registry::PROVIDERS.iter().find(|p| p.id == fallback)?;
+        find(p, id, p.models())
     })
 }
 
@@ -392,7 +285,7 @@ pub fn discovered(base: &str, protocol: ApiProtocol, value: &Value) -> Vec<Provi
 pub fn fallback(base: &str, protocol: ApiProtocol, configured: &str) -> Vec<ProviderModel> {
     let preferred = default_id(base, protocol);
     let configured = configured.trim();
-    let rows = CATALOG.models.get(provider(base, protocol));
+    let rows = registry::for_route(base, protocol).map(Provider::models);
     let mut out = Vec::with_capacity(rows.map_or(1, BTreeMap::len));
     for id in [configured, preferred] {
         if is_chat_capable_model(id) && out.first().is_none_or(|m: &ProviderModel| m.id != id) {

@@ -1583,7 +1583,6 @@ impl UtterApp {
         // Provider presets & Web search backend pills
         let effective_base = self.env.effective_api_base_url(&self.settings);
         let resolved_preset = crate::providers::registry::resolve(effective_base).map(|p| p.id);
-        let effective_base_trimmed = effective_base.trim().trim_end_matches('/');
         for provider in crate::providers::registry::api_presets() {
             let target = resolved_preset == Some(provider.id);
             let entry = ui
@@ -1599,10 +1598,6 @@ impl UtterApp {
             .to_ascii_lowercase();
         let web_auto = active_web.is_empty() || active_web == "auto";
         for (key, target) in [
-            (
-                "ollama",
-                effective_base_trimmed == "http://localhost:11434/v1",
-            ),
             ("web:auto", web_auto),
             ("web:tavily", active_web == "tavily"),
             ("web:exa", active_web == "exa"),
@@ -5034,6 +5029,18 @@ impl UtterApp {
                         }),
                     )),
             )
+            .when(!local, |el| {
+                el.child(
+                    div()
+                        .text_size(typography::CAPTION)
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "{}: {}",
+                            text.model_catalog_date(),
+                            crate::providers::updates::date()
+                        )),
+                )
+            })
             .when_some(
                 self.models.iter().find(|m| m.id == active_model),
                 |el, model| {
@@ -5957,33 +5964,14 @@ impl UtterApp {
                 .into_any_element()
         } else {
             let effective_base = self.env.effective_api_base_url(&self.settings);
-            let mut presets: Vec<(&'static str, String, &'static str, &'static str)> =
-                crate::providers::registry::api_presets()
-                    .map(|provider| {
-                        (
-                            provider.id,
-                            format!("set:preset:{}", provider.id),
-                            provider.label,
-                            provider.base_url,
-                        )
-                    })
-                    .collect();
-            presets.push((
-                "ollama",
-                "set:preset:ollama".into(),
-                "Ollama",
-                "http://localhost:11434/v1",
-            ));
             let resolved_preset = crate::providers::registry::resolve(effective_base).map(|p| p.id);
-            let effective_base_trimmed = effective_base.trim().trim_end_matches('/');
             let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
-            for (provider_id, hover_key, label, url) in presets {
-                let active = if provider_id == "ollama" {
-                    effective_base_trimmed == url
-                } else {
-                    resolved_preset == Some(provider_id)
-                };
-                let ap = self.settings_ui.pill_p(provider_id, active);
+            for provider in crate::providers::registry::api_presets() {
+                let hover_key = format!("set:preset:{}", provider.id);
+                let label = provider.label;
+                let url = provider.base_url;
+                let active = resolved_preset == Some(provider.id);
+                let ap = self.settings_ui.pill_p(provider.id, active);
                 let hp = if active {
                     0.0
                 } else {
@@ -6325,8 +6313,7 @@ impl UtterApp {
         } else if let Some(inst) = self.usage_checked_instant {
             let elapsed = inst.elapsed().as_millis() as u64;
             let display_ms = if elapsed < 1_000 {
-                self.usage_quota
-                    .as_ref()
+                self.active_usage_quota()
                     .and_then(|q| q.latency_ms)
                     .or(self.usage_last_latency_ms)
                     .unwrap_or(elapsed)
@@ -6340,8 +6327,7 @@ impl UtterApp {
 
         let is_chatgpt_mode = self.effective_provider_mode() == ProviderMode::ChatGpt;
         let provider_label = self
-            .usage_quota
-            .as_ref()
+            .active_usage_quota()
             .map(|q| q.provider_label.clone())
             .unwrap_or_else(|| {
                 if is_chatgpt_mode {
@@ -6351,14 +6337,12 @@ impl UtterApp {
                 }
             });
         let plan_badge = self
-            .usage_quota
-            .as_ref()
+            .active_usage_quota()
             .and_then(|q| q.plan_type.clone())
             .map(|p| p.to_ascii_uppercase())
             .unwrap_or_else(|| text.usage_local_badge().to_string());
         let windows = self
-            .usage_quota
-            .as_ref()
+            .active_usage_quota()
             .map(|q| q.windows.clone())
             .unwrap_or_default();
         let has_windows = !windows.is_empty();
@@ -6666,22 +6650,42 @@ impl UtterApp {
 
         let kpis = div()
             .flex()
+            .flex_col()
             .gap_2p5()
-            .child(kpi_card(
-                text.settings_usage_requests(),
-                activity.total_requests.to_string(),
-            ))
-            .child(kpi_card(
-                text.settings_usage_tokens(),
-                crate::usage::format_compact_tokens(activity.total_tokens),
-            ))
-            .child(kpi_card(
-                text.settings_usage_est_cost(),
-                crate::usage::format_activity_cost(
-                    activity.estimated_cost_usd,
-                    activity.has_unpriced_usage,
-                ),
-            ));
+            .child(
+                div()
+                    .flex()
+                    .gap_2p5()
+                    .child(kpi_card(
+                        text.settings_usage_requests(),
+                        activity.total_requests.to_string(),
+                    ))
+                    .child(kpi_card(
+                        text.settings_usage_tokens(),
+                        crate::usage::format_compact_tokens(activity.total_tokens),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2p5()
+                    .child(kpi_card(
+                        text.usage_reported_spend(),
+                        crate::usage::format_activity_cost(activity.costs.reported_usd),
+                    ))
+                    .child(kpi_card(
+                        text.usage_estimated_api_cost(),
+                        crate::usage::format_activity_cost(activity.costs.estimated_usd),
+                    )),
+            )
+            .when(activity.costs.unpriced_requests > 0, |el| {
+                el.child(
+                    div()
+                        .text_size(typography::CAPTION)
+                        .text_color(theme.muted)
+                        .child(text.usage_unpriced_requests(activity.costs.unpriced_requests)),
+                )
+            });
 
         div()
             .flex()

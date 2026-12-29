@@ -199,9 +199,9 @@ struct StoredSecrets {
     api_origin: Option<String>,
     #[serde(
         default,
-        skip_serializing_if = "crate::chatgpt_auth::ChatGptAuth::is_empty"
+        skip_serializing_if = "crate::providers::auth::chatgpt::ChatGptAuth::is_empty"
     )]
-    chatgpt_auth: crate::chatgpt_auth::ChatGptAuth,
+    chatgpt_auth: crate::providers::auth::chatgpt::ChatGptAuth,
 }
 
 /// Tracks the last persisted `StoredSecrets` for a given path so routine
@@ -2636,12 +2636,12 @@ mod tests {
         let mut chatgpt_state = PersistedState::default();
         chatgpt_state.settings.chatgpt_host_id =
             "urn:uuid:11111111-1111-4111-8111-111111111111".into();
-        chatgpt_state.settings.chatgpt_auth = crate::chatgpt_auth::ChatGptAuth {
+        chatgpt_state.settings.chatgpt_auth = crate::providers::auth::chatgpt::ChatGptAuth {
             access_token: "at_secret_test".into(),
             refresh_token: "rt_secret_test".into(),
             client_id: "oaiapp_test".into(),
             expires_at: Some(9_999_999_999),
-            scope: crate::chatgpt_auth::REQUESTED_SCOPES.into(),
+            scope: crate::providers::auth::chatgpt::REQUESTED_SCOPES.into(),
             email: Some("test@example.com".into()),
             name: Some("Test User".into()),
         };
@@ -2707,13 +2707,10 @@ mod tests {
 
         let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
         let _lock = lock_profile(&dir).unwrap();
-        let now_ms = 1_798_000_000_000i64;
-        let today = chrono::Utc::now().date_naive();
-        let ts_ms = today
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let now_ms = now.timestamp_millis();
+        let ts_ms = now_ms;
 
         let mk_msg = |id: &str,
                       role: Role,
@@ -2738,6 +2735,7 @@ mod tests {
                     cached_tokens: Some(t / 2),
                     completion_tokens: Some(0),
                     total_tokens: Some(t),
+                    reported_cost_usd: (id == "c2").then_some(0.25),
                     ..Default::default()
                 }),
                 tokens_per_second: None,
@@ -2856,9 +2854,8 @@ mod tests {
             expected_activity.total_requests
         );
         assert_eq!(lazy_activity.total_tokens, expected_activity.total_tokens);
-        assert!(
-            (lazy_activity.estimated_cost_usd - expected_activity.estimated_cost_usd).abs() < 1e-9
-        );
+        assert_eq!(lazy_activity.costs, expected_activity.costs);
+        assert_eq!(lazy_activity.costs.reported_usd, Some(0.25));
 
         // Disk search inspects content, thinking, and attachment names without loading bodies.
         assert!(conversation_text_matches_on_disk("closed", |t| {

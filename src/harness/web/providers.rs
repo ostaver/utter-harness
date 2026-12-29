@@ -1133,14 +1133,14 @@ async fn search_openai_responses(
     policy: FetchPolicy,
 ) -> Result<SearchOutcome, ProviderFailure> {
     let base = if base_url.trim().is_empty() {
-        crate::chatgpt_auth::CHATGPT_API_BASE_URL
+        crate::providers::auth::chatgpt::CHATGPT_API_BASE_URL
     } else {
         base_url.trim().trim_end_matches('/')
     };
     let url = Url::parse(&format!("{base}/responses"))
         .map_err(|e| ProviderFailure::plain(e.to_string()))?;
     let effective_model = if model.trim().is_empty() {
-        crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL
+        crate::providers::auth::chatgpt::DEFAULT_CHATGPT_MODEL
     } else {
         model.trim()
     };

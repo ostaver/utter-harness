@@ -788,7 +788,8 @@ pub struct UtterApp {
     pub details_open: bool,
     pub book_index_open: bool,
     pub usage_open: bool,
-    pub usage_quota: Option<crate::usage::ProviderQuotaSnapshot>,
+    usage_quota: Option<crate::usage::ProviderQuotaSnapshot>,
+    pub(super) chatgpt_usage_quota: Option<crate::usage::ProviderQuotaSnapshot>,
     pub usage_checking: bool,
     pub usage_checked_instant: Option<Instant>,
     pub usage_last_latency_ms: Option<u64>,
@@ -1709,6 +1710,7 @@ impl UtterApp {
             book_index_open: false,
             usage_open: false,
             usage_quota: None,
+            chatgpt_usage_quota: None,
             usage_checking: false,
             usage_checked_instant: None,
             usage_last_latency_ms: None,
@@ -1783,6 +1785,11 @@ impl UtterApp {
         app.restore_prediction();
         app.sync_quick_overlay_hotkey();
         app.refresh_models(cx);
+        if crate::updater::IS_OFFICIAL_BUILD
+            && std::env::var_os("UTTER_DISABLE_CATALOG_UPDATES").is_none()
+        {
+            app.rt.spawn(crate::providers::updates::maintain());
+        }
         if app.settings.harness_enabled {
             app.reload_mcp_servers(cx);
         }
@@ -3177,17 +3184,6 @@ impl UtterApp {
         self.settings.effective_provider_mode(&self.env)
     }
 
-    pub fn is_openai_provider(&self) -> bool {
-        let selection = self.model_selection();
-        match selection.mode {
-            crate::models::ProviderMode::ChatGpt => !selection.subq,
-            crate::models::ProviderMode::Local => false,
-            crate::models::ProviderMode::ApiKey => {
-                crate::model_filter::is_openai_base_url(selection.base_url)
-            }
-        }
-    }
-
     pub fn effective_default_model(&self) -> &str {
         crate::provider::default_model(&self.env, &self.settings, &self.models)
     }
@@ -3204,14 +3200,12 @@ impl UtterApp {
     pub fn effective_reasoning_effort(&self) -> String {
         if !self.settings.reasoning_effort.trim().is_empty() {
             self.settings.reasoning_effort.trim().to_string()
-        } else if self.is_openai_provider() {
-            if self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt {
-                crate::chatgpt_auth::DEFAULT_CHATGPT_REASONING_EFFORT.to_string()
-            } else {
-                crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string()
-            }
         } else {
-            self.env.default_reasoning_effort.clone()
+            let selected = self.model_selection();
+            crate::providers::registry::for_route(selected.base_url, selected.protocol)
+                .and_then(|p| p.reasoning_effort)
+                .unwrap_or(&self.env.default_reasoning_effort)
+                .to_owned()
         }
     }
 
@@ -3403,12 +3397,6 @@ impl UtterApp {
         }
         self.settings_ui
             .trigger_provider_body(Instant::now(), self.settings.motion);
-        if mode == crate::models::ProviderMode::ChatGpt
-            && self.settings.reasoning_effort.trim().is_empty()
-        {
-            self.settings.reasoning_effort =
-                crate::chatgpt_auth::DEFAULT_CHATGPT_REASONING_EFFORT.to_string();
-        }
         self.chatgpt_sign_in_error = None;
         self.cancel_prediction();
         self.persist();
@@ -3420,12 +3408,6 @@ impl UtterApp {
         self.settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
         self.settings.api_base_url = base_url.to_string();
         self.reset_model_selection();
-        if crate::model_filter::is_openai_base_url(base_url)
-            && self.settings.reasoning_effort.trim().is_empty()
-        {
-            self.settings.reasoning_effort =
-                crate::chatgpt_auth::DEFAULT_OPENAI_REASONING_EFFORT.to_string();
-        }
         self.api_base_url_input
             .update(cx, |ti, cx| ti.set_value(base_url, cx));
         self.cancel_prediction();
@@ -3475,15 +3457,19 @@ impl UtterApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (url_tx, url_rx) =
-                flume::bounded::<Result<String, crate::chatgpt_auth::ChatGptAuthError>>(1);
+            let (url_tx, url_rx) = flume::bounded::<
+                Result<String, crate::providers::auth::chatgpt::ChatGptAuthError>,
+            >(1);
             let (done_tx, done_rx) = flume::bounded::<
-                Result<crate::chatgpt_auth::ChatGptAuth, crate::chatgpt_auth::ChatGptAuthError>,
+                Result<
+                    crate::providers::auth::chatgpt::ChatGptAuth,
+                    crate::providers::auth::chatgpt::ChatGptAuthError,
+                >,
             >(1);
             let cancel_worker = cancel.clone();
             rt.spawn(async move {
-                let pending = match crate::chatgpt_auth::PendingSignIn::start(
-                    crate::chatgpt_auth::OAuthEndpoints::default(),
+                let pending = match crate::providers::auth::chatgpt::PendingSignIn::start(
+                    crate::providers::auth::chatgpt::OAuthEndpoints::default(),
                     existing_client_id.as_deref(),
                     &host_id,
                 )
@@ -3554,6 +3540,7 @@ impl UtterApp {
                         Ok(auth) => {
                             this.reset_model_selection();
                             crate::provider::sign_in_chatgpt(&mut this.settings, auth);
+                            this.reset_chatgpt_usage_quota();
                             this.chatgpt_sign_in_error = None;
                             this.cancel_prediction();
                             this.persist();
@@ -3561,7 +3548,7 @@ impl UtterApp {
                             this.show_toast(msg, None, cx);
                             this.refresh_models(cx);
                         }
-                        Err(crate::chatgpt_auth::ChatGptAuthError::Cancelled) => {}
+                        Err(crate::providers::auth::chatgpt::ChatGptAuthError::Cancelled) => {}
                         Err(err) => {
                             this.chatgpt_sign_in_error = Some(err.to_string());
                         }
@@ -3581,6 +3568,7 @@ impl UtterApp {
         self.chatgpt_sign_in_error = None;
         let previous_mode = self.effective_provider_mode();
         self.settings.chatgpt_auth.clear();
+        self.reset_chatgpt_usage_quota();
         if previous_mode != self.effective_provider_mode() {
             self.reset_model_selection();
         }
@@ -3592,7 +3580,10 @@ impl UtterApp {
         cx.notify();
     }
 
-    pub(super) fn apply_refreshed_chatgpt_auth(&mut self, auth: crate::chatgpt_auth::ChatGptAuth) {
+    pub(super) fn apply_refreshed_chatgpt_auth(
+        &mut self,
+        auth: crate::providers::auth::chatgpt::ChatGptAuth,
+    ) {
         if self.settings.chatgpt_auth.is_signed_in() && !self.settings.secrets_unavailable {
             self.settings.chatgpt_auth = auth;
             self.persist();
@@ -3695,9 +3686,9 @@ impl UtterApp {
                 return;
             }
             crate::models::ProviderMode::ChatGpt => (
-                crate::chatgpt_auth::CHATGPT_API_BASE_URL.to_string(),
+                crate::providers::auth::chatgpt::CHATGPT_API_BASE_URL.to_string(),
                 self.settings.chatgpt_auth.access_token.trim().to_string(),
-                crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL.to_string(),
+                crate::providers::auth::chatgpt::DEFAULT_CHATGPT_MODEL.to_string(),
                 crate::provider::ApiProtocol::OpenAiResponses,
                 self.settings
                     .chatgpt_auth
@@ -3725,9 +3716,9 @@ impl UtterApp {
                 let mut refreshed_auth = None;
                 if protocol == crate::provider::ApiProtocol::OpenAiResponses
                     && let Some(auth) = chatgpt_auth.as_ref()
-                    && let Ok(Some(updated)) = crate::chatgpt_auth::ensure_fresh_auth(
+                    && let Ok(Some(updated)) = crate::providers::auth::chatgpt::ensure_fresh_auth(
                         &client,
-                        &crate::chatgpt_auth::OAuthEndpoints::default(),
+                        &crate::providers::auth::chatgpt::OAuthEndpoints::default(),
                         auth,
                     )
                     .await
@@ -4811,9 +4802,9 @@ impl UtterApp {
                 let mut effective_key = api_key;
                 if protocol == crate::provider::ApiProtocol::OpenAiResponses
                     && let Some(auth) = chatgpt_auth.as_ref()
-                    && let Ok(Some(updated)) = crate::chatgpt_auth::ensure_fresh_auth(
+                    && let Ok(Some(updated)) = crate::providers::auth::chatgpt::ensure_fresh_auth(
                         &client,
-                        &crate::chatgpt_auth::OAuthEndpoints::default(),
+                        &crate::providers::auth::chatgpt::OAuthEndpoints::default(),
                         auth,
                     )
                     .await
@@ -5570,6 +5561,44 @@ impl UtterApp {
         }
     }
 
+    fn reset_chatgpt_usage_quota(&mut self) {
+        self.chatgpt_usage_quota = None;
+        self.usage_checking = false;
+        self.usage_checked_instant = None;
+        self.usage_last_latency_ms = None;
+        self.usage_error = None;
+        self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
+    }
+
+    pub(super) fn active_usage_quota(&self) -> Option<&crate::usage::ProviderQuotaSnapshot> {
+        if self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt {
+            self.chatgpt_usage_quota.as_ref()
+        } else {
+            self.usage_quota.as_ref()
+        }
+    }
+
+    pub(super) fn record_quota_headers(
+        &mut self,
+        quota: crate::usage::ProviderQuotaSnapshot,
+        chatgpt_route: bool,
+    ) {
+        use crate::usage::QuotaSource;
+
+        if chatgpt_route {
+            if quota.source != QuotaSource::CodexHeaders
+                || !self.settings.chatgpt_auth.is_signed_in()
+            {
+                return;
+            }
+            self.chatgpt_usage_quota = Some(quota);
+            self.usage_error = None;
+        } else {
+            self.usage_quota = Some(quota);
+        }
+        self.usage_checked_instant = Some(Instant::now());
+    }
+
     pub fn refresh_usage_quota(&mut self, cx: &mut Context<Self>) {
         self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
         let fetch_gen = self.usage_fetch_gen;
@@ -5607,17 +5636,17 @@ impl UtterApp {
                             this.settings.chatgpt_auth = refreshed;
                             this.persist();
                         }
-                        this.usage_quota = Some(snapshot);
+                        this.chatgpt_usage_quota = Some(snapshot);
                         this.usage_error = None;
                     }
                     Err(err) => {
                         // Direct `chatgpt.tokens.use.direct` OAuth tokens target
                         // `api.openai.com/v1` and normally receive HTTP 401/403 from
-                        // `chatgpt.com/backend-api/wham/usage`; fall back cleanly to
-                        // local rolling 5h/7d activity without an error banner.
+                        // `chatgpt.com/backend-api/wham/usage`. Keep any quota
+                        // reported by Codex headers; never use local activity as quota.
                         let expected_oauth_scope_gap =
                             err.contains("HTTP 401") || err.contains("HTTP 403");
-                        if this.usage_quota.is_none() && !expected_oauth_scope_gap {
+                        if this.chatgpt_usage_quota.is_none() && !expected_oauth_scope_gap {
                             this.usage_error = Some(err);
                         }
                     }

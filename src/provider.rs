@@ -1,9 +1,9 @@
 //! Resolve credentials, endpoint, and wire protocol once per turn, including
 //! tool continuations.
 use crate::catalog::{self, Pricing};
-use crate::chatgpt_auth::{CHATGPT_API_BASE_URL, ChatGptAuth, DEFAULT_CHATGPT_MODEL};
 use crate::model_filter::is_subq_savant_model;
 use crate::models::{EnvConfig, ProviderMode, ProviderModel, Settings};
+use crate::providers::auth::chatgpt::{CHATGPT_API_BASE_URL, ChatGptAuth, DEFAULT_CHATGPT_MODEL};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApiProtocol {
@@ -37,7 +37,7 @@ fn is_subq(env: &EnvConfig, model: &str) -> bool {
 pub fn sign_in_chatgpt(settings: &mut Settings, auth: ChatGptAuth) {
     settings.chatgpt_auth = auth;
     settings.provider_mode = Some(ProviderMode::ChatGpt);
-    crate::chatgpt_auth::DEFAULT_CHATGPT_REASONING_EFFORT
+    crate::providers::auth::chatgpt::DEFAULT_CHATGPT_REASONING_EFFORT
         .clone_into(&mut settings.reasoning_effort);
 }
 
@@ -447,7 +447,7 @@ mod tests {
         env.api_key = "env-key".into();
         let mut settings = Settings::default();
         settings.chatgpt_auth.access_token = "oauth-at".into();
-        settings.chatgpt_auth.scope = crate::chatgpt_auth::REQUESTED_SCOPES.into();
+        settings.chatgpt_auth.scope = crate::providers::auth::chatgpt::REQUESTED_SCOPES.into();
         let route = Route::resolve(&env, &settings, &[], None);
         assert_eq!(route.protocol, ApiProtocol::OpenAiResponses);
         assert_eq!(route.api_key, "oauth-at");

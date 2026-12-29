@@ -6,7 +6,6 @@ mod assets;
 mod attachments;
 mod book;
 mod catalog;
-mod chatgpt_auth;
 mod code_file;
 mod commands;
 mod compaction;
@@ -391,6 +390,7 @@ fn main() {
             return;
         }
     };
+    providers::updates::load(&data_dir);
     let shutdown_reporter = ShutdownReporter::default();
     let bounds_writer = WindowBoundsWriter::new(shutdown_reporter.clone());
     let tray_for_shutdown: Rc<RefCell<Option<TrayHandle>>> = Rc::new(RefCell::new(None));

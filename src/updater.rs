@@ -240,7 +240,7 @@ pub fn is_allowed_update_url(url: &reqwest::Url, allow_loopback: bool) -> bool {
     ) || host_lower.ends_with(".githubusercontent.com")
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         use std::fmt::Write as _;

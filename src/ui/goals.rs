@@ -389,8 +389,7 @@ impl UtterApp {
                     StreamEvent::Quota(q) => {
                         let _ = this.update(cx, |app, _| {
                             if app.is_current(&id, &token) {
-                                app.usage_quota = Some(*q);
-                                app.usage_checked_instant = Some(std::time::Instant::now());
+                                app.record_quota_headers(*q, route.chatgpt_auth.is_some());
                             }
                         });
                     }

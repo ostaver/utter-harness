@@ -644,9 +644,9 @@ impl UtterApp {
                 let (tx, rx) = flume::bounded(1);
                 let client = http_client.clone();
                 rt.spawn(async move {
-                    let res = crate::chatgpt_auth::ensure_fresh_auth(
+                    let res = crate::providers::auth::chatgpt::ensure_fresh_auth(
                         &client,
-                        &crate::chatgpt_auth::OAuthEndpoints::default(),
+                        &crate::providers::auth::chatgpt::OAuthEndpoints::default(),
                         &auth,
                     )
                     .await;

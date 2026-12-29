@@ -1031,63 +1031,58 @@ impl UtterApp {
         let travel = motion.travel(14.0, 4.0);
         let bars_at = self.usage_bars_opened_at;
         let activity = self.activity_summary();
-        let now_unix = chrono::Utc::now().timestamp();
-
+        let now = chrono::Utc::now();
+        let signed_in = self.settings.chatgpt_auth.is_signed_in();
+        let quota = self.chatgpt_usage_quota.as_ref().filter(|_| signed_in);
         let checked_line = if self.usage_checking {
             text.usage_checking().to_string()
-        } else if let Some(inst) = self.usage_checked_instant {
-            let elapsed = inst.elapsed().as_millis() as u64;
-            let display_ms = if elapsed < 1_000 {
-                self.usage_quota
-                    .as_ref()
-                    .and_then(|q| q.latency_ms)
-                    .or(self.usage_last_latency_ms)
-                    .unwrap_or(elapsed)
-            } else {
-                elapsed
-            };
-            text.usage_checked_ago(&crate::usage::format_checked_ago(display_ms))
+        } else if let Some(q) = quota {
+            let elapsed = now
+                .timestamp_millis()
+                .saturating_sub(q.checked_at_unix_ms)
+                .max(0);
+            text.usage_checked_ago(&crate::usage::format_checked_ago(elapsed as u64))
         } else {
             text.usage_not_checked().to_string()
         };
 
-        let is_chatgpt_mode =
-            self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt;
-        let provider_label = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.provider_label.clone())
-            .unwrap_or_else(|| {
-                if is_chatgpt_mode {
-                    "OpenAI Codex".to_string()
-                } else {
-                    self.active_provider_summary()
-                }
-            });
-        let plan_badge = self
-            .usage_quota
-            .as_ref()
-            .and_then(|q| q.plan_type.clone())
-            .map(|p| p.to_ascii_uppercase())
-            .or_else(|| Some(text.usage_local_badge().to_string()));
-        let windows = self
-            .usage_quota
-            .as_ref()
-            .map(|q| q.windows.clone())
-            .unwrap_or_default();
-        let has_windows = !windows.is_empty();
-        let usage_error = self.usage_error.clone();
+        let plan_badge = quota
+            .and_then(|q| q.plan_type.as_deref())
+            .map(str::to_ascii_uppercase);
+        let windows = quota.map(|q| q.windows.clone()).unwrap_or_default();
+        let quota_empty = windows.is_empty().then(|| {
+            if !signed_in {
+                text.usage_chatgpt_quota_signed_out().to_string()
+            } else if self.usage_checking {
+                text.usage_checking().to_string()
+            } else {
+                self.usage_error
+                    .clone()
+                    .unwrap_or_else(|| text.usage_chatgpt_quota_unavailable().to_string())
+            }
+        });
 
-        let cost_str = crate::usage::format_activity_cost(
-            activity.estimated_cost_usd,
-            activity.has_unpriced_usage,
-        );
         let activity_meta = format!(
-            "{} · {} · {}",
-            cost_str,
+            "{} · {}",
             text.usage_requests_count(activity.total_requests),
             text.usage_last_53_weeks()
         );
+        let cost_stat = |label, usd| {
+            div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .font_family(FONT_MONO)
+                .text_size(typography::CAPTION)
+                .text_color(theme.muted)
+                .child(label)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg)
+                        .child(crate::usage::format_activity_cost(usd)),
+                )
+        };
         let total_tokens_badge = (activity.total_tokens > 0).then(|| {
             format!(
                 "{} tok",
@@ -1103,7 +1098,8 @@ impl UtterApp {
                     &day.date.format("%Y-%m-%d").to_string(),
                     day.requests,
                     &crate::usage::format_compact_tokens(day.tokens),
-                    &crate::usage::format_activity_cost(day.cost_usd, day.has_unpriced_usage),
+                    &crate::usage::format_activity_cost(day.costs.reported_usd),
+                    &crate::usage::format_activity_cost(day.costs.estimated_usd),
                 )
             });
 
@@ -1215,137 +1211,50 @@ impl UtterApp {
             grid_cols = grid_cols.child(col);
         }
 
-        let mut quota_rows = div().flex().flex_col().gap_1p5().pl_5();
-        if has_windows {
-            for (bar_idx, w) in windows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                let bar_w = 196.0f32;
-                let fill_w = (bar_w * w.used_fraction() * bp).clamp(0.0, bar_w);
-                let rem_pct = w.remaining_percent();
-                let reset_str = w.format_reset(now_unix);
-                let bar_color = if w.used_percent >= 85.0 {
-                    theme.accent_hover
-                } else {
-                    theme.accent
-                };
-                quota_rows = quota_rows.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
+        let has_quota_rows = !windows.is_empty();
+        let mut quota_rows = div().flex().flex_col().gap_1p5();
+        for (bar_idx, w) in windows.into_iter().enumerate() {
+            let fill = w.used_fraction() * bar_fill_progress(bars_at, bar_idx, motion);
+            let reset = w.format_reset(now.timestamp());
+            let percent = text.usage_remaining_percent(w.remaining_percent());
+            quota_rows = quota_rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .font_family(FONT_MONO)
+                    .text_size(typography::SM)
+                    .child(
+                        div()
+                            .w(px(76.0))
+                            .flex_none()
+                            .text_color(theme.muted)
+                            .child(w.label),
+                    )
+                    .child(
+                        div()
+                            .w(px(196.0))
+                            .h(px(12.0))
+                            .flex_none()
+                            .rounded(radius::XS)
+                            .bg(theme.surface_2)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(fill)).bg(theme.accent)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent_ink)
+                            .child(percent),
+                    )
+                    .when_some(reset, |el, reset| {
+                        el.child(
                             div()
-                                .w(px(76.0))
-                                .flex_none()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
                                 .text_color(theme.muted)
-                                .child(w.label),
+                                .child(text.usage_quota_reset(&reset)),
                         )
-                        .child(
-                            div()
-                                .w(px(bar_w))
-                                .h(px(14.0))
-                                .flex_none()
-                                .rounded(px(3.0))
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(px(fill_w)).bg(bar_color)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_ink)
-                                        .child(format!("{rem_pct}%")),
-                                )
-                                .when_some(reset_str, |el, reset| {
-                                    el.child(div().text_color(theme.muted).child(reset))
-                                }),
-                        ),
-                );
-            }
-        } else {
-            let bar_w = 196.0f32;
-            let ref_7d = activity.rolling_7d.requests.max(1) as f32;
-            let ref_53w = activity.total_requests.max(1) as f32;
-            let local_rows = [
-                (
-                    text.usage_window_5h(),
-                    if activity.rolling_5h.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_5h.requests as f32 / ref_7d).clamp(0.06, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_5h.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_5h.tokens)
-                    ),
-                ),
-                (
-                    text.usage_window_7d(),
-                    if activity.rolling_7d.requests == 0 {
-                        0.0
-                    } else {
-                        (activity.rolling_7d.requests as f32 / ref_53w).clamp(0.06, 1.0)
-                    },
-                    text.usage_requests_count(activity.rolling_7d.requests),
-                    format!(
-                        "{} tok",
-                        crate::usage::format_compact_tokens(activity.rolling_7d.tokens)
-                    ),
-                ),
-            ];
-            for (bar_idx, (label, frac, reqs_str, toks_str)) in local_rows.into_iter().enumerate() {
-                let bp = bar_fill_progress(bars_at, bar_idx, motion);
-                quota_rows = quota_rows.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(76.0))
-                                .flex_none()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .text_color(theme.muted)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .w(px(bar_w))
-                                .h(px(14.0))
-                                .flex_none()
-                                .rounded(px(3.0))
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(px(bar_w * frac * bp)).bg(theme.accent)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::SM)
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_ink)
-                                        .child(reqs_str),
-                                )
-                                .child(div().text_color(theme.muted).child(toks_str)),
-                        ),
-                );
-            }
+                    }),
+            );
         }
 
         div()
@@ -1412,20 +1321,22 @@ impl UtterApp {
                                             .text_color(theme.accent_ink)
                                             .child(text.usage_modal_title()),
                                     )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .text_color(theme.muted)
-                                            .child(checked_line),
-                                    ),
+                                    .when(signed_in, |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(typography::CAPTION)
+                                                .text_color(theme.muted)
+                                                .child(checked_line),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(
+                                    .when(signed_in, |el| el.child(
                                         div()
                                             .id("usage-refresh-btn")
                                             .cursor_pointer()
@@ -1469,7 +1380,7 @@ impl UtterApp {
                                                     .text_color(theme.accent_ink),
                                             )
                                             .child(text.usage_refresh()),
-                                    )
+                                    ))
                                     .child(
                                         div()
                                             .id("usage-modal-close")
@@ -1527,18 +1438,12 @@ impl UtterApp {
                                             .items_center()
                                             .gap_2()
                                             .child(
-                                                svg()
-                                                    .path("icons/check.svg")
-                                                    .size(px(13.0))
-                                                    .text_color(theme.accent_ink),
-                                            )
-                                            .child(
                                                 div()
                                                     .font_family(FONT_MONO)
                                                     .text_size(typography::MD)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme.fg)
-                                                    .child(provider_label),
+                                                    .child(text.usage_chatgpt_quota()),
                                             )
                                             .when_some(plan_badge, |el, badge| {
                                                 el.child(
@@ -1555,7 +1460,7 @@ impl UtterApp {
                                                 )
                                             }),
                                     )
-                                    .when(is_chatgpt_mode, |el| {
+                                    .when(signed_in, |el| {
                                         el.child(
                                             div()
                                                 .id("usage-open-chatgpt-link")
@@ -1604,20 +1509,16 @@ impl UtterApp {
                                         )
                                     }),
                             )
-                            .child(quota_rows)
-                            .when(!has_windows, |el| {
+                            .when_some(quota_empty, |el, message| {
                                 el.child(
                                     div()
-                                        .pl_5()
-                                        .pt_0p5()
                                         .font_family(FONT_MONO)
                                         .text_size(typography::CAPTION)
                                         .text_color(theme.muted)
-                                        .child(usage_error.unwrap_or_else(|| {
-                                            text.usage_quota_unavailable().to_string()
-                                        })),
+                                        .child(message),
                                 )
-                            }),
+                            })
+                            .when(has_quota_rows, |el| el.child(quota_rows)),
                     )
                     // Activity section header + 53-week heatmap
                     .child(
@@ -1664,6 +1565,24 @@ impl UtterApp {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_baseline()
+                                    .gap_x_4()
+                                    .gap_y_1()
+                                    .child(cost_stat(text.usage_reported_spend(), activity.costs.reported_usd))
+                                    .child(cost_stat(text.usage_estimated_api_cost(), activity.costs.estimated_usd))
+                                    .when(activity.costs.unpriced_requests > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(typography::CAPTION)
+                                                .text_color(theme.muted)
+                                                .child(text.usage_unpriced_requests(activity.costs.unpriced_requests)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
                                     .rounded(radius::LG)
                                     .border(px(theme.border_width()))
                                     .border_color(theme.hairline())
@@ -1695,6 +1614,7 @@ impl UtterApp {
                                                     .font_family(FONT_MONO)
                                                     .text_size(typography::CAPTION)
                                                     .text_color(theme.muted)
+                                                    .truncate()
                                                     .child(hovered_detail.unwrap_or_default()),
                                             )
                                             .child(
