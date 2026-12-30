@@ -4,7 +4,7 @@ The [desktop controller](ARCHITECTURE.md) calls these Rust modules directly. No 
 
 ## Configuration
 
-Fresh installs default to **Sign in with ChatGPT** for the Codex subscription (OAuth 2.0 + PKCE via [ChatGPT OAuth](../src/providers/auth/chatgpt.rs), matching oh-my-pi and the Codex CLI: fixed Codex client ID, allowlisted `localhost:1455`/`1457` `/auth/callback`, and Codex OAuth scopes). Signing in connects an eligible ChatGPT Plus or Pro plan through the Codex Responses endpoint (`POST https://chatgpt.com/backend-api/codex/responses`, with `store: false`, `stream: true` and Codex account/originator/version headers) without an API key; OAuth tokens stay encrypted in `secrets.json` and refresh automatically. Existing profiles with saved API keys or `.env` `API_KEY` remain in API Key mode unless you switch in Settings → Providers.
+Fresh installs default to **Sign in with ChatGPT** for the Codex subscription (OAuth 2.0 + PKCE via [ChatGPT OAuth](../src/providers/auth/chatgpt.rs), matching oh-my-pi and the Codex CLI: fixed Codex client ID, allowlisted `localhost:1455`/`1457` `/auth/callback`, and Codex OAuth scopes). Signing in connects an eligible ChatGPT Plus or Pro plan through the Codex Responses endpoint (`POST https://chatgpt.com/backend-api/codex/responses`, with `store: false`, `stream: true` and Codex account/originator/version headers) without an API key; OAuth tokens refresh automatically and are stored in `secrets.json` with [platform-specific protection](SECURITY.md#profile-files). Existing profiles with saved API keys or `.env` `API_KEY` remain in API Key mode unless you switch in Settings → Providers.
 
 [`.env.example`](../.env.example) lists API-key provider defaults. [EnvConfig](../src/models.rs) reads them at launch, without modifying the process environment.
 
@@ -67,6 +67,8 @@ Predictions stay in the originating conversation. [Chat Starters](FRONTEND.md#li
 [Book indexing](../src/ui/book_cache.rs) shares jobs by attachment ID and text length; `clear_current()` preserves background chat book jobs. The preview can include staged files; a generation pins only the submitted set. Index failures stay visible until explicit retry or a change to the file set. [Retrieval](../src/book.rs) tolerates skipped cover/blank page markers and chooses full text, targeted chapters or ranked passages. Book Scout can ask the provider to select chapters.
 
 ## Saving a change
+
+See [Storage](STORAGE.md) for migration and failure checks.
 
 [Goals](HARNESS.md#goals) belong to a conversation, separately from its summary. Restoring a running or verifying goal pauses it. Planning and review requests are tools-off and do not add synthetic turns to the transcript.
 

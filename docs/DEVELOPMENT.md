@@ -2,6 +2,8 @@
 
 Run commands from the repository root. Use stable Rust (edition 2024) and the checked-in [lockfile](../Cargo.lock). The [manifest](../Cargo.toml) defines a single desktop binary. Official GitHub Releases (`.github/workflows/release.yml`) build with `UTTER_OFFICIAL_BUILD=1`; local source builds and manual package workflows omit it and show the `DEVELOPMENT` header badge.
 
+[Regression scenarios](TESTING.md) · [Performance comparisons](PERFORMANCE.md)
+
 ## Platform status
 
 | Platform | Prerequisites and troubleshooting |

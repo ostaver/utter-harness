@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 const PACKS: [&str; 10] = [
@@ -145,30 +145,10 @@ fn validate(name: &str, rows: &[Suggestion]) -> Result<()> {
     Ok(())
 }
 
-fn bundled() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let dir = exe.parent().context("Missing executable directory")?;
-    let assets = if cfg!(target_os = "macos") {
-        dir.join("../Resources").join(FILE)
-    } else {
-        dir.join(FILE)
-    };
-    if assets.is_file() {
-        return Ok(assets);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(path) = dirs::data_dir().map(|base| base.join("utter-harness").join(FILE))
-        && path.is_file()
-    {
-        return Ok(path);
-    }
-    // Cargo run, including release builds, does not use the distribution layout.
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
-    ensure!(
-        dir.starts_with(source.join("target")) || cfg!(debug_assertions),
-        "Missing packaged suggestions"
-    );
-    Ok(source.join("assets").join(FILE))
+const DEFAULT_SUGGESTIONS: &str = include_str!("../../assets/chat-start-suggestions.json");
+
+fn read_bundled() -> Result<Library> {
+    Ok(serde_json::from_str(DEFAULT_SUGGESTIONS)?)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -233,7 +213,7 @@ fn load(profile: &Path) -> Result<Library> {
             let old = legacy.join(format!("{name}.json"));
             let rows = if name == "personalized" && !old.try_exists()? && !old.is_symlink() {
                 // Profiles created before personalization may already be full.
-                let mut defaults: Library = read_json(&bundled()?)?;
+                let mut defaults: Library = read_bundled()?;
                 let mut rows = defaults.remove(name).context("Missing personalized")?;
                 rows.truncate(room);
                 rows
@@ -245,7 +225,7 @@ fn load(profile: &Path) -> Result<Library> {
         }
         library
     } else {
-        read_json(&bundled()?)?
+        read_bundled()?
     };
     save(&path, &library)?;
     Ok(library)
@@ -433,7 +413,7 @@ mod tests {
         let profile = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let old = profile.join("suggestions");
         fs::create_dir_all(&old)?;
-        let defaults: Library = read_json(&bundled()?)?;
+        let defaults: Library = read_bundled()?;
         for (name, rows) in &defaults {
             if name != "personalized" {
                 fs::write(

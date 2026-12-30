@@ -1,35 +1,90 @@
-# Utter Harness
+<p align="center"><img src="assets/system/apple-touch-icon.png" width="88" alt=""></p>
+<h1 align="center">Utter Harness</h1>
+<p align="center"><strong>Chat with a model, study a book, or put an agent to work in your project.</strong></p>
+<p align="center">Rust + GPUI · Windows · macOS · Linux</p>
+<p align="center">
+  <a href="https://github.com/ostaver/utter-harness/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/ostaver/utter-harness?colorA=222222&amp;colorB=5368cc"></a>
+  <a href="https://github.com/ostaver/utter-harness/actions/workflows/check.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ostaver/utter-harness/check.yml?label=CI&amp;colorA=222222"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-398565?colorA=222222"></a>
+</p>
 
-A native desktop app for chatting with AI models, studying documents and running local tools with your approval. Conversations live on your machine. **Inference runs at the provider you configure** — there's no separate Utter server or database to install.
+[Download](https://github.com/ostaver/utter-harness/releases) · [First chat](#first-chat) · [Try a workflow](#try-a-workflow) · [Shortcuts](#working-with-chats) · [Documentation](#how-its-built) · [Changelog](CHANGELOG.md)
+
+Utter is a native desktop app. Keep a research thread open while another chat works on a project, or branch at any message to compare two models on the same question. Each tab has its own draft. Your history lives on your machine.
+
+**You choose where inference runs.** Connect a ChatGPT plan, use an API key, or run a local model. There's no Utter server or database to install.
 
 ## Getting started
 
-**Download a pre-built binary** from [GitHub Releases](https://github.com/ostaver/utter-harness/releases) (Windows `x86_64` `.zip`, macOS Universal `.dmg`/`.zip`, Linux `x86_64` `.tar.gz`, each with SHA-256 checksums). Release builds are not code-signed or notarized yet: on Windows click **More info → Run anyway** in SmartScreen; on macOS allow the app in **System Settings → Privacy & Security → Open Anyway**; on Linux run inside a Wayland or X11 session with Vulkan drivers.
+Download the archive and matching SHA-256 checksums from [GitHub Releases](https://github.com/ostaver/utter-harness/releases). Verify the archive before opening it. Builds aren't code-signed or notarized yet.
 
-**Or build from source** (Windows):
+| Platform | Package | Launch |
+|---|---|---|
+| Windows x86_64 | `.zip` | Extract the archive and run `utter-harness.exe`. SmartScreen may warn on first launch. |
+| macOS Universal | `.dmg` or `.zip` | Move the app to Applications. Check **System Settings → Privacy & Security** if macOS blocks it. |
+| Linux x86_64 | `.tar.gz` | Extract and run in a Wayland or X11 session with Vulkan drivers. |
 
-1. Install stable Rust (MSVC toolchain), Visual Studio C++ Build Tools and the Windows SDK. From the repository root, run:
+<details>
+<summary>Build from source</summary>
 
-   ```powershell
-   cargo run --release --locked
-   ```
+Install stable Rust and the [platform prerequisites](docs/DEVELOPMENT.md#platform-status). On Windows, use the MSVC toolchain, Visual Studio C++ Build Tools and Windows SDK. From the repository root:
 
-2. Open **Providers** during first launch or in Settings. Choose **ChatGPT plan** to sign in with an eligible Plus or Pro account, **Local** to use your own model server, or **API Key** to connect a preset or custom base URL. Set the URL before entering the key. If you change provider origin, enter the key again.
-3. Pick a model and send a message. Tools are off by default; you don't need to trust a folder to chat.
+```sh
+cargo run --release --locked
+```
+
+Local builds show a `DEVELOPMENT` badge. See [CI](.github/workflows/check.yml) and [native verification status](docs/DEVELOPMENT.md#platform-status) for the distinction between a successful build and a tested desktop.
+
+</details>
+
+## First chat
+
+Open **Providers** during setup or **Settings → Providers** later. Pick one route:
+
+| I have… | Choose | Next step |
+|---|---|---|
+| An eligible ChatGPT subscription | **ChatGPT plan** | Sign in with your account. No API key needed. |
+| A model running on my computer | **Local** | Choose [Ollama or llama.cpp](#chat-with-a-local-model) and select a loaded model. |
+| A provider key | **API Key** | Choose a preset or set a custom base URL **before** entering the key. Re-enter it if you change origin. |
+
+Select a model and send a message. You don't need to trust a folder to chat.
+
+> [!IMPORTANT]
+> **Local history doesn't mean offline.** The selected provider can receive chat history, document content and tool results. Web search and page fetching are available even with Agent Harness off. **Settings → General → Predictive Typing** is on by default and can make another billable request after a reply. [See what leaves your device](docs/SECURITY.md#what-leaves-the-device).
 
 ### Chat with a local model
 
-1. Start Ollama with a chat model installed, or run llama.cpp with a model loaded on port 8080.
-2. During setup or in **Settings → Providers**, select **Local** and choose **Ollama** or **llama.cpp**. Utter lists models from the running server. Select a model to use it immediately. No API key is needed.
-3. Send a message. Click the model name in the chat header to see context usage and the active window. Ollama reports the allocated window once the model loads.
+Start Ollama with a chat model installed, or load a model in llama.cpp on port 8080. Choose the running server under **Local**. Use **Refresh Models** after installing a model or restarting the server. Click the model name in the chat header to inspect the context window; Ollama reports the allocated window once loaded.
 
-Use **Refresh Models** after installing a model or restarting the server. For an existing custom endpoint, you can still set `API_BASE_URL` and `MODEL` in a fresh shell before running `cargo run --locked`.
+For custom endpoints, set `API_BASE_URL` and `MODEL` in a fresh shell. On Windows you can also copy [`.env.example`](.env.example) to `%LOCALAPPDATA%\Utter-Harness\.env`, fill in `API_KEY` and restart. [Provider configuration](docs/BACKEND.md#configuration) covers overrides and authentication.
 
-Prefer a file? Copy [`.env.example`](.env.example) to `%LOCALAPPDATA%\Utter-Harness\.env`, fill in `API_KEY`, then restart. See [provider configuration](docs/BACKEND.md#configuration) for ChatGPT OAuth, API-key overrides, custom endpoints and SubQ Savant.
+## Try a workflow
 
-Windows, macOS and Linux are built and tested in [CI](.github/workflows/check.yml). See [build notes](docs/DEVELOPMENT.md) for prerequisites, troubleshooting and native desktop verification status.
+### Compare two answers without starting over
+
+Ask a question, then branch from the same message. Run `/switch` in the branch to choose another model without changing your default. Use `Ctrl+Tab` to compare the replies as they stream. Switching providers can send earlier context to the new provider.
+
+### Study a long document
+
+Enter `/book` **before** attaching a PDF, EPUB, DOCX, PPTX or text file. Ask a question while the local index builds. When **Book Index** says it's ready, try **Study** or **Quiz**. Study can send the entire text to the provider. Enter `/book off` to leave book mode.
+
+### Give a project a goal
+
+> [!WARNING]
+> Agent Harness starts disabled. When enabled, **YOLO auto-approval is on by default**. Turn it off in **Settings → Agent Harness** to review unmatched calls. Trust only the project folder you need. The shell runs as your OS user, **not in a sandbox**.
+
+Try this in a disposable project with a README:
+
+```text
+/goal Check the README's relative links against files in this project. Report missing targets with evidence. Do not edit files.
+```
+
+Utter plans checks, works through them and asks a reviewer to compare the answer with the transcript. Read the cited evidence: the reviewer can't inspect the filesystem itself. A request not to edit files isn't a permission rule. Goals can make multiple requests and keep working in background tabs. Use `/goal pause` to stop work and `/goal` to inspect progress. [Goal budgets](docs/HARNESS.md#goals) · [Permission rules](docs/HARNESS.md#permission-order)
 
 ## Working with chats
+
+<details>
+<summary>Keyboard shortcuts, slash commands and settings</summary>
 
 | To… | Use… |
 |---|---|
@@ -52,6 +107,8 @@ Windows, macOS and Linux are built and tested in [CI](.github/workflows/check.ym
 | Manage a chat | `/new`, `/rename [title]`, `/export` (Markdown). Deleting a chat offers Undo for six seconds; hovering over the notice pauses the countdown. |
 | Change appearance | `/theme light`, `dark`, `midnight` or `auto`. **Settings → General → Contrast → On** adds hairline edges, dividers and focus rings; **Off** (default) separates surfaces by fill and shadow only. In **Settings → General → Motion**, choose **Full** for all effects, **Balanced** for shorter, quieter transitions, or **None** for instant changes and steady carets. |
 | Back out | `Esc` dismisses the top overlay, denies an active-chat approval, cancels loading or editing, or stops streaming in the active chat. `Enter` confirms a restore review. |
+
+</details>
 
 English is the default. **Settings → General → Language → DevTerms** shows stable message keys and named placeholders for translation work. Language-pack downloads are not available yet.
 
@@ -78,6 +135,15 @@ Prompts, selected document content, images and tool results can reach the provid
 | [Storage](docs/SECURITY.md) | Local JSON files; Windows DPAPI for saved provider keys |
 
 [Architecture](docs/ARCHITECTURE.md) · [Build, test and measure](docs/DEVELOPMENT.md) · [Agent instructions](AGENTS.md)
+
+### Documentation
+
+| Task | Start here |
+|---|---|
+| Follow a turn from input to disk | [Architecture](docs/ARCHITECTURE.md) · [Decision records](docs/DECISIONS/README.md) |
+| Inspect a profile or recover a chat | [Storage](docs/STORAGE.md) · [Recovery](docs/SECURITY.md#recover-safely) |
+| Review permissions and data flows | [Threat model](docs/THREAT_MODEL.md) · [Security](docs/SECURITY.md) |
+| Validate a change | [Regression matrix](docs/TESTING.md) · [Performance comparisons](docs/PERFORMANCE.md) |
 
 ## Contributing and security
 

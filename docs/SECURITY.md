@@ -1,5 +1,7 @@
 # Security and recovery
 
+For implementation reviews, see the [threat model](THREAT_MODEL.md). For profile changes, see [storage and migrations](STORAGE.md).
+
 ## What leaves the device?
 
 **Model catalog:** official releases check `raw.githubusercontent.com/ostaver/utter-harness/catalog-v1` daily over HTTPS, without redirects, provider credentials, chat data or profile identifiers. Set `UTTER_DISABLE_CATALOG_UPDATES=1` in the launching environment to disable checks. This is separate from app updates. The repository is the trust root: the SHA-256 in its index checks integrity, not independent publisher identity. Only bounded, validated metadata for compiled providers is accepted. The active catalog stays fixed until restart.

@@ -90,7 +90,7 @@ labels! {
     tray_open_app => "tray.open_app", "Open Utter Harness";
     tray_hide_to_tray => "tray.hide_to_tray", "Hide to tray";
     tray_quick_composer => "tray.quick_composer", "Quick composer";
-    tray_quit => "tray.quit", "Quit Utter Harness";
+    tray_quit => "tray.quit", "Quit";
     settings_group_desktop_tray => "settings.group.desktop_tray", "Desktop & Tray";
     settings_minimize_to_tray => "settings.minimize_to_tray", "Minimize to tray";
     settings_minimize_to_tray_desc => "settings.minimize_to_tray_desc", "Closing the window keeps Utter running quietly in the tray with animations stopped. Use Ctrl+Q (or Quit in the tray menu) to exit.";
@@ -107,7 +107,7 @@ labels! {
     settings_quick_overlay_active => "settings.quick_overlay_active", "Registered";
     settings_quick_overlay_pending => "settings.quick_overlay_pending", "Registering…";
     settings_quick_overlay_need_mod => "settings.quick_overlay_need_mod", "Include Ctrl, Alt, or Super/Cmd with a key (Esc cancels).";
-    shortcut_quit_app => "shortcut.quit_app", "Quit Utter Harness";
+    shortcut_quit_app => "shortcut.quit_app", "Quit";
     shortcut_quick_overlay => "shortcut.quick_overlay", "Quick composer overlay";
     shortcut_off => "shortcut.off", "Off";
     quick_overlay_title => "quick_overlay.title", "Quick composer";

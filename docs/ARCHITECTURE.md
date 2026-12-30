@@ -1,6 +1,6 @@
 # How Utter Harness works
 
-Utter is one Rust desktop application. **Frontend** means the GPUI window and interaction code. **Backend** means the Rust services and the Harness itself, it calls in-process, not an HTTP server. The network boundary is the configured model provider. Shell tools launch child processes.
+Utter is one Rust desktop application. **Frontend** means the GPUI window and interaction code. **Backend** means the Rust services and the Harness itself, it calls in-process, not an HTTP server. The configured model provider handles inference. [Other network flows](SECURITY.md#what-leaves-the-device) include web tools and update checks. Shell tools launch child processes.
 
 ```mermaid
 flowchart LR
@@ -18,6 +18,8 @@ flowchart LR
     Writer --> Profile[Local profile]
     Tools --> OS[Filesystem and shell]
 ```
+
+[Decision records](DECISIONS/README.md) explain the trade-offs behind run identity, ordered saves and local execution.
 
 ## Follow one message
 
