@@ -339,6 +339,36 @@ impl SessionCapabilityManifest {
         out.push_str("</session_context>");
         out
     }
+
+    /// Build a compact per-turn `<session_context_update>` note when the live UTC date
+    /// or live `<session_context>` differs from what was last reported in this chat.
+    /// Keeping the pinned date and initial `<session_context>` immutable in the system
+    /// prompt prevents mid-chat permission toggles, MCP lifecycle changes, or UTC midnight
+    /// rollovers from invalidating provider prompt caches.
+    pub fn build_session_delta_note(
+        last_reported_date: &str,
+        live_date: &str,
+        last_reported_context: &str,
+        live_context: &str,
+    ) -> Option<String> {
+        let date_changed = last_reported_date != live_date;
+        let ctx_changed = last_reported_context != live_context;
+        if !date_changed && !ctx_changed {
+            return None;
+        }
+        let mut out = String::from(
+            "<session_context_update>\nMid-session runtime update (supersedes earlier date / <session_context> in the system prompt):",
+        );
+        if date_changed {
+            out.push_str(&format!("\nCurrent date: {live_date}."));
+        }
+        if ctx_changed {
+            out.push('\n');
+            out.push_str(live_context);
+        }
+        out.push_str("\n</session_context_update>");
+        Some(out)
+    }
 }
 
 fn yn(v: bool) -> &'static str {
@@ -656,5 +686,43 @@ mod tests {
                 .exposed_tools
                 .contains(&"mcp__aside__search".to_string())
         );
+    }
+
+    #[test]
+    fn session_delta_note_is_none_when_unchanged_and_emits_updates_when_changed() {
+        let base_ctx = "<session_context>\nPermissions: Approval required\n</session_context>";
+        assert!(
+            SessionCapabilityManifest::build_session_delta_note(
+                "2026-12-30",
+                "2026-12-30",
+                base_ctx,
+                base_ctx,
+            )
+            .is_none()
+        );
+
+        let date_only = SessionCapabilityManifest::build_session_delta_note(
+            "2026-12-30",
+            "2026-12-31",
+            base_ctx,
+            base_ctx,
+        )
+        .unwrap();
+        assert!(date_only.contains("<session_context_update>"));
+        assert!(date_only.contains("Current date: 2026-12-31."));
+        assert!(!date_only.contains("Permissions:"));
+
+        let updated_ctx =
+            "<session_context>\nPermissions: YOLO auto-approval ON\n</session_context>";
+        let ctx_only = SessionCapabilityManifest::build_session_delta_note(
+            "2026-12-30",
+            "2026-12-30",
+            base_ctx,
+            updated_ctx,
+        )
+        .unwrap();
+        assert!(ctx_only.contains("<session_context_update>"));
+        assert!(ctx_only.contains("YOLO auto-approval ON"));
+        assert!(!ctx_only.contains("Current date:"));
     }
 }

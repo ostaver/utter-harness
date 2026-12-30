@@ -41,7 +41,265 @@ impl PredictionResult {
     }
 }
 
+const COMPACT_PREDICTION_SYSTEM: &str =
+    "Predict the user's likely next follow-up message. Respond with text only.";
+const COMPACT_PREDICTION_MAX_ITEMS: usize = 6;
+const COMPACT_PREDICTION_MAX_ITEM_CHARS: usize = 2_000;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
+
 impl PredictionPrefix {
+    /// Retarget this prediction onto a cheaper, lightweight sibling model on the
+    /// same endpoint with a compact conversation tail and no tool schemas or
+    /// parent reasoning blobs, cutting side-channel cost and preserving the
+    /// expensive parent model's quota.
+    pub(crate) fn retarget_to_compact_model(&mut self, cheap_model: &str) {
+        let cheap = cheap_model.trim();
+        if cheap.is_empty() {
+            return;
+        }
+        self.parent_reasoning.clear();
+        self.turn_state = None;
+
+        match self.protocol {
+            ApiProtocol::OpenAiResponses => {
+                if let Some(obj) = self.payload.as_object_mut() {
+                    obj.insert("model".into(), Value::String(cheap.to_string()));
+                    obj.insert(
+                        "instructions".into(),
+                        Value::String(COMPACT_PREDICTION_SYSTEM.to_string()),
+                    );
+                    obj.remove("tools");
+                    obj.remove("tool_choice");
+                    obj.remove("include");
+                    obj.remove("prompt_cache_key");
+                    obj.remove("reasoning");
+                    if let Some(effort) = crate::model_filter::resolve_effort_for_model(
+                        &self.base_url,
+                        cheap,
+                        "low",
+                        true,
+                    ) {
+                        obj.insert("reasoning".into(), serde_json::json!({ "effort": effort }));
+                    }
+                    if let Some(items) = obj.get("input").and_then(Value::as_array) {
+                        let compact: Vec<Value> = items
+                            .iter()
+                            .filter(|item| {
+                                matches!(
+                                    item.get("role").and_then(Value::as_str),
+                                    Some("user" | "assistant")
+                                )
+                            })
+                            .rev()
+                            .take(COMPACT_PREDICTION_MAX_ITEMS)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .filter_map(|item| {
+                                let role = item.get("role").and_then(Value::as_str)?;
+                                let text = item
+                                    .get("content")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        item.get("content").and_then(Value::as_array).map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|p| {
+                                                    p.get("text").and_then(Value::as_str)
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        })
+                                    })?;
+                                let trimmed = text.trim();
+                                if trimmed.is_empty() {
+                                    return None;
+                                }
+                                let body =
+                                    truncate_chars(trimmed, COMPACT_PREDICTION_MAX_ITEM_CHARS);
+                                if role == "assistant" {
+                                    Some(serde_json::json!({
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{ "type": "output_text", "text": body }],
+                                    }))
+                                } else {
+                                    Some(serde_json::json!({
+                                        "role": "user",
+                                        "content": body,
+                                    }))
+                                }
+                            })
+                            .collect();
+                        obj.insert("input".into(), Value::Array(compact));
+                    }
+                }
+            }
+            ApiProtocol::ChatCompletions => {
+                if let Some(obj) = self.payload.as_object_mut() {
+                    obj.insert("model".into(), Value::String(cheap.to_string()));
+                    obj.remove("tools");
+                    obj.remove("tool_choice");
+                    obj.remove("prompt_cache_key");
+                    obj.remove("reasoning_effort");
+                    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+                        let mut compact: Vec<Value> = vec![serde_json::json!({
+                            "role": "system",
+                            "content": COMPACT_PREDICTION_SYSTEM,
+                        })];
+                        let tail: Vec<Value> = msgs
+                            .iter()
+                            .filter(|m| {
+                                matches!(
+                                    m.get("role").and_then(Value::as_str),
+                                    Some("user" | "assistant")
+                                )
+                            })
+                            .rev()
+                            .take(COMPACT_PREDICTION_MAX_ITEMS)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .filter_map(|m| {
+                                let role = m.get("role").and_then(Value::as_str)?;
+                                let text = m.get("content").and_then(Value::as_str)?.trim();
+                                (!text.is_empty()).then(|| {
+                                    serde_json::json!({
+                                        "role": role,
+                                        "content": truncate_chars(text, COMPACT_PREDICTION_MAX_ITEM_CHARS),
+                                    })
+                                })
+                            })
+                            .collect();
+                        compact.extend(tail);
+                        obj.insert("messages".into(), Value::Array(compact));
+                    }
+                }
+            }
+            ApiProtocol::Anthropic => {
+                if let Some(obj) = self.payload.as_object_mut() {
+                    obj.insert("model".into(), Value::String(cheap.to_string()));
+                    obj.insert(
+                        "system".into(),
+                        Value::String(COMPACT_PREDICTION_SYSTEM.to_string()),
+                    );
+                    obj.remove("tools");
+                    obj.remove("tool_choice");
+                    obj.remove("thinking");
+                    obj.insert("max_tokens".into(), Value::from(1024));
+                    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+                        let mut compact: Vec<Value> = Vec::new();
+                        let tail: Vec<&Value> = msgs
+                            .iter()
+                            .rev()
+                            .take(COMPACT_PREDICTION_MAX_ITEMS)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        for m in tail {
+                            let Some(role) = m.get("role").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let text = m
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    m.get("content").and_then(Value::as_array).map(|arr| {
+                                        arr.iter()
+                                            .filter(|b| {
+                                                b.get("type").and_then(Value::as_str)
+                                                    == Some("text")
+                                            })
+                                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                })
+                                .unwrap_or_default();
+                            let trimmed = text.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if compact.is_empty() && role != "user" {
+                                continue;
+                            }
+                            let body = truncate_chars(trimmed, COMPACT_PREDICTION_MAX_ITEM_CHARS);
+                            if let Some(last) = compact.last_mut()
+                                && last.get("role").and_then(Value::as_str) == Some(role)
+                                && let Some(prev) = last.get("content").and_then(Value::as_str)
+                            {
+                                last["content"] = Value::String(format!("{prev}\n\n{body}"));
+                            } else {
+                                compact.push(serde_json::json!({
+                                    "role": role,
+                                    "content": body,
+                                }));
+                            }
+                        }
+                        obj.insert("messages".into(), Value::Array(compact));
+                    }
+                }
+            }
+            ApiProtocol::Gemini => {
+                let norm = cheap.trim_start_matches("models/");
+                let base = self.base_url.trim_end_matches('/');
+                self.url = format!("{base}/models/{norm}:streamGenerateContent?alt=sse");
+                if let Some(obj) = self.payload.as_object_mut() {
+                    obj.remove("tools");
+                    obj.remove("toolConfig");
+                    obj.insert(
+                        "systemInstruction".into(),
+                        serde_json::json!({"parts": [{"text": COMPACT_PREDICTION_SYSTEM}]}),
+                    );
+                    if let Some(gc) = obj
+                        .get_mut("generationConfig")
+                        .and_then(Value::as_object_mut)
+                    {
+                        gc.remove("thinkingConfig");
+                    }
+                    if let Some(contents) = obj.get("contents").and_then(Value::as_array) {
+                        let compact: Vec<Value> = contents
+                            .iter()
+                            .rev()
+                            .take(COMPACT_PREDICTION_MAX_ITEMS)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .filter_map(|c| {
+                                let role = c.get("role").and_then(Value::as_str)?;
+                                let text = c
+                                    .get("parts")
+                                    .and_then(Value::as_array)?
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let trimmed = text.trim();
+                                (!trimmed.is_empty()).then(|| {
+                                    serde_json::json!({
+                                        "role": role,
+                                        "parts": [{"text": truncate_chars(trimmed, COMPACT_PREDICTION_MAX_ITEM_CHARS)}],
+                                    })
+                                })
+                            })
+                            .collect();
+                        obj.insert("contents".into(), Value::Array(compact));
+                    }
+                }
+            }
+        }
+    }
+
     fn extend(&mut self, answer: String, mut prompt: String) {
         prompt.push_str("\nDo not call any tools. Respond with text only.");
         match self.protocol {

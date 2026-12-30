@@ -8,12 +8,13 @@ use crate::model_filter::{
     EffortTier, effective_temperature, is_subq_savant_model, is_unsupported_effort_value,
     is_unsupported_reasoning_param, is_unsupported_temperature_param,
     is_unsupported_web_search_tool_param, mark_model_allowed_efforts,
-    mark_model_effort_unsupported, mark_model_without_encrypted_reasoning,
-    mark_model_without_native_web_search, mark_model_without_prompt_cache_key,
-    mark_model_without_reasoning, mark_model_without_stream_options,
-    mark_model_without_temperature, parse_supported_efforts_from_error, resolve_effort_for_model,
-    supports_encrypted_reasoning, supports_native_web_search, supports_prompt_cache_key,
-    supports_stream_options, supports_temperature,
+    mark_model_effort_unsupported, mark_model_without_anthropic_prompt_cache,
+    mark_model_without_encrypted_reasoning, mark_model_without_native_web_search,
+    mark_model_without_prompt_cache_key, mark_model_without_reasoning,
+    mark_model_without_stream_options, mark_model_without_temperature,
+    parse_supported_efforts_from_error, resolve_effort_for_model, supports_encrypted_reasoning,
+    supports_native_web_search, supports_prompt_cache_key, supports_stream_options,
+    supports_temperature,
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
@@ -40,7 +41,12 @@ mod gemini;
 mod prediction;
 #[path = "providers/protocols/responses.rs"]
 mod responses;
+mod responses_ws;
 pub(crate) use prediction::{PredictionPrefix, PredictionResult, run_ephemeral_turn};
+
+pub(crate) fn invalidate_responses_ws_session(session_key: &str) {
+    responses_ws::invalidate_session(session_key);
+}
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -1681,6 +1687,95 @@ impl Completion<'_> {
             session_id: cache_key,
             turn_state,
         });
+        let quota_label = crate::providers::registry::for_route(&params.base_url, params.protocol)
+            .or_else(|| crate::providers::registry::resolve(&params.base_url))
+            .map(|p| p.label.to_string())
+            .unwrap_or_else(|| {
+                if params.protocol == ApiProtocol::OpenAiResponses {
+                    "OpenAI Codex".to_string()
+                } else {
+                    reqwest::Url::parse(&params.base_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| "Provider".to_string())
+                }
+            });
+        let http_url = responses_ws::responses_http_fallback_url(&url);
+
+        if params.protocol == ApiProtocol::OpenAiResponses
+            && cache_key.is_some()
+            && let Some(ws_url) = responses_ws::responses_ws_url(&url)
+            && responses_ws::supports_responses_ws(&ws_url)
+        {
+            loop {
+                match responses_ws::stream_over_ws(
+                    self,
+                    &ws_url,
+                    &params.base_url,
+                    &params.api_key,
+                    &params.model,
+                    &payload,
+                    routing,
+                    Duration::from_millis(params.timeout_ms),
+                    &quota_label,
+                )
+                .await
+                {
+                    responses_ws::WsAttempt::Completed(ws_turn_state) => {
+                        if !tools_offered && !self.tools.is_empty() {
+                            self.tools.clear();
+                            return Ok(());
+                        }
+                        let effective_turn_state = ws_turn_state.or(params.codex_turn_state);
+                        if let Some((cache_key, sender)) = snapshot {
+                            let _ = sender.send(PredictionPrefix {
+                                url: http_url,
+                                base_url: responses_ws::responses_http_fallback_url(
+                                    &params.base_url,
+                                ),
+                                api_key: params.api_key,
+                                payload,
+                                cache_key,
+                                turn_state: effective_turn_state,
+                                parent_reasoning: self.responses_reasoning_items.clone(),
+                                protocol: params.protocol,
+                            });
+                        }
+                        return Ok(());
+                    }
+                    responses_ws::WsAttempt::AuthUnauthorized
+                        if !auth_retried
+                            && params
+                                .chatgpt_auth
+                                .as_ref()
+                                .is_some_and(ChatGptAuth::can_refresh) =>
+                    {
+                        auth_retried = true;
+                        let auth = params.chatgpt_auth.as_ref().unwrap();
+                        if let Ok(refreshed) = refresh_tokens_with_reason(
+                            client,
+                            &OAuthEndpoints::default(),
+                            auth,
+                            "unauthorized_recovery",
+                        )
+                        .await
+                        {
+                            params.api_key = refreshed.access_token.clone();
+                            params.chatgpt_auth = Some(refreshed.clone());
+                            self.output
+                                .emit(StreamEvent::AuthRefreshed(Box::new(refreshed)))
+                                .await;
+                            continue;
+                        }
+                        break;
+                    }
+                    responses_ws::WsAttempt::AuthUnauthorized
+                    | responses_ws::WsAttempt::FallbackToHttp => break,
+                    responses_ws::WsAttempt::Fatal(err) => return Err(err),
+                }
+            }
+        }
+        let url = http_url;
         let resp = loop {
             let resp = post_for(
                 client,
@@ -1692,20 +1787,6 @@ impl Completion<'_> {
                 routing,
             )
             .await?;
-            let quota_label =
-                crate::providers::registry::for_route(&params.base_url, params.protocol)
-                    .or_else(|| crate::providers::registry::resolve(&params.base_url))
-                    .map(|p| p.label.to_string())
-                    .unwrap_or_else(|| {
-                        if params.protocol == ApiProtocol::OpenAiResponses {
-                            "OpenAI Codex".to_string()
-                        } else {
-                            reqwest::Url::parse(&params.base_url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_owned))
-                                .unwrap_or_else(|| "Provider".to_string())
-                        }
-                    });
             if let Some(quota) = crate::usage::parse_rate_limit_headers(
                 resp.headers(),
                 &quota_label,
@@ -1798,6 +1879,19 @@ impl Completion<'_> {
             {
                 mark_model_without_stream_options(&params.base_url, &params.model);
                 payload.as_object_mut().unwrap().remove("stream_options");
+                continue;
+            }
+            if params.protocol == ApiProtocol::Anthropic
+                && matches!(status, 400 | 422)
+                && {
+                    let lower = raw_detail.to_ascii_lowercase();
+                    lower.contains("cache_control")
+                        || (lower.contains("system")
+                            && (lower.contains("string") || lower.contains("array")))
+                }
+                && anthropic::strip_cache_breakpoints(&mut payload)
+            {
+                mark_model_without_anthropic_prompt_cache(&params.base_url, &params.model);
                 continue;
             }
             if matches!(status, 400 | 422)
@@ -2373,6 +2467,19 @@ async fn collect_protocol_oneshot(
             }
             let status = resp.status().as_u16();
             let detail = error_detail(resp).await;
+            if protocol == ApiProtocol::Anthropic
+                && matches!(status, 400 | 422)
+                && {
+                    let lower = detail.to_ascii_lowercase();
+                    lower.contains("cache_control")
+                        || (lower.contains("system")
+                            && (lower.contains("string") || lower.contains("array")))
+                }
+                && anthropic::strip_cache_breakpoints(&mut payload)
+            {
+                mark_model_without_anthropic_prompt_cache(&base_url, &model);
+                continue;
+            }
             if matches!(status, 400 | 422)
                 && payload.get("thinking").is_some()
                 && detail.to_ascii_lowercase().contains("thinking")
@@ -2519,6 +2626,125 @@ fn oneshot_params(
     }
 }
 
+static NO_RESPONSES_COMPACT_ENDPOINTS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+fn supports_native_responses_compact(base_url: &str) -> bool {
+    let key = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    !NO_RESPONSES_COMPACT_ENDPOINTS
+        .lock()
+        .is_ok_and(|set| set.contains(&key))
+}
+
+fn mark_endpoint_without_responses_compact(base_url: &str) {
+    let key = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if let Ok(mut set) = NO_RESPONSES_COMPACT_ENDPOINTS.lock() {
+        set.insert(key);
+    }
+}
+
+fn extract_native_compact_summary(val: &Value) -> Option<String> {
+    if let Some(text) = val
+        .get("output_text")
+        .or_else(|| val.get("summary"))
+        .and_then(Value::as_str)
+    {
+        let clean = strip_inline_thinking(text);
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    let items = val.get("output").and_then(Value::as_array)?;
+    let mut parts: Vec<String> = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        if let Some(text) = item.get("content").and_then(Value::as_str) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        } else if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let joined = strip_inline_thinking(&parts.join("\n\n"));
+    (!joined.is_empty()).then_some(joined)
+}
+
+async fn try_native_responses_compact(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[ModelMessage],
+    cache_key: Option<&str>,
+) -> Option<(String, Option<Usage>)> {
+    if !supports_native_responses_compact(base_url) {
+        return None;
+    }
+    let url = format!("{}/responses/compact", base_url.trim_end_matches('/'));
+    let fitted = crate::compaction::fit_messages_for_compaction(messages, MAX_COMPACT_INPUT_CHARS);
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".into(), json!(model));
+    obj.insert("instructions".into(), json!(COMPACTION_SYSTEM_PROMPT));
+    obj.insert("input".into(), build_responses_input(&fitted));
+    if let Some(key) = cache_key.map(str::trim).filter(|s| !s.is_empty())
+        && supports_prompt_cache_key(base_url, model)
+    {
+        obj.insert("prompt_cache_key".into(), json!(key));
+    }
+    let body = Value::Object(obj);
+    let routing = cache_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| RequestRouting {
+            cache_key: Some(k),
+            session_id: Some(k),
+            turn_state: None,
+        });
+    let resp = tokio::time::timeout(
+        Duration::from_secs(60),
+        post_for(
+            client,
+            &url,
+            ApiProtocol::OpenAiResponses,
+            api_key,
+            Some(model),
+            &body,
+            routing,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let status = resp.status().as_u16();
+    if matches!(status, 404 | 405 | 501) {
+        mark_endpoint_without_responses_compact(base_url);
+        return None;
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = read_body_capped(resp).await.ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let summary = extract_native_compact_summary(&val)?;
+    let usage = val
+        .get("usage")
+        .and_then(|u| parse_responses_usage(u).or_else(|| parse_usage(u)));
+    Some((summary, usage))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_compaction(
     client: &reqwest::Client,
     base_url: &str,
@@ -2528,8 +2754,34 @@ pub async fn run_compaction(
     focus: Option<&str>,
     protocol: ApiProtocol,
 ) -> Result<(String, Option<Usage>)> {
+    run_compaction_with_cache(
+        client, base_url, api_key, model, messages, focus, protocol, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_compaction_with_cache(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[ModelMessage],
+    focus: Option<&str>,
+    protocol: ApiProtocol,
+    cache_key: Option<&str>,
+) -> Result<(String, Option<Usage>)> {
     if api_key.trim().is_empty() {
         bail!("Provider API key is not configured.");
+    }
+    let has_focus = focus.map(str::trim).is_some_and(|s| !s.is_empty());
+    if protocol == ApiProtocol::OpenAiResponses
+        && !has_focus
+        && let Some((summary, usage)) =
+            try_native_responses_compact(client, base_url, api_key, model, messages, cache_key)
+                .await
+    {
+        return Ok((summary, usage));
     }
     let transcript = format_transcript_for_compaction(messages, focus, MAX_COMPACT_INPUT_CHARS);
     if matches!(
@@ -4913,5 +5165,492 @@ mod responses_api_tests {
             &base_url,
             "model-with-stale-reasoning"
         ));
+    }
+
+    #[tokio::test]
+    async fn anthropic_retries_without_cache_control_on_400_and_remembers_model() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+        let model = "claude-proxy-no-cache-test";
+
+        let params = ChatRequestParams {
+            api_key: "sk-ant".into(),
+            base_url: base_url.clone(),
+            model: model.into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "hello".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            }],
+            system_prompt: "Be concise".into(),
+            temperature: 0.7,
+            reasoning_effort: String::new(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::Anthropic,
+            chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(stream_chat(
+            client,
+            params,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        ));
+
+        let (mut s1, _, b1) = read_http_request(&listener).await;
+        assert_eq!(b1["system"][0]["cache_control"]["type"], "ephemeral");
+        let err = r#"{"error":{"message":"Unknown field cache_control"}}"#;
+        s1.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1);
+
+        let (mut s2, _, b2) = read_http_request(&listener).await;
+        assert_eq!(b2["system"], "Be concise");
+        assert!(
+            b2["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        );
+        s2.write_all(sse.as_bytes()).await.unwrap();
+        drop(s2);
+
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                text.push_str(&d);
+            }
+        }
+        task.await.unwrap();
+        assert_eq!(text, "ok");
+        assert!(!crate::model_filter::supports_anthropic_prompt_cache(
+            &base_url, model
+        ));
+    }
+
+    async fn read_ws_client_frame(sock: &mut tokio::net::TcpStream) -> Value {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0] & 0x0F, 0x1, "expected text frame");
+        assert_ne!(hdr[1] & 0x80, 0, "client frame must be masked");
+        let len7 = (hdr[1] & 0x7F) as usize;
+        let len = if len7 < 126 {
+            len7
+        } else if len7 == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            sock.read_exact(&mut ext).await.unwrap();
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn write_ws_server_text(sock: &mut tokio::net::TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mut frame = Vec::with_capacity(bytes.len() + 10);
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        sock.write_all(&frame).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+
+    async fn accept_ws_upgrade(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let req = String::from_utf8(buf).unwrap();
+        let key = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .expect("missing Sec-WebSocket-Key");
+        // Compute RFC 6455 Sec-WebSocket-Accept using responses_ws helper.
+        let accept = responses_ws::expected_ws_accept_for_test(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-codex-turn-state: ws-ts-1\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+        (sock, req)
+    }
+
+    #[tokio::test]
+    async fn responses_ws_chains_previous_response_id_delta_and_falls_back_to_sse() {
+        // 1) Two turns over a reused WebSocket: Turn 2 sends previous_response_id + delta only.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_base = format!("ws://{}/codex", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+        let chat_key = format!("ws-chat-{}", uuid::Uuid::new_v4());
+
+        let make_params = |messages: Vec<ModelMessage>| ChatRequestParams {
+            api_key: "oauth-ws-token".into(),
+            base_url: ws_base.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages,
+            system_prompt: "Be helpful.".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some(chat_key.clone()),
+            codex_turn_state: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut sock, headers) = accept_ws_upgrade(&listener).await;
+            assert!(headers.starts_with("GET /codex/responses HTTP/1.1"));
+            assert!(headers.to_ascii_lowercase().contains("session_id:"));
+
+            // Turn 1: full input, no previous_response_id
+            let f1 = read_ws_client_frame(&mut sock).await;
+            assert_eq!(f1["type"], "response.create");
+            assert!(f1.get("previous_response_id").is_none(), "{f1}");
+            assert_eq!(f1["input"].as_array().unwrap().len(), 1);
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.created","response":{"id":"resp_turn1","model":"gpt-6.3-astra"}}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.output_text.delta","delta":"Hello!"}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.completed","response":{"id":"resp_turn1","status":"completed","usage":{"input_tokens":50,"output_tokens":5}}}"#,
+            )
+            .await;
+
+            // Turn 2 on SAME socket: sends previous_response_id + ONLY the new user message
+            let f2 = read_ws_client_frame(&mut sock).await;
+            assert_eq!(f2["type"], "response.create");
+            assert_eq!(f2["previous_response_id"], "resp_turn1");
+            let delta = f2["input"].as_array().unwrap();
+            assert_eq!(delta.len(), 1, "expected delta-only input: {f2}");
+            assert_eq!(delta[0]["content"], "follow up");
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.created","response":{"id":"resp_turn2","model":"gpt-6.3-astra"}}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.output_text.delta","delta":"Sure!"}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.completed","response":{"id":"resp_turn2","status":"completed","usage":{"input_tokens":60,"input_tokens_details":{"cached_tokens":50},"output_tokens":4}}}"#,
+            )
+            .await;
+        });
+
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+        stream_chat(
+            client.clone(),
+            make_params(vec![ModelMessage {
+                role: Role::User,
+                content: "hi".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            }]),
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        )
+        .await;
+        let mut out1 = String::new();
+        while let Some(ev) = rx1.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                out1.push_str(&d);
+            }
+        }
+        assert_eq!(out1, "Hello!");
+
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        stream_chat(
+            client.clone(),
+            make_params(vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "hi".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: "Hello!".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::User,
+                    content: "follow up".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+            ]),
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        )
+        .await;
+        let mut out2 = String::new();
+        while let Some(ev) = rx2.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                out2.push_str(&d);
+            }
+        }
+        assert_eq!(out2, "Sure!");
+        server.await.unwrap();
+        invalidate_responses_ws_session(&chat_key);
+
+        // 2) Rejected WS upgrade (404) seamlessly falls back to HTTP SSE and remembers endpoint.
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_base = format!("ws://{}/codex", fb_listener.local_addr().unwrap());
+        let fb_chat = format!("ws-fb-{}", uuid::Uuid::new_v4());
+        let fb_params = ChatRequestParams {
+            api_key: "oauth-fb".into(),
+            base_url: fb_base.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "ping".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            }],
+            system_prompt: "Helpful".into(),
+            temperature: 0.7,
+            reasoning_effort: "low".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some(fb_chat),
+            codex_turn_state: None,
+        };
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(16);
+        let t3 = tokio::spawn(stream_chat(
+            client,
+            fb_params,
+            Arc::new(AtomicBool::new(false)),
+            tx3,
+        ));
+
+        // First connection is WS GET -> return 404.
+        let (mut ws_sock, _) = fb_listener.accept().await.unwrap();
+        let mut hbuf = Vec::new();
+        let mut htmp = [0u8; 1024];
+        while !hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = ws_sock.read(&mut htmp).await.unwrap();
+            hbuf.extend_from_slice(&htmp[..n]);
+        }
+        assert!(String::from_utf8_lossy(&hbuf).starts_with("GET /codex/responses "));
+        ws_sock
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(ws_sock);
+
+        // Second connection is HTTP POST SSE fallback!
+        let (mut http_sock, headers, body) = read_http_request(&fb_listener).await;
+        assert!(headers.starts_with("POST /codex/responses "));
+        assert!(body.get("previous_response_id").is_none());
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"sse fallback\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        http_sock.write_all(sse.as_bytes()).await.unwrap();
+        drop(http_sock);
+
+        let mut out3 = String::new();
+        while let Some(ev) = rx3.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                out3.push_str(&d);
+            }
+        }
+        t3.await.unwrap();
+        assert_eq!(out3, "sse fallback");
+        assert!(!responses_ws::supports_responses_ws(&format!(
+            "{fb_base}/responses"
+        )));
+    }
+
+    #[tokio::test]
+    async fn responses_compact_uses_native_endpoint_and_falls_back_on_404() {
+        let client = build_local_http_client();
+        let msgs = vec![
+            ModelMessage {
+                role: Role::User,
+                content: "Summarize the project layout".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            },
+            ModelMessage {
+                role: Role::Assistant,
+                content: "The repo is a Rust GPUI desktop app.".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            },
+        ];
+
+        // 1) Native /responses/compact succeeds with prompt_cache_key + session_id.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/codex", listener.local_addr().unwrap());
+        let task = tokio::spawn({
+            let client = client.clone();
+            let base = base.clone();
+            let msgs = msgs.clone();
+            async move {
+                run_compaction_with_cache(
+                    &client,
+                    &base,
+                    "oauth-compact",
+                    "gpt-6.3-astra",
+                    &msgs,
+                    None,
+                    ApiProtocol::OpenAiResponses,
+                    Some("compact-chat-1"),
+                )
+                .await
+            }
+        });
+        let (mut sock, headers, body) = read_http_request(&listener).await;
+        assert!(
+            headers.starts_with("POST /codex/responses/compact "),
+            "{headers}"
+        );
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("session_id: compact-chat-1")
+        );
+        assert_eq!(body["prompt_cache_key"], "compact-chat-1");
+        let resp_json = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Brief: Rust GPUI app."}]}],"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":100},"output_tokens":12}}"#;
+        sock.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                resp_json.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(sock);
+        let (summary, usage) = task.await.unwrap().unwrap();
+        assert_eq!(summary, "Brief: Rust GPUI app.");
+        assert_eq!(usage.and_then(|u| u.cached_tokens), Some(100));
+
+        // 2) 404 on /responses/compact falls back cleanly to /responses and caches unsupported endpoint.
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_base = format!("http://{}/codex", fb_listener.local_addr().unwrap());
+        let task2 = tokio::spawn({
+            let client = client.clone();
+            let fb_base = fb_base.clone();
+            async move {
+                run_compaction_with_cache(
+                    &client,
+                    &fb_base,
+                    "oauth-compact",
+                    "gpt-6.3-astra",
+                    &msgs,
+                    None,
+                    ApiProtocol::OpenAiResponses,
+                    Some("compact-chat-2"),
+                )
+                .await
+            }
+        });
+        let (mut s_404, h_404, _) = read_http_request(&fb_listener).await;
+        assert!(
+            h_404.starts_with("POST /codex/responses/compact "),
+            "{h_404}"
+        );
+        s_404
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(s_404);
+
+        let (mut s_fb, h_fb, _) = read_http_request(&fb_listener).await;
+        assert!(h_fb.starts_with("POST /codex/responses "), "{h_fb}");
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Fallback summary.\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        s_fb.write_all(sse.as_bytes()).await.unwrap();
+        drop(s_fb);
+
+        let (summary2, _) = task2.await.unwrap().unwrap();
+        assert_eq!(summary2, "Fallback summary.");
+        assert!(!supports_native_responses_compact(&fb_base));
     }
 }

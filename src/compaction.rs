@@ -502,6 +502,129 @@ where
     out
 }
 
+/// High-water mark above which older tool outputs and settled encrypted
+/// reasoning blobs are pruned from the wire request (never mutating saved
+/// chat history). Below this threshold, wire messages remain byte-identical
+/// so provider prompt caches stay warm across turns.
+const WIRE_PRUNE_WINDOW_RATIO_NUM: u64 = 65;
+const WIRE_PRUNE_WINDOW_RATIO_DEN: u64 = 100;
+const WIRE_PRUNE_FALLBACK_CHARS: usize = 180_000;
+const WIRE_PRUNE_KEEP_RECENT_USER_TURNS: usize = 2;
+const STALE_TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
+const STALE_TOOL_HEAD_CHARS: usize = 1_100;
+const STALE_TOOL_TAIL_CHARS: usize = 700;
+
+/// Prune oversized old `Role::Tool` outputs and settled `responses_reasoning`
+/// blobs from outgoing wire messages once active context crosses the high-water
+/// mark (65% of `context_window`, or 180k chars when unknown).
+///
+/// The active tool loop and the most recent user turns are never modified.
+/// Returns `true` if any message was pruned.
+pub fn prune_stale_context_for_wire(
+    messages: &mut [ModelMessage],
+    context_window: Option<u64>,
+) -> bool {
+    let total_chars: usize = messages
+        .iter()
+        .map(|m| {
+            let reasoning_bytes = m
+                .responses_reasoning
+                .as_ref()
+                .map(|r| r.0.iter().map(|v| v.to_string().len()).sum::<usize>())
+                .unwrap_or(0);
+            let tool_call_chars = m
+                .tool_calls
+                .as_ref()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .map(|c| c.function.name.len() + c.function.arguments.len())
+                        .sum::<usize>()
+                })
+                .unwrap_or(0);
+            m.content.chars().count() + tool_call_chars + reasoning_bytes
+        })
+        .sum();
+    let est_tokens = estimate_tokens(total_chars) as u64;
+    let over_threshold = match context_window.filter(|&w| w >= 8_192) {
+        Some(window) => {
+            est_tokens.saturating_mul(WIRE_PRUNE_WINDOW_RATIO_DEN)
+                >= window.saturating_mul(WIRE_PRUNE_WINDOW_RATIO_NUM)
+        }
+        None => total_chars >= WIRE_PRUNE_FALLBACK_CHARS,
+    };
+    if !over_threshold {
+        return false;
+    }
+
+    // Protect everything from the Nth-most-recent user turn onward.
+    let mut user_turns_seen = 0usize;
+    let mut protected_from = messages.len();
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if msg.role == Role::User {
+            user_turns_seen += 1;
+            protected_from = idx;
+            if user_turns_seen >= WIRE_PRUNE_KEEP_RECENT_USER_TURNS {
+                break;
+            }
+        }
+    }
+    if protected_from == 0 {
+        return false;
+    }
+
+    let mut pruned = false;
+    for msg in &mut messages[..protected_from] {
+        if msg.role == Role::Assistant && msg.responses_reasoning.take().is_some() {
+            pruned = true;
+        }
+        if msg.role == Role::Tool {
+            let char_len = msg.content.chars().count();
+            if char_len > STALE_TOOL_OUTPUT_MAX_CHARS {
+                let head: String = msg.content.chars().take(STALE_TOOL_HEAD_CHARS).collect();
+                let tail: String = msg
+                    .content
+                    .chars()
+                    .skip(char_len.saturating_sub(STALE_TOOL_TAIL_CHARS))
+                    .collect();
+                let omitted =
+                    char_len.saturating_sub(STALE_TOOL_HEAD_CHARS + STALE_TOOL_TAIL_CHARS);
+                msg.content = format!(
+                    "{}\n\n[…{omitted} chars omitted from earlier tool output…]\n\n{}",
+                    head.trim_end(),
+                    tail.trim_start()
+                );
+                pruned = true;
+            }
+        }
+    }
+    pruned
+}
+
+/// Decide whether a completed turn should trigger automatic background
+/// compaction to keep context inside the model's window and below
+/// long-context pricing tiers.
+pub fn should_auto_compact(
+    used_tokens: u64,
+    context_window: Option<u64>,
+    long_context_threshold: Option<u64>,
+) -> bool {
+    if used_tokens == 0 {
+        return false;
+    }
+    if let Some(window) = context_window.filter(|&w| w >= 16_384)
+        && used_tokens.saturating_mul(100) >= window.saturating_mul(80)
+    {
+        return true;
+    }
+    if let Some(lc) = long_context_threshold.filter(|&t| t >= 32_768)
+        && used_tokens.saturating_mul(100) >= lc.saturating_mul(90)
+    {
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod regression_tests {
     use super::*;
@@ -621,5 +744,74 @@ mod regression_tests {
         assert_eq!(calls[0].function.name, "one");
         assert_eq!(out[1].tool_call_id.as_deref(), Some("same"));
         assert_eq!(out[1].content, "result");
+    }
+
+    #[test]
+    fn prune_stale_context_is_noop_below_threshold_and_prunes_older_turns_above() {
+        let big_tool = "x".repeat(12_000);
+        let mk_msg = |role: Role, content: &str| ModelMessage {
+            role,
+            content: content.to_string(),
+            images: Vec::new(),
+            tool_call_id: (role == Role::Tool).then(|| "call_1".into()),
+            tool_calls: None,
+            responses_reasoning: None,
+        };
+        let mut msgs = vec![
+            mk_msg(Role::User, "turn 1"),
+            ModelMessage {
+                responses_reasoning: Some(ReasoningItems(vec![json!({
+                    "type": "reasoning",
+                    "id": "rs_old",
+                    "summary": [],
+                    "encrypted_content": "opaque_old"
+                })])),
+                ..mk_msg(Role::Assistant, "working")
+            },
+            mk_msg(Role::Tool, &big_tool),
+            mk_msg(Role::User, "turn 2"),
+            ModelMessage {
+                responses_reasoning: Some(ReasoningItems(vec![json!({
+                    "type": "reasoning",
+                    "id": "rs_recent",
+                    "summary": [],
+                    "encrypted_content": "opaque_recent"
+                })])),
+                ..mk_msg(Role::Assistant, "recent")
+            },
+            mk_msg(Role::Tool, &big_tool),
+            mk_msg(Role::User, "turn 3"),
+        ];
+
+        // Below threshold for a 200k window -> no-op (preserves byte-identical cache prefix).
+        let mut below = msgs.clone();
+        assert!(!prune_stale_context_for_wire(&mut below, Some(200_000)));
+        assert_eq!(below, msgs);
+
+        // Above threshold for a tiny 8,192 window -> prunes turn 1 tool + reasoning only.
+        assert!(prune_stale_context_for_wire(&mut msgs, Some(8_192)));
+        assert!(msgs[1].responses_reasoning.is_none());
+        assert!(
+            msgs[2]
+                .content
+                .contains("chars omitted from earlier tool output")
+        );
+        assert!(msgs[2].content.chars().count() < big_tool.len());
+        // Recent turns (turn 2 & 3) stay intact.
+        assert!(msgs[4].responses_reasoning.is_some());
+        assert_eq!(msgs[5].content, big_tool);
+    }
+
+    #[test]
+    fn should_auto_compact_checks_window_and_long_context_threshold() {
+        assert!(!should_auto_compact(100_000, Some(200_000), None));
+        assert!(should_auto_compact(160_000, Some(200_000), None));
+        assert!(!should_auto_compact(
+            200_000,
+            Some(1_000_000),
+            Some(272_000)
+        ));
+        assert!(should_auto_compact(245_000, Some(1_000_000), Some(272_000)));
+        assert!(!should_auto_compact(0, Some(16_384), None));
     }
 }

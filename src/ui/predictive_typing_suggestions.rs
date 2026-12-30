@@ -1,12 +1,18 @@
 //! A single foreground prediction. Background completions never borrow the visible draft.
 use super::app::UtterApp;
 use crate::api::{PredictionPrefix, PredictionResult, run_ephemeral_turn};
-use crate::models::{Conversation, Settings};
+use crate::catalog::Pricing;
+use crate::models::{Conversation, ProviderModel, Settings};
 use crate::prediction::{parse, prompt};
 use crate::prediction_usage::{PredictionCompletion, PredictionUsage};
-use crate::provider::Route;
+use crate::provider::{ApiProtocol, Route};
 use gpui::Context;
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -123,8 +129,107 @@ enum State {
     Offered(Offer),
 }
 
+const MIN_PREDICTION_ANSWER_CHARS: usize = 20;
+const PREDICTION_COOLDOWN: Duration = Duration::from_secs(4);
+const EXPENSIVE_MODEL_OUTPUT_PER_M: f64 = 5.0;
+
 #[derive(Default)]
-pub(super) struct Controller(Option<(Source, State)>);
+pub(super) struct Controller {
+    active: Option<(Source, State)>,
+    last_dispatched: HashMap<String, Instant>,
+}
+
+fn should_skip_prediction(answer: &str, last_dispatched: Option<Instant>, now: Instant) -> bool {
+    if answer.trim().chars().count() < MIN_PREDICTION_ANSWER_CHARS {
+        return true;
+    }
+    if let Some(prev) = last_dispatched
+        && now.saturating_duration_since(prev) < PREDICTION_COOLDOWN
+    {
+        return true;
+    }
+    false
+}
+
+fn is_lightweight_model_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.contains("mini")
+        || lower.contains("nano")
+        || lower.contains("luna")
+        || lower.contains("spark")
+        || lower.contains("haiku")
+        || lower.contains("flash")
+        || lower.contains("lite")
+        || lower.contains("small")
+}
+
+/// Choose a lightweight sibling model already advertised by the active endpoint
+/// when the chat's primary model is expensive or a heavy reasoning tier (e.g.
+/// Codex `gpt-6.3-astra` -> `gpt-6-luna` / `gpt-5.4-mini`, Claude Opus/Sonnet
+/// -> Haiku, Gemini Pro -> Flash). Returns `None` when the active model is
+/// already lightweight or no cheaper sibling is discovered on the same endpoint.
+fn select_cheap_prediction_model(
+    route: &Route,
+    available_models: &[ProviderModel],
+) -> Option<(String, Pricing)> {
+    if is_lightweight_model_id(&route.model) {
+        return None;
+    }
+    let active_output = route.pricing.rates.output;
+    let expensive_primary = route.protocol == ApiProtocol::OpenAiResponses
+        || active_output.is_some_and(|price| price >= EXPENSIVE_MODEL_OUTPUT_PER_M);
+    if !expensive_primary {
+        return None;
+    }
+
+    let active_lower = route.model.trim().to_ascii_lowercase();
+    let mut best: Option<(u8, f64, String, Pricing)> = None;
+
+    for candidate in available_models {
+        let id = candidate.id.trim();
+        if id.is_empty()
+            || id.eq_ignore_ascii_case(&active_lower)
+            || !crate::model_filter::is_chat_capable_model(id)
+        {
+            continue;
+        }
+        let meta = crate::catalog::lookup(&route.base_url, route.protocol, id);
+        let cand_pricing = meta.and_then(|m| m.pricing).unwrap_or_default();
+        let cand_output = cand_pricing.rates.output;
+        let is_light_name = is_lightweight_model_id(id);
+        let is_much_cheaper = match (active_output, cand_output) {
+            (Some(a), Some(c)) if a > 0.0 && c > 0.0 => c * 4.0 <= a,
+            _ => false,
+        };
+        if !is_light_name && !is_much_cheaper {
+            continue;
+        }
+        let lower = id.to_ascii_lowercase();
+        let rank = if lower.contains("nano") || lower.contains("flash-lite") {
+            0
+        } else if lower.contains("luna") || lower.contains("spark") || lower.contains("haiku") {
+            1
+        } else if lower.contains("mini") || lower.contains("flash") || lower.contains("lite") {
+            2
+        } else {
+            3
+        };
+        let price = cand_output.unwrap_or(f64::INFINITY);
+        let replace = match &best {
+            None => true,
+            Some((best_rank, best_price, _, _)) => {
+                (price.is_finite() && !best_price.is_finite())
+                    || (price < *best_price && rank <= *best_rank + 1)
+                    || (rank < *best_rank && price <= *best_price)
+            }
+        };
+        if replace {
+            best = Some((rank, price, id.to_string(), cand_pricing));
+        }
+    }
+
+    best.map(|(_, _, id, pricing)| (id, pricing))
+}
 
 impl UtterApp {
     fn prediction_current(&self, source: &Source) -> bool {
@@ -136,7 +241,7 @@ impl UtterApp {
     }
 
     pub(super) fn prediction_choices(&self) -> &[String] {
-        match &self.predictive_typing_suggestions.0 {
+        match &self.predictive_typing_suggestions.active {
             Some((source, State::Offered(offer))) if self.prediction_current(source) => {
                 &offer.choices
             }
@@ -145,14 +250,14 @@ impl UtterApp {
     }
 
     pub(super) fn prediction_paint_marker(&self) -> PaintMarker {
-        let Some((_, State::Offered(offer))) = &self.predictive_typing_suggestions.0 else {
+        let Some((_, State::Offered(offer))) = &self.predictive_typing_suggestions.active else {
             unreachable!("only offered choices can paint")
         };
         offer.paint.clone()
     }
 
     pub(super) fn prediction_accepted(&mut self, rank: usize) {
-        let Some((source, State::Offered(offer))) = &mut self.predictive_typing_suggestions.0
+        let Some((source, State::Offered(offer))) = &mut self.predictive_typing_suggestions.active
         else {
             return;
         };
@@ -171,7 +276,7 @@ impl UtterApp {
     pub(super) fn sync_predictions(&mut self) {
         if self
             .predictive_typing_suggestions
-            .0
+            .active
             .as_ref()
             .is_some_and(|(source, _)| !self.prediction_current(source))
         {
@@ -181,7 +286,7 @@ impl UtterApp {
 
     pub(super) fn cancel_pending_prediction(&mut self) {
         if matches!(
-            self.predictive_typing_suggestions.0,
+            self.predictive_typing_suggestions.active,
             Some((_, State::Pending(_)))
         ) {
             self.cancel_prediction();
@@ -189,7 +294,8 @@ impl UtterApp {
     }
 
     pub(super) fn cancel_prediction(&mut self) {
-        if let Some((_, State::Pending(cancel))) = self.predictive_typing_suggestions.0.take() {
+        if let Some((_, State::Pending(cancel))) = self.predictive_typing_suggestions.active.take()
+        {
             let _ = cancel.send(());
         }
         self.prediction_ui = Default::default();
@@ -216,13 +322,13 @@ impl UtterApp {
         if !choices.is_empty() {
             let source = Source::new(chat, entry, &self.settings, choices.len() > 1);
             let offer = Offer::new(choices, source.model.clone());
-            self.predictive_typing_suggestions.0 = Some((source, State::Offered(offer)));
+            self.predictive_typing_suggestions.active = Some((source, State::Offered(offer)));
         }
     }
 
     pub(super) fn request_prediction(
         &mut self,
-        prefix: PredictionPrefix,
+        mut prefix: PredictionPrefix,
         route: &Route,
         leaf: &str,
         cx: &mut Context<Self>,
@@ -248,9 +354,30 @@ impl UtterApp {
         let Some(chat) = self.active_chat() else {
             return;
         };
-        let Some(answer) = chat.prediction_anchor().filter(|m| m.id == leaf) else {
+        let Some(answer_msg) = chat.prediction_anchor().filter(|m| m.id == leaf) else {
             return;
         };
+        let now = Instant::now();
+        let last_dispatched = self
+            .predictive_typing_suggestions
+            .last_dispatched
+            .get(&chat.id)
+            .copied();
+        if should_skip_prediction(&answer_msg.content, last_dispatched, now) {
+            return;
+        }
+        let answer = answer_msg.content.trim().to_owned();
+        let chat_id_for_cooldown = chat.id.clone();
+
+        let (effective_model, pricing) = if let Some((cheap_model, cheap_pricing)) =
+            select_cheap_prediction_model(route, &self.models)
+        {
+            prefix.retarget_to_compact_model(&cheap_model);
+            (cheap_model, cheap_pricing)
+        } else {
+            (route.model.clone(), route.pricing)
+        };
+
         let provider = if route.base_url == self.env.effective_subq_base_url() {
             "savant"
         } else {
@@ -264,20 +391,24 @@ impl UtterApp {
             id: Uuid::new_v4().to_string(),
             leaf_id: leaf.into(),
             provider: provider.into(),
-            model: route.model.clone(),
+            model: effective_model,
             stop_reason: "cancelled".into(),
             ..Default::default()
         };
         let source = Source::new(chat, &entry, &self.settings, alternatives);
-        let answer = answer.content.trim().to_owned();
         let id = entry.id.clone();
         let chat_id = source.chat.clone();
         let model = source.model.clone();
+        if self.predictive_typing_suggestions.last_dispatched.len() >= 128 {
+            self.predictive_typing_suggestions.last_dispatched.clear();
+        }
+        self.predictive_typing_suggestions
+            .last_dispatched
+            .insert(chat_id_for_cooldown, now);
         self.active_chat_mut().unwrap().prediction_usage.push(entry);
         let (cancel, signal) = oneshot::channel();
-        self.predictive_typing_suggestions.0 = Some((source, State::Pending(cancel)));
+        self.predictive_typing_suggestions.active = Some((source, State::Pending(cancel)));
         let client = self.http_for_url(&route.base_url);
-        let pricing = route.pricing;
         let task = self.rt.spawn(async move {
             let mut result = run_ephemeral_turn(
                 client,
@@ -305,7 +436,7 @@ impl UtterApp {
             let _ = this.update(cx, |this, cx| {
                 let current = this
                     .predictive_typing_suggestions
-                    .0
+                    .active
                     .as_ref()
                     .is_some_and(|(s, _)| s.id == id && this.prediction_current(s));
                 let outcome = match result.stop_reason.as_str() {
@@ -334,7 +465,8 @@ impl UtterApp {
                     this.persist();
                 }
                 if offered {
-                    let (source, state) = this.predictive_typing_suggestions.0.as_mut().unwrap();
+                    let (source, state) =
+                        this.predictive_typing_suggestions.active.as_mut().unwrap();
                     source.alternatives = choices.len() > 1;
                     *state = State::Offered(Offer::new(choices, model));
                     cx.notify();
@@ -426,5 +558,65 @@ mod tests {
                     .is_none_or(|c| !c.offered && c.reply.is_none())
             );
         }
+    }
+
+    #[test]
+    fn prediction_filter_skips_trivial_replies_and_cooldown_bursts() {
+        let now = Instant::now();
+        assert!(should_skip_prediction("Done.", None, now));
+        assert!(should_skip_prediction("   OK   ", None, now));
+        let long_reply = "I updated the caching layer and verified all unit tests pass.";
+        assert!(!should_skip_prediction(long_reply, None, now));
+        assert!(should_skip_prediction(
+            long_reply,
+            Some(now - Duration::from_secs(1)),
+            now
+        ));
+        assert!(!should_skip_prediction(
+            long_reply,
+            Some(now - Duration::from_secs(5)),
+            now
+        ));
+    }
+
+    #[test]
+    fn cheap_prediction_router_selects_lightweight_sibling_on_same_endpoint() {
+        let models = vec![
+            ProviderModel {
+                id: "gpt-6.3-astra".into(),
+                metadata: Default::default(),
+                is_default: false,
+            },
+            ProviderModel {
+                id: "gpt-6-luna".into(),
+                metadata: Default::default(),
+                is_default: false,
+            },
+            ProviderModel {
+                id: "gpt-5.4-mini".into(),
+                metadata: Default::default(),
+                is_default: false,
+            },
+        ];
+        let route = Route {
+            api_key: "oauth".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            model: "gpt-6.3-astra".into(),
+            protocol: ApiProtocol::OpenAiResponses,
+            context_window: Some(272_000),
+            pricing: Pricing::default(),
+            reasoning: Some(true),
+            efforts: vec![],
+            chatgpt_auth: None,
+        };
+        let picked = select_cheap_prediction_model(&route, &models).unwrap();
+        assert_eq!(picked.0, "gpt-6-luna");
+
+        // Already lightweight primary model keeps parent prefix reuse (no retarget).
+        let light_route = Route {
+            model: "gpt-6-luna".into(),
+            ..route
+        };
+        assert!(select_cheap_prediction_model(&light_route, &models).is_none());
     }
 }

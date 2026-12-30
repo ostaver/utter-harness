@@ -378,26 +378,38 @@ pub fn is_codex_base(base_url: &str) -> bool {
 }
 
 /// Applies the Codex backend headers shared by chat, discovery and web search.
+pub fn codex_header_pairs(
+    base_url: &str,
+    access_token: &str,
+    model: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    if !is_codex_base(base_url) {
+        return Vec::new();
+    }
+    let mut headers = vec![
+        ("originator", CODEX_ORIGINATOR.to_string()),
+        ("version", CODEX_CLIENT_VERSION.to_string()),
+    ];
+    if let Some(account_id) = codex_account_id(access_token) {
+        headers.push(("chatgpt-account-id", account_id));
+    }
+    if let Some(residency) = codex_residency(access_token) {
+        headers.push(("x-openai-internal-codex-residency", residency));
+    }
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        headers.push(("x-codex-routing-hint", format!("model={model}")));
+    }
+    headers
+}
+
 pub fn apply_codex_headers(
-    request: reqwest::RequestBuilder,
+    mut request: reqwest::RequestBuilder,
     base_url: &str,
     access_token: &str,
     model: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    if !is_codex_base(base_url) {
-        return request;
-    }
-    let mut request = request
-        .header("originator", CODEX_ORIGINATOR)
-        .header("version", CODEX_CLIENT_VERSION);
-    if let Some(account_id) = codex_account_id(access_token) {
-        request = request.header("chatgpt-account-id", account_id);
-    }
-    if let Some(residency) = codex_residency(access_token) {
-        request = request.header("x-openai-internal-codex-residency", residency);
-    }
-    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
-        request = request.header("x-codex-routing-hint", format!("model={model}"));
+    for (name, value) in codex_header_pairs(base_url, access_token, model) {
+        request = request.header(name, value);
     }
     request
 }

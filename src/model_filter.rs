@@ -338,6 +338,28 @@ static NO_NATIVE_WEB_SEARCH_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static NO_ENCRYPTED_REASONING_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static NO_ANTHROPIC_PROMPT_CACHE: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub fn mark_model_without_anthropic_prompt_cache(base_url: &str, id: &str) {
+    let key = (reasoning_endpoint(base_url), id.trim().to_ascii_lowercase());
+    if !key.1.is_empty()
+        && let Ok(mut set) = NO_ANTHROPIC_PROMPT_CACHE.lock()
+    {
+        set.insert(key);
+    }
+}
+
+pub fn supports_anthropic_prompt_cache(base_url: &str, id: &str) -> bool {
+    let normalized = id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    let key = (reasoning_endpoint(base_url), normalized);
+    !NO_ANTHROPIC_PROMPT_CACHE
+        .lock()
+        .is_ok_and(|set| set.contains(&key))
+}
 
 pub fn mark_model_without_encrypted_reasoning(base_url: &str, id: &str) {
     let key = (reasoning_endpoint(base_url), id.trim().to_ascii_lowercase());

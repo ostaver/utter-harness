@@ -367,3 +367,48 @@ async fn responses_prediction_clamps_effort_strips_include_and_reuses_codex_affi
     assert_eq!(result.reply, "Run tests");
     assert_eq!(result.usage.unwrap().cached_tokens, Some(48));
 }
+
+#[test]
+fn retarget_to_compact_model_strips_tools_reasoning_and_trims_history() {
+    let mut p = PredictionPrefix {
+        url: "https://chatgpt.com/backend-api/codex/responses".into(),
+        base_url: "https://chatgpt.com/backend-api/codex".into(),
+        api_key: "oauth".into(),
+        payload: serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "instructions": "Huge system prompt",
+            "tools": [{"type": "function", "name": "bash"}],
+            "tool_choice": "auto",
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": "chat-1",
+            "reasoning": {"effort": "xhigh", "summary": "auto"},
+            "input": [
+                {"role": "user", "content": "u1"},
+                {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "huge output"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a1"}]},
+                {"role": "user", "content": "u2"}
+            ]
+        }),
+        cache_key: "chat-1".into(),
+        turn_state: Some("ts-1".into()),
+        parent_reasoning: vec![
+            serde_json::json!({"type": "reasoning", "encrypted_content": "enc"}),
+        ],
+        protocol: ApiProtocol::OpenAiResponses,
+    };
+
+    p.retarget_to_compact_model("gpt-6-luna");
+    assert_eq!(p.payload["model"], "gpt-6-luna");
+    assert!(p.payload.get("tools").is_none());
+    assert!(p.payload.get("tool_choice").is_none());
+    assert!(p.payload.get("include").is_none());
+    assert!(p.payload.get("prompt_cache_key").is_none());
+    assert!(p.turn_state.is_none());
+    assert!(p.parent_reasoning.is_empty());
+    let input = p.payload["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0]["content"], "u1");
+    assert_eq!(input[1]["content"][0]["text"], "a1");
+    assert_eq!(input[2]["content"], "u2");
+}

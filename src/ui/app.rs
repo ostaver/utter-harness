@@ -1,4 +1,4 @@
-use crate::api::{build_http_client, build_local_http_client, fetch_models, run_compaction};
+use crate::api::{build_http_client, build_local_http_client, fetch_models};
 use crate::app_text::Language;
 use crate::assets::FONT_SANS;
 use crate::attachments::{
@@ -622,6 +622,14 @@ pub(super) struct CachedReasoning {
     pub items: crate::compaction::ReasoningItems,
 }
 
+#[derive(Clone)]
+pub(super) struct PinnedSessionPrefix {
+    pub date: String,
+    pub session_context: String,
+    pub last_reported_date: String,
+    pub last_reported_context: String,
+}
+
 pub struct UtterApp {
     /// Cloneable task handle; the owned runtime is shut down explicitly in Drop.
     pub rt: Handle,
@@ -770,6 +778,10 @@ pub struct UtterApp {
     /// (`None` means evaluated with no on-demand context) so system prompts remain
     /// byte-identical for provider prompt caching across tool rounds and turns.
     pub(super) turn_on_demand_contexts: HashMap<String, Option<String>>,
+    /// Per-chat pinned date and baseline `<session_context>` so midnight UTC rollovers,
+    /// permission toggles, and MCP status transitions emit `<session_context_update>` on
+    /// the triggering user turn instead of mutating `instructions` / system prompt.
+    pub(super) pinned_session_prefixes: HashMap<String, PinnedSessionPrefix>,
     pub(super) tool_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) pending_restore: Option<super::harness::PendingRestore>,
     pub persist_dirty_at: Option<Instant>,
@@ -1712,6 +1724,7 @@ impl UtterApp {
             generations: HashMap::new(),
             responses_reasoning: HashMap::new(),
             turn_on_demand_contexts: HashMap::new(),
+            pinned_session_prefixes: HashMap::new(),
             tool_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_restore: None,
             persist_dirty_at: None,
@@ -4755,19 +4768,46 @@ impl UtterApp {
         if self.streaming() {
             return;
         }
-        let Some(chat) = self
-            .active_id
-            .as_ref()
-            .and_then(|id| self.chats.iter().find(|chat| &chat.id == id))
-            .cloned()
-        else {
+        let Some(chat_id) = self.active_id.clone() else {
             let msg = self.settings.language.toast_compact_empty();
             self.show_toast(msg, None, cx);
             return;
         };
+        self.run_compact_for_chat(chat_id, focus, false, None, cx);
+    }
+
+    pub(super) fn run_auto_compact(
+        &mut self,
+        chat_id: String,
+        route: Route,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generations.contains_key(&chat_id) {
+            return;
+        }
+        self.run_compact_for_chat(chat_id, None, true, Some(route), cx);
+    }
+
+    fn run_compact_for_chat(
+        &mut self,
+        chat_id: String,
+        focus: Option<String>,
+        auto: bool,
+        route_override: Option<Route>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id).cloned() else {
+            if !auto {
+                let msg = self.settings.language.toast_compact_empty();
+                self.show_toast(msg, None, cx);
+            }
+            return;
+        };
         if chat.messages.len() < 2 {
-            let msg = self.settings.language.toast_compact_empty();
-            self.show_toast(msg, None, cx);
+            if !auto {
+                let msg = self.settings.language.toast_compact_empty();
+                self.show_toast(msg, None, cx);
+            }
             return;
         }
         let last_id = chat
@@ -4780,11 +4820,13 @@ impl UtterApp {
             .as_ref()
             .is_some_and(|c| c.through_message_id == last_id)
         {
-            let msg = self.settings.language.toast_compact_already();
-            self.show_toast(msg, None, cx);
+            if !auto {
+                let msg = self.settings.language.toast_compact_already();
+                self.show_toast(msg, None, cx);
+            }
             return;
         }
-        if !self.guard_local_inference(cx) {
+        if !auto && !self.guard_local_inference(cx) {
             return;
         }
 
@@ -4795,7 +4837,7 @@ impl UtterApp {
             protocol,
             chatgpt_auth,
             ..
-        } = self.resolve_route();
+        } = route_override.unwrap_or_else(|| self.resolve_route());
         let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
         let chat_id = chat.id.clone();
@@ -4811,13 +4853,16 @@ impl UtterApp {
         // elements never fire `on_hover(false)`, so release the star-border
         // hover flag here or `advance_frame` keeps animating at display rate
         // forever (see docs/FRONTEND.md, "Add a control").
-        self.star_border.set_hovered(false);
-        if self.settings.motion.expressive() {
-            self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
+        if self.active_id.as_deref() == Some(&chat_id) {
+            self.star_border.set_hovered(false);
+            if self.settings.motion.expressive() {
+                self.dna_pulse_seq = self.dna_pulse_seq.wrapping_add(1);
+            }
+            self.details_open = false;
         }
-        self.details_open = false;
         cx.notify();
 
+        let cache_key_for_compact = chat_id.clone();
         cx.spawn(async move |this, cx| {
             let (tx, rx) = flume::bounded(1);
             let focus_clone = focus.clone();
@@ -4855,7 +4900,7 @@ impl UtterApp {
                     effective_key = updated.access_token;
                 }
                 let res = tokio::select! {
-                    r = run_compaction(
+                    r = crate::api::run_compaction_with_cache(
                         &client,
                         &base_url,
                         &effective_key,
@@ -4863,6 +4908,7 @@ impl UtterApp {
                         &outgoing,
                         focus_clone.as_deref(),
                         protocol,
+                        Some(&cache_key_for_compact),
                     ) => Some(r.map(|(s, u)| (s, u, before_tokens))),
                     _ = wait_cancel => None,
                 };
@@ -4882,11 +4928,13 @@ impl UtterApp {
                         let Some(saved) =
                             crate::compaction::compaction_savings(before_tokens, &summary)
                         else {
-                            this.show_toast(
-                                this.settings.language.toast_compact_no_savings(),
-                                None,
-                                cx,
-                            );
+                            if !auto {
+                                this.show_toast(
+                                    this.settings.language.toast_compact_no_savings(),
+                                    None,
+                                    cx,
+                                );
+                            }
                             return;
                         };
                         if let Some(c) = this.chat_mut(&chat_id) {
@@ -4899,18 +4947,24 @@ impl UtterApp {
                                 focus,
                             });
                             c.updated_at = Utc::now().timestamp_millis();
+                            this.pinned_session_prefixes.remove(&chat_id);
+                            crate::api::invalidate_responses_ws_session(&chat_id);
                             this.persist();
                             let msg = this.settings.language.toast_compacted(saved);
                             this.show_toast(msg, None, cx);
                         }
                     }
                     Ok(Err(e)) => {
-                        let msg = this.settings.language.toast_compact_failed(&e.to_string());
-                        this.show_toast(msg, None, cx);
+                        if !auto {
+                            let msg = this.settings.language.toast_compact_failed(&e.to_string());
+                            this.show_toast(msg, None, cx);
+                        }
                     }
                     Err(_) => {
-                        let msg = this.settings.language.toast_compact_failed("cancelled");
-                        this.show_toast(msg, None, cx);
+                        if !auto {
+                            let msg = this.settings.language.toast_compact_failed("cancelled");
+                            this.show_toast(msg, None, cx);
+                        }
                     }
                 }
                 cx.notify();
