@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
+### Added
+
+- **Codex WebSocket delta continuation & native compaction**: pooled RFC 6455 WebSocket (`wss://.../responses`) continuation chaining `previous_response_id` with delta-only inputs, native compaction support, and context pruning.
+- **Anthropic prompt-cache breakpoints & per-turn cache badge**: automatic Anthropic prompt-cache breakpoints and a per-turn cache badge in chat messages.
+- **Cheap prediction routing**: routes Predictive Typing requests to a lighter model where applicable to reduce quota burn.
+- **Engineering guides & decision records**: added `docs/DECISIONS/` (`0001-run-identity`, `0002-profile-writes`, `0003-local-execution`) along with `docs/PERFORMANCE.md`, `docs/STORAGE.md`, `docs/TESTING.md`, and `docs/THREAT_MODEL.md`.
+
+### Changed
+
+- **Embedded Chat Starters defaults**: compiled `assets/chat-start-suggestions.json` directly into the executable and removed the loose copy from Windows, macOS, and Linux release packages (editable starters remain in the user profile directory).
+- **Release naming**: GitHub Releases now use the version tag directly (e.g. `v0.5.1`) as the release title.
+
+### Fixed
+
+- **Codex prompt caching, encrypted reasoning replay & prediction quota burn**: always attach `prompt_cache_key`, send Codex sticky-routing headers (`session_id`, `conversation_id`, `x-codex-turn-state`), replay encrypted reasoning items ephemerally in memory across turns and tool rounds, and keep system prompt prefixes byte-identical by moving dynamic `<session_context_update>` deltas and on-demand skills to the triggering user message.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
@@ -77,7 +95,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Windows, macOS (selectable runner and architecture), and Linux packaging workflows and desktop scripts.
 
-[Unreleased]: https://github.com/ostaver/utter-harness/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ostaver/utter-harness/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/ostaver/utter-harness/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ostaver/utter-harness/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/ostaver/utter-harness/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ostaver/utter-harness/compare/v0.3.0...v0.4.0

@@ -46,7 +46,7 @@ jobs:
             echo "Release $TAG already exists; uploading updated assets."
           else
             gh release create "$TAG" \
-              --title "Utter Harness ${TAG}" \
+              --title "${TAG}" \
               --generate-notes
           fi
 
