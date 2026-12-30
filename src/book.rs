@@ -1459,6 +1459,7 @@ pub fn build_book_model_messages(
                 images: Vec::new(),
                 tool_call_id: msg.tool_call_id.clone(),
                 tool_calls,
+                responses_reasoning: None,
             });
         }
     }

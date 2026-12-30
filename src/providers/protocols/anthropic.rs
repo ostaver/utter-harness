@@ -3,7 +3,8 @@ use super::{ChatRequestParams, StreamEvent, Value, json};
 use crate::app_text::Notice;
 use crate::compaction::{ModelMessage, ModelToolCall};
 use crate::model_filter::{
-    EffortTier, effective_temperature, supports_reasoning_effort, supports_temperature,
+    EffortTier, effective_temperature, supports_anthropic_prompt_cache, supports_reasoning_effort,
+    supports_temperature,
 };
 use crate::models::Role;
 use std::collections::HashMap;
@@ -120,6 +121,135 @@ fn has_unsigned_active_tool_use(wire_messages: &Value) -> bool {
     has_tool_use && !starts_with_thinking
 }
 
+fn ephemeral_cache_control() -> Value {
+    json!({"type": "ephemeral"})
+}
+
+fn mark_message_cache_breakpoint(msg: &mut Value) -> bool {
+    if let Some(text) = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        if text.is_empty() {
+            return false;
+        }
+        msg["content"] = json!([{
+            "type": "text",
+            "text": text,
+            "cache_control": ephemeral_cache_control(),
+        }]);
+        return true;
+    }
+    let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    for block in blocks.iter_mut().rev() {
+        let Some(obj) = block.as_object_mut() else {
+            continue;
+        };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "thinking" | "redacted_thinking") {
+            continue;
+        }
+        if kind == "text"
+            && obj
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        obj.insert("cache_control".into(), ephemeral_cache_control());
+        return true;
+    }
+    false
+}
+
+/// Apply up to Anthropic's 4 ephemeral prompt-cache breakpoints:
+/// 1) `system` prompt block, 2) last tool schema, 3-4) last two messages.
+fn apply_cache_breakpoints(body: &mut Value) {
+    if let Some(system_text) = body
+        .get("system")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        && !system_text.is_empty()
+    {
+        body["system"] = json!([{
+            "type": "text",
+            "text": system_text,
+            "cache_control": ephemeral_cache_control(),
+        }]);
+    }
+    if let Some(last_tool) = body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .and_then(|tools| tools.last_mut())
+        .and_then(Value::as_object_mut)
+    {
+        last_tool.insert("cache_control".into(), ephemeral_cache_control());
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        let len = messages.len();
+        if len >= 2 {
+            let _ = mark_message_cache_breakpoint(&mut messages[len - 2]);
+        }
+        if let Some(last) = messages.last_mut() {
+            let _ = mark_message_cache_breakpoint(last);
+        }
+    }
+}
+
+/// Remove `cache_control` markers and flatten a single cached `system` text
+/// block back to a plain string when an Anthropic-compatible proxy rejects
+/// prompt-caching fields.
+pub(crate) fn strip_cache_breakpoints(body: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(system_arr) = body.get("system").and_then(Value::as_array)
+        && system_arr.len() == 1
+        && system_arr[0].get("type").and_then(Value::as_str) == Some("text")
+        && system_arr[0].get("cache_control").is_some()
+        && let Some(text) = system_arr[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        body["system"] = Value::String(text);
+        changed = true;
+    } else if let Some(system_arr) = body.get_mut("system").and_then(Value::as_array_mut) {
+        for block in system_arr {
+            if let Some(obj) = block.as_object_mut()
+                && obj.remove("cache_control").is_some()
+            {
+                changed = true;
+            }
+        }
+    }
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            if let Some(obj) = tool.as_object_mut()
+                && obj.remove("cache_control").is_some()
+            {
+                changed = true;
+            }
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages {
+            if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks {
+                    if let Some(obj) = block.as_object_mut()
+                        && obj.remove("cache_control").is_some()
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 pub(super) fn request(params: &ChatRequestParams) -> Result<(String, Value), StreamEvent> {
     let url = format!("{}/messages", params.base_url.trim_end_matches('/'));
     let wire_messages = messages(&params.messages);
@@ -171,6 +301,9 @@ pub(super) fn request(params: &ChatRequestParams) -> Result<(String, Value), Str
                 _ => "auto",
             }});
         }
+    }
+    if supports_anthropic_prompt_cache(&params.base_url, &params.model) {
+        apply_cache_breakpoints(&mut body);
     }
     Ok((url, body))
 }
@@ -584,6 +717,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("call_1".into()),
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::User,
@@ -591,6 +725,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
             ],
             system_prompt: String::new(),
@@ -602,6 +737,8 @@ mod tests {
             tool_choice: None,
             protocol: crate::provider::ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (_, body) = request(&params).unwrap();
         let max_tokens = body["max_tokens"].as_u64().unwrap();
@@ -634,6 +771,8 @@ mod tests {
                     tool_choice: None,
                     protocol: crate::provider::ApiProtocol::Anthropic,
                     chatgpt_auth: None,
+                    cache_key: None,
+                    codex_turn_state: None,
                 }
             };
 
@@ -650,6 +789,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -664,6 +804,7 @@ mod tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -671,6 +812,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("read\u{1f}abc\u{1f}sig+=/".into()),
+                    responses_reasoning: None,
                 },
             ],
         ))
@@ -695,6 +837,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -709,6 +852,7 @@ mod tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -716,6 +860,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("toolu_1".into()),
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -723,6 +868,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::User,
@@ -730,6 +876,7 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
             ],
         ))
@@ -747,6 +894,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
         ))
         .unwrap();
@@ -765,6 +913,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
         ))
         .unwrap();
@@ -783,6 +932,7 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
         ))
         .unwrap();
@@ -806,5 +956,92 @@ mod tests {
             stopped[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
             "{}"
         );
+    }
+
+    #[test]
+    fn request_emits_bounded_anthropic_cache_breakpoints_and_strips_on_fallback() {
+        let params = ChatRequestParams {
+            api_key: "sk-ant".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "turn 1".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: "answer 1".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::User,
+                    content: "turn 2".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+            ],
+            system_prompt: "You are helpful.".into(),
+            temperature: 0.7,
+            reasoning_effort: "low".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![
+                json!({"type":"function","function":{"name":"read","description":"Read","parameters":{"type":"object"}}}),
+                json!({"type":"function","function":{"name":"write","description":"Write","parameters":{"type":"object"}}}),
+            ]),
+            tool_choice: Some("auto".into()),
+            protocol: crate::provider::ApiProtocol::Anthropic,
+            chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
+        };
+        let (_, mut body) = request(&params).unwrap();
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
+        // Only the last two messages get breakpoints (total <= 4).
+        assert_eq!(body["messages"][0]["content"], "turn 1");
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        // Extending for Predictive Typing preserves existing breakpoints without
+        // adding extra cache writes beyond the 4-breakpoint limit.
+        let mut extended = body.clone();
+        extend(&mut extended, "answer 2".into(), "predict".into());
+        assert_eq!(extended["messages"].as_array().unwrap().len(), 5);
+        assert_eq!(extended["messages"][3]["content"], "answer 2");
+        assert_eq!(extended["messages"][4]["content"], "predict");
+
+        // Stripping removes all cache_control markers and flattens system back to string.
+        assert!(strip_cache_breakpoints(&mut body));
+        assert_eq!(body["system"], "You are helpful.");
+        assert!(body["tools"][1].get("cache_control").is_none());
+        assert!(
+            body["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert!(
+            body["messages"][2]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert!(!strip_cache_breakpoints(&mut body));
     }
 }

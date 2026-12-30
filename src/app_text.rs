@@ -834,6 +834,38 @@ impl Language {
         }
     }
 
+    pub fn message_cache_hit(self, pct: u64) -> String {
+        phrase!(self, "message.cache_hit", "{pct}% cached", pct)
+    }
+
+    pub fn message_cache_tooltip(
+        self,
+        cached: u64,
+        uncached: u64,
+        prompt: u64,
+        cache_write: Option<u64>,
+    ) -> String {
+        match cache_write.filter(|&w| w > 0) {
+            Some(write) => phrase!(
+                self,
+                "message.cache_tooltip_write",
+                "Prompt cache: {cached} cached · {uncached} uncached · {write} write ({prompt} input)",
+                cached,
+                uncached,
+                write,
+                prompt
+            ),
+            None => phrase!(
+                self,
+                "message.cache_tooltip",
+                "Prompt cache: {cached} cached · {uncached} uncached ({prompt} input)",
+                cached,
+                uncached,
+                prompt
+            ),
+        }
+    }
+
     pub fn worked_for(self, duration: &str) -> String {
         phrase!(self, "work.duration", "Worked for {duration}", duration)
     }

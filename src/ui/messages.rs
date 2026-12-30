@@ -2218,6 +2218,10 @@ impl UtterApp {
                                     term!(text, "message.token_rate", "tok/s")
                                 ));
                             }
+                            let turn_cache_badge = msg
+                                .usage
+                                .as_ref()
+                                .and_then(|u| format_turn_cache_badge(u, text));
                             let ck = copy_key.clone();
                             let copy_msg_id = msg.id.clone();
                             let fork_asst_chat_id = chat_id.to_owned();
@@ -2392,6 +2396,24 @@ impl UtterApp {
                                                 .text_color(theme.muted)
                                                 .opacity(row_hp)
                                                 .child(meta_parts.join(" · ")),
+                                        )
+                                    })
+                                    .when_some(turn_cache_badge, |el, (label, tooltip)| {
+                                        let prefix = if meta_parts.is_empty() { "" } else { "· " };
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "msg-cache-{}",
+                                                    msg.id
+                                                )))
+                                                .relative()
+                                                .flex_none()
+                                                .font_family(FONT_MONO)
+                                                .text_size(typography::CAPTION)
+                                                .text_color(theme.muted)
+                                                .opacity(row_hp)
+                                                .hint_text(tooltip, cx)
+                                                .child(format!("{prefix}{label}")),
                                         )
                                     }),
                             );
@@ -3216,4 +3238,59 @@ pub(crate) fn render_styled_diff_lines(
         .gap_0()
         .children(lines)
         .into_any_element()
+}
+
+fn format_turn_cache_badge(
+    usage: &crate::models::Usage,
+    lang: crate::app_text::Language,
+) -> Option<(String, String)> {
+    let prompt = usage.prompt_tokens.filter(|&p| p > 0)?;
+    let cached = usage.cached_tokens?.min(prompt);
+    if cached == 0 && prompt < 1_024 {
+        return None;
+    }
+    let uncached = prompt.saturating_sub(cached);
+    let pct = ((cached as f64 / prompt as f64) * 100.0).round() as u64;
+    let label = lang.message_cache_hit(pct);
+    let tooltip = lang.message_cache_tooltip(cached, uncached, prompt, usage.cache_write_tokens);
+    Some((label, tooltip))
+}
+
+#[cfg(test)]
+mod cache_badge_tests {
+    use super::format_turn_cache_badge;
+    use crate::app_text::Language;
+    use crate::models::Usage;
+
+    #[core::prelude::v1::test]
+    fn turn_cache_badge_formats_hit_rate_and_skips_tiny_zero_hit_prompts() {
+        let tiny_miss = Usage {
+            prompt_tokens: Some(400),
+            cached_tokens: Some(0),
+            ..Default::default()
+        };
+        assert!(format_turn_cache_badge(&tiny_miss, Language::English).is_none());
+
+        let large_miss = Usage {
+            prompt_tokens: Some(4_000),
+            cached_tokens: Some(0),
+            ..Default::default()
+        };
+        let (label, tip) = format_turn_cache_badge(&large_miss, Language::English).unwrap();
+        assert_eq!(label, "0% cached");
+        assert!(tip.contains("0 cached"));
+        assert!(tip.contains("4000 uncached"));
+
+        let warm_hit = Usage {
+            prompt_tokens: Some(10_000),
+            cached_tokens: Some(8_800),
+            cache_write_tokens: Some(500),
+            ..Default::default()
+        };
+        let (label, tip) = format_turn_cache_badge(&warm_hit, Language::English).unwrap();
+        assert_eq!(label, "88% cached");
+        assert!(tip.contains("8800 cached"));
+        assert!(tip.contains("1200 uncached"));
+        assert!(tip.contains("500 write"));
+    }
 }

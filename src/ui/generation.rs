@@ -49,6 +49,9 @@ pub(super) struct Generation {
     pub assistant_id: Option<String>,
     pub replace_id: Option<String>,
     pub in_tools: bool,
+    /// Same-turn Codex sticky-routing token (`x-codex-turn-state`) preserved
+    /// across tool rounds within one user turn.
+    pub codex_turn_state: Option<String>,
 }
 
 impl Generation {
@@ -69,6 +72,7 @@ impl Generation {
             assistant_id,
             replace_id: None,
             in_tools: false,
+            codex_turn_state: None,
         }
     }
 
@@ -126,6 +130,7 @@ impl UtterApp {
             && run.assistant_id.is_some()
         {
             run.work_started = previous.work_started.or(Some(previous.started));
+            run.codex_turn_state = previous.codex_turn_state.clone();
         }
         let token = run.cancel.clone();
         if let Some(prev) = self.generations.insert(id.into(), run) {

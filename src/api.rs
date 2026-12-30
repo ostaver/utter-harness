@@ -1,18 +1,20 @@
 use crate::app_text::Notice;
 use crate::book::{BOOK_SCOUT_SYSTEM_PROMPT, BookScoutResult, parse_book_scout_response};
 use crate::compaction::{
-    COMPACTION_SYSTEM_PROMPT, MAX_COMPACT_INPUT_CHARS, ModelMessage,
+    COMPACTION_SYSTEM_PROMPT, MAX_COMPACT_INPUT_CHARS, ModelMessage, ReasoningItems,
     format_transcript_for_compaction, strip_inline_thinking,
 };
 use crate::model_filter::{
     EffortTier, effective_temperature, is_subq_savant_model, is_unsupported_effort_value,
     is_unsupported_reasoning_param, is_unsupported_temperature_param,
     is_unsupported_web_search_tool_param, mark_model_allowed_efforts,
-    mark_model_effort_unsupported, mark_model_without_native_web_search,
+    mark_model_effort_unsupported, mark_model_without_anthropic_prompt_cache,
+    mark_model_without_encrypted_reasoning, mark_model_without_native_web_search,
     mark_model_without_prompt_cache_key, mark_model_without_reasoning,
     mark_model_without_stream_options, mark_model_without_temperature,
-    parse_supported_efforts_from_error, resolve_effort_for_model, supports_native_web_search,
-    supports_prompt_cache_key, supports_stream_options, supports_temperature,
+    parse_supported_efforts_from_error, resolve_effort_for_model, supports_encrypted_reasoning,
+    supports_native_web_search, supports_prompt_cache_key, supports_stream_options,
+    supports_temperature,
 };
 use crate::models::{CompletionTokensDetails, ProviderModel, Role, ToolCallData, Usage};
 use crate::provider::ApiProtocol;
@@ -39,7 +41,12 @@ mod gemini;
 mod prediction;
 #[path = "providers/protocols/responses.rs"]
 mod responses;
+mod responses_ws;
 pub(crate) use prediction::{PredictionPrefix, PredictionResult, run_ephemeral_turn};
+
+pub(crate) fn invalidate_responses_ws_session(session_key: &str) {
+    responses_ws::invalidate_session(session_key);
+}
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -49,6 +56,8 @@ pub enum StreamEvent {
     Usage(Usage),
     Quota(Box<crate::usage::ProviderQuotaSnapshot>),
     ToolCall(ToolCallData),
+    ReasoningItems(ReasoningItems),
+    CodexTurnState(String),
     AuthRefreshed(Box<ChatGptAuth>),
     Error(Notice),
     Incomplete(Notice),
@@ -133,6 +142,12 @@ pub struct ChatRequestParams {
     pub tool_choice: Option<String>,
     pub protocol: ApiProtocol,
     pub chatgpt_auth: Option<ChatGptAuth>,
+    /// Conversation-scoped prompt-cache & sticky-routing key (independent of
+    /// whether Predictive Typing is enabled).
+    pub cache_key: Option<String>,
+    /// Same-turn Codex sticky-routing token (`x-codex-turn-state`) captured
+    /// from an earlier round in this turn.
+    pub codex_turn_state: Option<String>,
 }
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
@@ -577,6 +592,52 @@ pub fn build_api_messages(system_prompt: &str, messages: &[ModelMessage]) -> Val
     Value::Array(api_messages)
 }
 
+fn is_replayable_reasoning_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("reasoning")
+        && item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn sanitize_replayable_reasoning_item(item: &Value) -> Option<Value> {
+    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    let encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), json!("reasoning"));
+    if let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("id".into(), json!(id));
+    }
+    let summary = item
+        .get("summary")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    obj.insert("summary".into(), Value::Array(summary));
+    obj.insert("encrypted_content".into(), json!(encrypted));
+    Some(Value::Object(obj))
+}
+
+fn strip_reasoning_input_items(payload: &mut Value) -> bool {
+    let Some(input) = payload.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = input.len();
+    input.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+    input.len() < before
+}
+
 pub fn build_responses_input(messages: &[ModelMessage]) -> Value {
     let mut input: Vec<Value> = Vec::with_capacity(messages.len());
     for m in messages {
@@ -624,7 +685,17 @@ pub fn build_responses_input(messages: &[ModelMessage]) -> Value {
             }
             Role::Assistant => {
                 let has_calls = m.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
-                if !m.content.is_empty() || !has_calls {
+                let has_message = !m.content.is_empty() || !has_calls;
+                if (has_message || has_calls)
+                    && let Some(items) = m.responses_reasoning.as_ref()
+                {
+                    for item in &items.0 {
+                        if is_replayable_reasoning_item(item) {
+                            input.push(item.clone());
+                        }
+                    }
+                }
+                if has_message {
                     input.push(json!({
                         "type": "message",
                         "role": "assistant",
@@ -828,7 +899,12 @@ struct Completion<'a> {
     gemini: gemini::State,
     web_citations: Vec<(String, String)>,
     streamed_text: String,
+    responses_reasoning_items: Vec<Value>,
+    responses_reasoning_bytes: usize,
 }
+
+const MAX_REPLAY_REASONING_ITEMS: usize = 16;
+const MAX_REPLAY_REASONING_BYTES: usize = 2 * 1024 * 1024;
 
 fn local_web_search_responses_tool() -> Option<Value> {
     let schemas = crate::harness::shared_default_registry()
@@ -893,6 +969,34 @@ fn collect_url_citations(annotations: &[Value], out: &mut Vec<(String, String)>)
 }
 
 impl Completion<'_> {
+    fn record_responses_reasoning_item(&mut self, item: &Value) {
+        if self.drop_reasoning || self.responses_reasoning_items.len() >= MAX_REPLAY_REASONING_ITEMS
+        {
+            return;
+        }
+        let Some(clean) = sanitize_replayable_reasoning_item(item) else {
+            return;
+        };
+        let new_id = clean.get("id").and_then(Value::as_str);
+        if self.responses_reasoning_items.iter().any(|existing| {
+            new_id.is_some() && existing.get("id").and_then(Value::as_str) == new_id
+                || existing == &clean
+        }) {
+            return;
+        }
+        let approx_bytes = clean
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        if self.responses_reasoning_bytes.saturating_add(approx_bytes) > MAX_REPLAY_REASONING_BYTES
+        {
+            return;
+        }
+        self.responses_reasoning_bytes =
+            self.responses_reasoning_bytes.saturating_add(approx_bytes);
+        self.responses_reasoning_items.push(clean);
+    }
+
     fn record_streamed_text(&mut self, chunk: &str) {
         if self.streamed_text.len() < 128 * 1024 {
             let take = (128 * 1024 - self.streamed_text.len()).min(chunk.len());
@@ -989,6 +1093,9 @@ impl Completion<'_> {
                                     }
                                 }
                             }
+                        }
+                        Some("reasoning") => {
+                            self.record_responses_reasoning_item(item);
                         }
                         Some("function_call") => {
                             let key = item
@@ -1125,6 +1232,9 @@ impl Completion<'_> {
                                 }
                             }
                         }
+                        Some("reasoning") if kind == "response.output_item.done" => {
+                            self.record_responses_reasoning_item(item);
+                        }
                         Some("function_call") => {
                             let key = item
                                 .get("id")
@@ -1209,6 +1319,13 @@ impl Completion<'_> {
                     {
                         self.last_model = Some(model.to_string());
                         let _ = tx.send(StreamEvent::Model(model.into())).await;
+                    }
+                    if let Some(output) = resp_obj.get("output").and_then(Value::as_array) {
+                        for item in output {
+                            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                                self.record_responses_reasoning_item(item);
+                            }
+                        }
                     }
                     if let Some(usage) = resp_obj.get("usage").and_then(parse_responses_usage) {
                         self.output.emit(StreamEvent::Usage(usage)).await;
@@ -1542,7 +1659,17 @@ impl Completion<'_> {
             ApiProtocol::OpenAiResponses => responses::request(&mut params),
         };
         drop(params.messages);
-        let cache_key = snapshot.as_ref().map(|(key, _)| key.as_str());
+        let cache_key = params
+            .cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| snapshot.as_ref().map(|(key, _)| key.as_str()));
+        let turn_state = params
+            .codex_turn_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if matches!(
             params.protocol,
             ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
@@ -1554,6 +1681,101 @@ impl Completion<'_> {
 
         let mut transient_retries = 0u8;
         let mut auth_retried = false;
+        let mut stripped_replay_reasoning = false;
+        let routing = (cache_key.is_some() || turn_state.is_some()).then_some(RequestRouting {
+            cache_key,
+            session_id: cache_key,
+            turn_state,
+        });
+        let quota_label = crate::providers::registry::for_route(&params.base_url, params.protocol)
+            .or_else(|| crate::providers::registry::resolve(&params.base_url))
+            .map(|p| p.label.to_string())
+            .unwrap_or_else(|| {
+                if params.protocol == ApiProtocol::OpenAiResponses {
+                    "OpenAI Codex".to_string()
+                } else {
+                    reqwest::Url::parse(&params.base_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| "Provider".to_string())
+                }
+            });
+        let http_url = responses_ws::responses_http_fallback_url(&url);
+
+        if params.protocol == ApiProtocol::OpenAiResponses
+            && cache_key.is_some()
+            && let Some(ws_url) = responses_ws::responses_ws_url(&url)
+            && responses_ws::supports_responses_ws(&ws_url)
+        {
+            loop {
+                match responses_ws::stream_over_ws(
+                    self,
+                    &ws_url,
+                    &params.base_url,
+                    &params.api_key,
+                    &params.model,
+                    &payload,
+                    routing,
+                    Duration::from_millis(params.timeout_ms),
+                    &quota_label,
+                )
+                .await
+                {
+                    responses_ws::WsAttempt::Completed(ws_turn_state) => {
+                        if !tools_offered && !self.tools.is_empty() {
+                            self.tools.clear();
+                            return Ok(());
+                        }
+                        let effective_turn_state = ws_turn_state.or(params.codex_turn_state);
+                        if let Some((cache_key, sender)) = snapshot {
+                            let _ = sender.send(PredictionPrefix {
+                                url: http_url,
+                                base_url: responses_ws::responses_http_fallback_url(
+                                    &params.base_url,
+                                ),
+                                api_key: params.api_key,
+                                payload,
+                                cache_key,
+                                turn_state: effective_turn_state,
+                                parent_reasoning: self.responses_reasoning_items.clone(),
+                                protocol: params.protocol,
+                            });
+                        }
+                        return Ok(());
+                    }
+                    responses_ws::WsAttempt::AuthUnauthorized
+                        if !auth_retried
+                            && params
+                                .chatgpt_auth
+                                .as_ref()
+                                .is_some_and(ChatGptAuth::can_refresh) =>
+                    {
+                        auth_retried = true;
+                        let auth = params.chatgpt_auth.as_ref().unwrap();
+                        if let Ok(refreshed) = refresh_tokens_with_reason(
+                            client,
+                            &OAuthEndpoints::default(),
+                            auth,
+                            "unauthorized_recovery",
+                        )
+                        .await
+                        {
+                            params.api_key = refreshed.access_token.clone();
+                            params.chatgpt_auth = Some(refreshed.clone());
+                            self.output
+                                .emit(StreamEvent::AuthRefreshed(Box::new(refreshed)))
+                                .await;
+                            continue;
+                        }
+                        break;
+                    }
+                    responses_ws::WsAttempt::AuthUnauthorized
+                    | responses_ws::WsAttempt::FallbackToHttp => break,
+                    responses_ws::WsAttempt::Fatal(err) => return Err(err),
+                }
+            }
+        }
+        let url = http_url;
         let resp = loop {
             let resp = post_for(
                 client,
@@ -1562,23 +1784,9 @@ impl Completion<'_> {
                 &params.api_key,
                 Some(&params.model),
                 &payload,
-                cache_key.map(|key| (key, key)),
+                routing,
             )
             .await?;
-            let quota_label =
-                crate::providers::registry::for_route(&params.base_url, params.protocol)
-                    .or_else(|| crate::providers::registry::resolve(&params.base_url))
-                    .map(|p| p.label.to_string())
-                    .unwrap_or_else(|| {
-                        if params.protocol == ApiProtocol::OpenAiResponses {
-                            "OpenAI Codex".to_string()
-                        } else {
-                            reqwest::Url::parse(&params.base_url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_owned))
-                                .unwrap_or_else(|| "Provider".to_string())
-                        }
-                    });
             if let Some(quota) = crate::usage::parse_rate_limit_headers(
                 resp.headers(),
                 &quota_label,
@@ -1639,12 +1847,51 @@ impl Completion<'_> {
                 payload.as_object_mut().unwrap().remove("prompt_cache_key");
                 continue;
             }
+            if params.protocol == ApiProtocol::OpenAiResponses
+                && matches!(status, 400 | 422)
+                && payload.get("include").is_some()
+                && {
+                    let lower = raw_detail.to_ascii_lowercase();
+                    lower.contains("encrypted_content") || lower.contains("include")
+                }
+            {
+                mark_model_without_encrypted_reasoning(&params.base_url, &params.model);
+                payload.as_object_mut().unwrap().remove("include");
+                continue;
+            }
+            if params.protocol == ApiProtocol::OpenAiResponses
+                && matches!(status, 400 | 422)
+                && !stripped_replay_reasoning
+                && {
+                    let lower = raw_detail.to_ascii_lowercase();
+                    lower.contains("reasoning")
+                        || lower.contains("encrypted_content")
+                        || lower.contains("rs_")
+                }
+                && strip_reasoning_input_items(&mut payload)
+            {
+                stripped_replay_reasoning = true;
+                continue;
+            }
             if matches!(status, 400 | 422)
                 && payload.get("stream_options").is_some()
                 && (raw_detail.contains("stream_options") || raw_detail.contains("include_usage"))
             {
                 mark_model_without_stream_options(&params.base_url, &params.model);
                 payload.as_object_mut().unwrap().remove("stream_options");
+                continue;
+            }
+            if params.protocol == ApiProtocol::Anthropic
+                && matches!(status, 400 | 422)
+                && {
+                    let lower = raw_detail.to_ascii_lowercase();
+                    lower.contains("cache_control")
+                        || (lower.contains("system")
+                            && (lower.contains("string") || lower.contains("array")))
+                }
+                && anthropic::strip_cache_breakpoints(&mut payload)
+            {
+                mark_model_without_anthropic_prompt_cache(&params.base_url, &params.model);
                 continue;
             }
             if matches!(status, 400 | 422)
@@ -1768,6 +2015,9 @@ impl Completion<'_> {
                 }
                 mark_model_without_reasoning(&params.base_url, &params.model);
                 set_payload_effort(&mut payload, params.protocol, None);
+                if params.protocol == ApiProtocol::OpenAiResponses {
+                    payload.as_object_mut().unwrap().remove("include");
+                }
                 continue;
             }
             if (payload.get("reasoning_effort").is_some() || payload.get("reasoning").is_some())
@@ -1777,6 +2027,9 @@ impl Completion<'_> {
                 let obj = payload.as_object_mut().unwrap();
                 obj.remove("reasoning_effort");
                 obj.remove("reasoning");
+                if params.protocol == ApiProtocol::OpenAiResponses {
+                    obj.remove("include");
+                }
                 continue;
             }
             let cleaned_detail = parsed_err
@@ -1799,7 +2052,7 @@ impl Completion<'_> {
                     &params.api_key,
                     Some(&params.model),
                     &payload,
-                    cache_key.map(|key| (key, key)),
+                    routing,
                 )
                 .await
                 {
@@ -1819,19 +2072,25 @@ impl Completion<'_> {
                 detail: diagnostic_prefix(&cleaned_detail, MAX_PROVIDER_DETAIL_CHARS).into(),
             }));
         };
+        let response_turn_state = if params.protocol == ApiProtocol::OpenAiResponses {
+            resp.headers()
+                .get("x-codex-turn-state")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 2048)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(ref ts) = response_turn_state {
+            self.output
+                .emit(StreamEvent::CodexTurnState(ts.clone()))
+                .await;
+        }
+        let effective_turn_state = response_turn_state.or(params.codex_turn_state);
         let protocol = params.protocol;
-        let prefix = snapshot.map(move |(cache_key, sender)| {
-            (
-                sender,
-                PredictionPrefix {
-                    url,
-                    api_key: params.api_key,
-                    payload,
-                    cache_key,
-                    protocol,
-                },
-            )
-        });
+        let base_url = params.base_url;
+        let api_key = params.api_key;
         self.read_response(resp).await?;
         // A settings change during streaming cannot authorize an unsolicited
         // batch. Keep any text, but neither dispatch calls nor predict from it.
@@ -1839,8 +2098,17 @@ impl Completion<'_> {
             self.tools.clear();
             return Ok(());
         }
-        if let Some((sender, prefix)) = prefix {
-            let _ = sender.send(prefix);
+        if let Some((cache_key, sender)) = snapshot {
+            let _ = sender.send(PredictionPrefix {
+                url,
+                base_url,
+                api_key,
+                payload,
+                cache_key,
+                turn_state: effective_turn_state,
+                parent_reasoning: self.responses_reasoning_items.clone(),
+                protocol,
+            });
         }
         Ok(())
     }
@@ -1902,6 +2170,13 @@ impl Completion<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RequestRouting<'a> {
+    pub cache_key: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub turn_state: Option<&'a str>,
+}
+
 async fn post_for(
     client: &reqwest::Client,
     url: &str,
@@ -1909,7 +2184,7 @@ async fn post_for(
     api_key: &str,
     model: Option<&str>,
     payload: &Value,
-    routing: Option<(&str, &str)>,
+    routing: Option<RequestRouting<'_>>,
 ) -> Result<reqwest::Response, StreamEvent> {
     let body = serde_json::to_vec(payload)
         .map_err(|_| StreamEvent::Error(Notice::ProviderRequestFailed))?;
@@ -1925,14 +2200,33 @@ async fn post_for(
         let base_url = url.strip_suffix("/responses").unwrap_or(url);
         req = apply_codex_headers(req, base_url, api_key, Some(model));
     }
-    if let Some((key, session)) = routing {
-        if matches!(
-            protocol,
-            ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
-        ) {
-            req = req
-                .header("X-Prompt-Cache-Key", key)
-                .header("X-Session-Id", session);
+    if let Some(routing) = routing {
+        if let Some(key) = routing.cache_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let session = routing
+                .session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key);
+            if matches!(
+                protocol,
+                ApiProtocol::ChatCompletions | ApiProtocol::OpenAiResponses
+            ) {
+                req = req
+                    .header("X-Prompt-Cache-Key", key)
+                    .header("X-Session-Id", session);
+            }
+            if protocol == ApiProtocol::OpenAiResponses {
+                // Codex and OpenAI Responses backends route prompt-cache affinity by
+                // `session_id` and `conversation_id`. Using `key` keeps normal turns,
+                // tool rounds, and stateless (`store: false`) side predictions pinned
+                // to the same warm KV-cache replica.
+                req = req.header("session_id", key).header("conversation_id", key);
+            }
+        }
+        if protocol == ApiProtocol::OpenAiResponses
+            && let Some(ts) = routing.turn_state.map(str::trim).filter(|s| !s.is_empty())
+        {
+            req = req.header("x-codex-turn-state", ts);
         }
         // Re-poll cancellation after serializing a potentially large prefix
         // and before initiating a billed request.
@@ -1952,12 +2246,15 @@ async fn post_for(
 
 pub(crate) async fn stream_parent(
     client: reqwest::Client,
-    params: ChatRequestParams,
+    mut params: ChatRequestParams,
     cancel: Arc<AtomicBool>,
     tx: Sender<StreamEvent>,
     cache_key: String,
     snapshot: oneshot::Sender<PredictionPrefix>,
 ) {
+    if params.cache_key.is_none() {
+        params.cache_key = Some(cache_key.clone());
+    }
     stream(client, params, cancel, tx, Some((cache_key, snapshot))).await;
 }
 
@@ -1991,6 +2288,8 @@ async fn stream(
         gemini: Default::default(),
         web_citations: Vec::new(),
         streamed_text: String::new(),
+        responses_reasoning_items: Vec::new(),
+        responses_reasoning_bytes: 0,
     };
     let result = tokio::select! {
         biased;
@@ -2003,14 +2302,21 @@ async fn stream(
             Some(Err(error)) => {
                 let _ = tx.send(error).await;
             }
-            Some(Ok(())) if !completion.tools.is_empty() => {
-                // Commit the validated batch only after all data and trailers
-                // have been accepted, outside the network deadline.
-                for call in flush_tool_calls(&mut completion.tools) {
-                    if cancel.load(Ordering::Relaxed)
-                        || tx.send(StreamEvent::ToolCall(call)).await.is_err()
-                    {
-                        break;
+            Some(Ok(())) => {
+                if !completion.responses_reasoning_items.is_empty() {
+                    let items =
+                        ReasoningItems(std::mem::take(&mut completion.responses_reasoning_items));
+                    let _ = tx.send(StreamEvent::ReasoningItems(items)).await;
+                }
+                if !completion.tools.is_empty() {
+                    // Commit the validated batch only after all data and trailers
+                    // have been accepted, outside the network deadline.
+                    for call in flush_tool_calls(&mut completion.tools) {
+                        if cancel.load(Ordering::Relaxed)
+                            || tx.send(StreamEvent::ToolCall(call)).await.is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -2114,6 +2420,8 @@ async fn collect_responses_oneshot(
         gemini: Default::default(),
         web_citations: Vec::new(),
         streamed_text: String::new(),
+        responses_reasoning_items: Vec::new(),
+        responses_reasoning_bytes: 0,
     };
     completion
         .read_response(resp)
@@ -2159,6 +2467,19 @@ async fn collect_protocol_oneshot(
             }
             let status = resp.status().as_u16();
             let detail = error_detail(resp).await;
+            if protocol == ApiProtocol::Anthropic
+                && matches!(status, 400 | 422)
+                && {
+                    let lower = detail.to_ascii_lowercase();
+                    lower.contains("cache_control")
+                        || (lower.contains("system")
+                            && (lower.contains("string") || lower.contains("array")))
+                }
+                && anthropic::strip_cache_breakpoints(&mut payload)
+            {
+                mark_model_without_anthropic_prompt_cache(&base_url, &model);
+                continue;
+            }
             if matches!(status, 400 | 422)
                 && payload.get("thinking").is_some()
                 && detail.to_ascii_lowercase().contains("thinking")
@@ -2255,6 +2576,8 @@ async fn collect_protocol_oneshot(
             gemini: Default::default(),
             web_citations: Vec::new(),
             streamed_text: String::new(),
+            responses_reasoning_items: Vec::new(),
+            responses_reasoning_bytes: 0,
         };
         completion
             .read_response(resp)
@@ -2287,6 +2610,7 @@ fn oneshot_params(
             images: Vec::new(),
             tool_calls: None,
             tool_call_id: None,
+            responses_reasoning: None,
         }],
         system_prompt: instructions.to_string(),
         temperature: 0.2,
@@ -2297,9 +2621,130 @@ fn oneshot_params(
         tool_choice: None,
         protocol,
         chatgpt_auth: None,
+        cache_key: None,
+        codex_turn_state: None,
     }
 }
 
+static NO_RESPONSES_COMPACT_ENDPOINTS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+fn supports_native_responses_compact(base_url: &str) -> bool {
+    let key = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    !NO_RESPONSES_COMPACT_ENDPOINTS
+        .lock()
+        .is_ok_and(|set| set.contains(&key))
+}
+
+fn mark_endpoint_without_responses_compact(base_url: &str) {
+    let key = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if let Ok(mut set) = NO_RESPONSES_COMPACT_ENDPOINTS.lock() {
+        set.insert(key);
+    }
+}
+
+fn extract_native_compact_summary(val: &Value) -> Option<String> {
+    if let Some(text) = val
+        .get("output_text")
+        .or_else(|| val.get("summary"))
+        .and_then(Value::as_str)
+    {
+        let clean = strip_inline_thinking(text);
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    let items = val.get("output").and_then(Value::as_array)?;
+    let mut parts: Vec<String> = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        if let Some(text) = item.get("content").and_then(Value::as_str) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        } else if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let joined = strip_inline_thinking(&parts.join("\n\n"));
+    (!joined.is_empty()).then_some(joined)
+}
+
+async fn try_native_responses_compact(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[ModelMessage],
+    cache_key: Option<&str>,
+) -> Option<(String, Option<Usage>)> {
+    if !supports_native_responses_compact(base_url) {
+        return None;
+    }
+    let url = format!("{}/responses/compact", base_url.trim_end_matches('/'));
+    let fitted = crate::compaction::fit_messages_for_compaction(messages, MAX_COMPACT_INPUT_CHARS);
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".into(), json!(model));
+    obj.insert("instructions".into(), json!(COMPACTION_SYSTEM_PROMPT));
+    obj.insert("input".into(), build_responses_input(&fitted));
+    if let Some(key) = cache_key.map(str::trim).filter(|s| !s.is_empty())
+        && supports_prompt_cache_key(base_url, model)
+    {
+        obj.insert("prompt_cache_key".into(), json!(key));
+    }
+    let body = Value::Object(obj);
+    let routing = cache_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| RequestRouting {
+            cache_key: Some(k),
+            session_id: Some(k),
+            turn_state: None,
+        });
+    let resp = tokio::time::timeout(
+        Duration::from_secs(60),
+        post_for(
+            client,
+            &url,
+            ApiProtocol::OpenAiResponses,
+            api_key,
+            Some(model),
+            &body,
+            routing,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let status = resp.status().as_u16();
+    if matches!(status, 404 | 405 | 501) {
+        mark_endpoint_without_responses_compact(base_url);
+        return None;
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = read_body_capped(resp).await.ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let summary = extract_native_compact_summary(&val)?;
+    let usage = val
+        .get("usage")
+        .and_then(|u| parse_responses_usage(u).or_else(|| parse_usage(u)));
+    Some((summary, usage))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_compaction(
     client: &reqwest::Client,
     base_url: &str,
@@ -2309,8 +2754,34 @@ pub async fn run_compaction(
     focus: Option<&str>,
     protocol: ApiProtocol,
 ) -> Result<(String, Option<Usage>)> {
+    run_compaction_with_cache(
+        client, base_url, api_key, model, messages, focus, protocol, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_compaction_with_cache(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[ModelMessage],
+    focus: Option<&str>,
+    protocol: ApiProtocol,
+    cache_key: Option<&str>,
+) -> Result<(String, Option<Usage>)> {
     if api_key.trim().is_empty() {
         bail!("Provider API key is not configured.");
+    }
+    let has_focus = focus.map(str::trim).is_some_and(|s| !s.is_empty());
+    if protocol == ApiProtocol::OpenAiResponses
+        && !has_focus
+        && let Some((summary, usage)) =
+            try_native_responses_compact(client, base_url, api_key, model, messages, cache_key)
+                .await
+    {
+        return Ok((summary, usage));
     }
     let transcript = format_transcript_for_compaction(messages, focus, MAX_COMPACT_INPUT_CHARS);
     if matches!(
@@ -2791,6 +3262,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Be concise.".into(),
             temperature: 0.7,
@@ -2808,6 +3280,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2924,6 +3398,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -2934,6 +3409,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let task = tokio::spawn(stream_chat(
@@ -2978,6 +3455,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -2988,6 +3466,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let task = tokio::spawn(stream_chat(
@@ -3061,6 +3541,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_call_id: None,
                 tool_calls: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -3071,6 +3552,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::OpenAiResponses,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -3191,6 +3674,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Be helpful".into(),
             temperature: 0.7,
@@ -3204,6 +3688,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
@@ -3309,6 +3795,7 @@ mod responses_api_tests {
                         images: Vec::new(),
                         tool_calls: None,
                         tool_call_id: None,
+                        responses_reasoning: None,
                     }],
                     None,
                     ApiProtocol::Anthropic,
@@ -3390,6 +3877,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Research".into(),
             temperature: 0.7,
@@ -3411,6 +3899,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
@@ -3498,6 +3988,7 @@ mod responses_api_tests {
                         images: Vec::new(),
                         tool_calls: None,
                         tool_call_id: None,
+                        responses_reasoning: None,
                     }],
                     None,
                     ApiProtocol::Gemini,
@@ -3590,6 +4081,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -3604,6 +4096,7 @@ mod responses_api_tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -3611,6 +4104,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("toolu_1".into()),
+                    responses_reasoning: None,
                 },
             ],
             system_prompt: "Helpful".into(),
@@ -3624,6 +4118,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let (prefix_tx, prefix_rx) = oneshot::channel();
@@ -3716,6 +4212,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -3726,6 +4223,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx_r, mut rx_r) = tokio::sync::mpsc::channel(16);
         let task_r = tokio::spawn(stream_chat(
@@ -3839,6 +4338,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: "Agent".into(),
             temperature: 0.5,
@@ -3856,6 +4356,8 @@ mod responses_api_tests {
             tool_choice: Some("auto".into()),
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
         let t1 = tokio::spawn(stream_chat(
@@ -3931,6 +4433,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Assistant,
@@ -3945,6 +4448,7 @@ mod responses_api_tests {
                         },
                     }]),
                     tool_call_id: None,
+                    responses_reasoning: None,
                 },
                 ModelMessage {
                     role: Role::Tool,
@@ -3952,6 +4456,7 @@ mod responses_api_tests {
                     images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some(call.id.clone()),
+                    responses_reasoning: None,
                 },
             ],
             system_prompt: "Agent".into(),
@@ -3963,6 +4468,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
         let (prefix_tx, prefix_rx) = oneshot::channel();
@@ -4040,6 +4547,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.5,
@@ -4050,6 +4558,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx_e, mut rx_e) = tokio::sync::mpsc::channel(8);
         let te = tokio::spawn(stream_chat(
@@ -4132,6 +4642,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -4142,6 +4653,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Gemini,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
         let t1 = tokio::spawn(stream_chat(
@@ -4234,6 +4747,7 @@ mod responses_api_tests {
                 images: Vec::new(),
                 tool_calls: None,
                 tool_call_id: None,
+                responses_reasoning: None,
             }],
             system_prompt: String::new(),
             temperature: 0.7,
@@ -4244,6 +4758,8 @@ mod responses_api_tests {
             tool_choice: None,
             protocol: ApiProtocol::Anthropic,
             chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
         };
         let (tx3, mut rx3) = tokio::sync::mpsc::channel(16);
         let t3 = tokio::spawn(stream_chat(
@@ -4306,5 +4822,835 @@ mod responses_api_tests {
         drop(s4);
         while rx4.recv().await.is_some() {}
         t4.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn responses_api_sends_codex_affinity_without_predictions_and_replays_encrypted_reasoning()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        // Round 1: `stream_chat` (no Predictive Typing snapshot) still sends
+        // `prompt_cache_key`, `session_id`, `conversation_id`, and `include`.
+        let params1 = ChatRequestParams {
+            api_key: "oauth-tok".into(),
+            base_url: base_url.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "Inspect Cargo.toml".into(),
+                images: Vec::new(),
+                tool_call_id: None,
+                tool_calls: None,
+                responses_reasoning: None,
+            }],
+            system_prompt: "Stable system prefix".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            })]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some("chat-99".into()),
+            codex_turn_state: None,
+        };
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(32);
+        let t1 = tokio::spawn(stream_chat(
+            client.clone(),
+            params1,
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        ));
+
+        let (mut s1, h1, b1) = read_http_request(&listener).await;
+        let h1_lower = h1.to_ascii_lowercase();
+        assert!(h1_lower.contains("session_id: chat-99\r\n"), "{h1_lower}");
+        assert!(
+            h1_lower.contains("conversation_id: chat-99\r\n"),
+            "{h1_lower}"
+        );
+        assert!(
+            h1_lower.contains("x-prompt-cache-key: chat-99\r\n"),
+            "{h1_lower}"
+        );
+        assert_eq!(b1["prompt_cache_key"], "chat-99");
+        assert_eq!(b1["include"], json!(["reasoning.encrypted_content"]));
+
+        // Return reasoning item in both `output_item.done` and `response.completed` to verify dedup.
+        let sse1 = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: ts_round_1\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_abc\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Check file\"}],\"encrypted_content\":\"SECRET_ENCRYPTED_BLOB\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_abc\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Check file\"}],\"encrypted_content\":\"SECRET_ENCRYPTED_BLOB\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120}}}\n\n"
+        );
+        s1.write_all(sse1.as_bytes()).await.unwrap();
+        drop(s1);
+
+        let mut captured_turn_state = None;
+        let mut captured_reasoning = None;
+        let mut captured_calls = Vec::new();
+        while let Some(ev) = rx1.recv().await {
+            match ev {
+                StreamEvent::CodexTurnState(ts) => captured_turn_state = Some(ts),
+                StreamEvent::ReasoningItems(items) => captured_reasoning = Some(items),
+                StreamEvent::ToolCall(c) => captured_calls.push(c),
+                StreamEvent::Error(e) | StreamEvent::Incomplete(e) => {
+                    panic!("unexpected error: {e:?}")
+                }
+                _ => {}
+            }
+        }
+        t1.await.unwrap();
+
+        assert_eq!(captured_turn_state.as_deref(), Some("ts_round_1"));
+        let reasoning_items = captured_reasoning.expect("encrypted reasoning items");
+        assert_eq!(reasoning_items.0.len(), 1);
+        let debug_str = format!("{reasoning_items:?}");
+        assert!(
+            !debug_str.contains("SECRET_ENCRYPTED_BLOB"),
+            "Debug must redact encrypted reasoning: {debug_str}"
+        );
+        assert_eq!(captured_calls.len(), 1);
+
+        // Round 2: replays encrypted reasoning before function_call and echoes `x-codex-turn-state`.
+        let params2 = ChatRequestParams {
+            api_key: "oauth-tok".into(),
+            base_url: base_url.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages: vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "Inspect Cargo.toml".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: Some(vec![crate::compaction::ModelToolCall {
+                        id: "call_1".into(),
+                        call_type: "function".into(),
+                        function: crate::compaction::ModelToolFunction {
+                            name: "read_file".into(),
+                            arguments: "{\"path\":\"Cargo.toml\"}".into(),
+                        },
+                    }]),
+                    responses_reasoning: Some(reasoning_items),
+                },
+                ModelMessage {
+                    role: Role::Tool,
+                    content: "[package]\nname = \"utter\"".into(),
+                    images: Vec::new(),
+                    tool_call_id: Some("call_1".into()),
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+            ],
+            system_prompt: "Stable system prefix".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            })]),
+            tool_choice: Some("auto".into()),
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some("chat-99".into()),
+            codex_turn_state: captured_turn_state,
+        };
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(32);
+        let t2 = tokio::spawn(stream_chat(
+            client,
+            params2,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        ));
+
+        let (mut s2, h2, b2) = read_http_request(&listener).await;
+        let h2_lower = h2.to_ascii_lowercase();
+        assert!(h2_lower.contains("session_id: chat-99\r\n"), "{h2_lower}");
+        assert!(
+            h2_lower.contains("conversation_id: chat-99\r\n"),
+            "{h2_lower}"
+        );
+        assert!(
+            h2_lower.contains("x-codex-turn-state: ts_round_1\r\n"),
+            "{h2_lower}"
+        );
+        let input2 = b2["input"].as_array().unwrap();
+        assert_eq!(input2.len(), 4, "{input2:?}");
+        assert_eq!(input2[0]["role"], "user");
+        assert_eq!(input2[1]["type"], "reasoning");
+        assert_eq!(input2[1]["id"], "rs_abc");
+        assert_eq!(input2[1]["encrypted_content"], "SECRET_ENCRYPTED_BLOB");
+        assert_eq!(input2[2]["type"], "function_call");
+        assert_eq!(input2[3]["type"], "function_call_output");
+
+        let sse2 = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"All good.\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":140,\"input_tokens_details\":{\"cached_tokens\":100},\"output_tokens\":5,\"total_tokens\":145}}}\n\n"
+        );
+        s2.write_all(sse2.as_bytes()).await.unwrap();
+        drop(s2);
+
+        let mut text = String::new();
+        while let Some(ev) = rx2.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                text.push_str(&d);
+            }
+        }
+        t2.await.unwrap();
+        assert_eq!(text, "All good.");
+    }
+
+    #[tokio::test]
+    async fn responses_api_falls_back_on_rejected_include_and_stale_replayed_reasoning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+
+        // 1) Proxy rejects `include: ["reasoning.encrypted_content"]` -> retries without it and remembers.
+        let make_params = |model: &str, replayed: Option<ReasoningItems>| ChatRequestParams {
+            api_key: "tok".into(),
+            base_url: base_url.clone(),
+            model: model.into(),
+            messages: vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "Hi".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: "Hello".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: replayed,
+                },
+                ModelMessage {
+                    role: Role::User,
+                    content: "Next".into(),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: None,
+                },
+            ],
+            system_prompt: "Sys".into(),
+            temperature: 0.5,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some("c1".into()),
+            codex_turn_state: None,
+        };
+
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+        let t1 = tokio::spawn(stream_chat(
+            client.clone(),
+            make_params("strict-no-include-model", None),
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        ));
+        let (mut s1a, _, b1a) = read_http_request(&listener).await;
+        assert_eq!(b1a["include"], json!(["reasoning.encrypted_content"]));
+        let err_inc = r#"{"error":{"message":"Unknown parameter: 'include'"}}"#;
+        s1a.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_inc}",
+                err_inc.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1a);
+
+        let (mut s1b, _, b1b) = read_http_request(&listener).await;
+        assert!(b1b.get("include").is_none(), "{b1b}");
+        assert_eq!(b1b["reasoning"]["effort"], "high");
+        let ok_sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        s1b.write_all(ok_sse.as_bytes()).await.unwrap();
+        drop(s1b);
+        while rx1.recv().await.is_some() {}
+        t1.await.unwrap();
+        assert!(!supports_encrypted_reasoning(
+            &base_url,
+            "strict-no-include-model"
+        ));
+
+        // 2) Stale replayed reasoning item rejected -> stripped from input while keeping `reasoning.effort` intact.
+        let stale = ReasoningItems(vec![json!({
+            "type": "reasoning",
+            "id": "rs_stale",
+            "summary": [],
+            "encrypted_content": "stale_blob"
+        })]);
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        let t2 = tokio::spawn(stream_chat(
+            client,
+            make_params("model-with-stale-reasoning", Some(stale)),
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        ));
+        let (mut s2a, _, b2a) = read_http_request(&listener).await;
+        assert!(
+            b2a["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning")
+        );
+        let err_stale = r#"{"error":{"message":"Invalid reasoning item 'rs_stale' in input"}}"#;
+        s2a.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_stale}",
+                err_stale.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s2a);
+
+        let (mut s2b, _, b2b) = read_http_request(&listener).await;
+        assert!(
+            !b2b["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"),
+            "{b2b}"
+        );
+        assert_eq!(b2b["reasoning"]["effort"], "high");
+        s2b.write_all(ok_sse.as_bytes()).await.unwrap();
+        drop(s2b);
+        while rx2.recv().await.is_some() {}
+        t2.await.unwrap();
+        assert!(crate::model_filter::supports_reasoning_effort(
+            &base_url,
+            "model-with-stale-reasoning"
+        ));
+    }
+
+    #[tokio::test]
+    async fn anthropic_retries_without_cache_control_on_400_and_remembers_model() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+        let model = "claude-proxy-no-cache-test";
+
+        let params = ChatRequestParams {
+            api_key: "sk-ant".into(),
+            base_url: base_url.clone(),
+            model: model.into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "hello".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            }],
+            system_prompt: "Be concise".into(),
+            temperature: 0.7,
+            reasoning_effort: String::new(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::Anthropic,
+            chatgpt_auth: None,
+            cache_key: None,
+            codex_turn_state: None,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(stream_chat(
+            client,
+            params,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        ));
+
+        let (mut s1, _, b1) = read_http_request(&listener).await;
+        assert_eq!(b1["system"][0]["cache_control"]["type"], "ephemeral");
+        let err = r#"{"error":{"message":"Unknown field cache_control"}}"#;
+        s1.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1);
+
+        let (mut s2, _, b2) = read_http_request(&listener).await;
+        assert_eq!(b2["system"], "Be concise");
+        assert!(
+            b2["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        );
+        s2.write_all(sse.as_bytes()).await.unwrap();
+        drop(s2);
+
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                text.push_str(&d);
+            }
+        }
+        task.await.unwrap();
+        assert_eq!(text, "ok");
+        assert!(!crate::model_filter::supports_anthropic_prompt_cache(
+            &base_url, model
+        ));
+    }
+
+    async fn read_ws_client_frame(sock: &mut tokio::net::TcpStream) -> Value {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0] & 0x0F, 0x1, "expected text frame");
+        assert_ne!(hdr[1] & 0x80, 0, "client frame must be masked");
+        let len7 = (hdr[1] & 0x7F) as usize;
+        let len = if len7 < 126 {
+            len7
+        } else if len7 == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            sock.read_exact(&mut ext).await.unwrap();
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn write_ws_server_text(sock: &mut tokio::net::TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mut frame = Vec::with_capacity(bytes.len() + 10);
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        sock.write_all(&frame).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+
+    async fn accept_ws_upgrade(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let req = String::from_utf8(buf).unwrap();
+        let key = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .expect("missing Sec-WebSocket-Key");
+        // Compute RFC 6455 Sec-WebSocket-Accept using responses_ws helper.
+        let accept = responses_ws::expected_ws_accept_for_test(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-codex-turn-state: ws-ts-1\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+        (sock, req)
+    }
+
+    #[tokio::test]
+    async fn responses_ws_chains_previous_response_id_delta_and_falls_back_to_sse() {
+        // 1) Two turns over a reused WebSocket: Turn 2 sends previous_response_id + delta only.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_base = format!("ws://{}/codex", listener.local_addr().unwrap());
+        let client = build_local_http_client();
+        let chat_key = format!("ws-chat-{}", uuid::Uuid::new_v4());
+
+        let make_params = |messages: Vec<ModelMessage>| ChatRequestParams {
+            api_key: "oauth-ws-token".into(),
+            base_url: ws_base.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages,
+            system_prompt: "Be helpful.".into(),
+            temperature: 0.7,
+            reasoning_effort: "high".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some(chat_key.clone()),
+            codex_turn_state: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut sock, headers) = accept_ws_upgrade(&listener).await;
+            assert!(headers.starts_with("GET /codex/responses HTTP/1.1"));
+            assert!(headers.to_ascii_lowercase().contains("session_id:"));
+
+            // Turn 1: full input, no previous_response_id
+            let f1 = read_ws_client_frame(&mut sock).await;
+            assert_eq!(f1["type"], "response.create");
+            assert!(f1.get("previous_response_id").is_none(), "{f1}");
+            assert_eq!(f1["input"].as_array().unwrap().len(), 1);
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.created","response":{"id":"resp_turn1","model":"gpt-6.3-astra"}}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.output_text.delta","delta":"Hello!"}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.completed","response":{"id":"resp_turn1","status":"completed","usage":{"input_tokens":50,"output_tokens":5}}}"#,
+            )
+            .await;
+
+            // Turn 2 on SAME socket: sends previous_response_id + ONLY the new user message
+            let f2 = read_ws_client_frame(&mut sock).await;
+            assert_eq!(f2["type"], "response.create");
+            assert_eq!(f2["previous_response_id"], "resp_turn1");
+            let delta = f2["input"].as_array().unwrap();
+            assert_eq!(delta.len(), 1, "expected delta-only input: {f2}");
+            assert_eq!(delta[0]["content"], "follow up");
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.created","response":{"id":"resp_turn2","model":"gpt-6.3-astra"}}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.output_text.delta","delta":"Sure!"}"#,
+            )
+            .await;
+            write_ws_server_text(
+                &mut sock,
+                r#"{"type":"response.completed","response":{"id":"resp_turn2","status":"completed","usage":{"input_tokens":60,"input_tokens_details":{"cached_tokens":50},"output_tokens":4}}}"#,
+            )
+            .await;
+        });
+
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+        stream_chat(
+            client.clone(),
+            make_params(vec![ModelMessage {
+                role: Role::User,
+                content: "hi".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            }]),
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        )
+        .await;
+        let mut out1 = String::new();
+        while let Some(ev) = rx1.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                out1.push_str(&d);
+            }
+        }
+        assert_eq!(out1, "Hello!");
+
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        stream_chat(
+            client.clone(),
+            make_params(vec![
+                ModelMessage {
+                    role: Role::User,
+                    content: "hi".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::Assistant,
+                    content: "Hello!".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+                ModelMessage {
+                    role: Role::User,
+                    content: "follow up".into(),
+                    images: Vec::new(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    responses_reasoning: None,
+                },
+            ]),
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        )
+        .await;
+        let mut out2 = String::new();
+        while let Some(ev) = rx2.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                out2.push_str(&d);
+            }
+        }
+        assert_eq!(out2, "Sure!");
+        server.await.unwrap();
+        invalidate_responses_ws_session(&chat_key);
+
+        // 2) Rejected WS upgrade (404) seamlessly falls back to HTTP SSE and remembers endpoint.
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_base = format!("ws://{}/codex", fb_listener.local_addr().unwrap());
+        let fb_chat = format!("ws-fb-{}", uuid::Uuid::new_v4());
+        let fb_params = ChatRequestParams {
+            api_key: "oauth-fb".into(),
+            base_url: fb_base.clone(),
+            model: "gpt-6.3-astra".into(),
+            messages: vec![ModelMessage {
+                role: Role::User,
+                content: "ping".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            }],
+            system_prompt: "Helpful".into(),
+            temperature: 0.7,
+            reasoning_effort: "low".into(),
+            stream_include_usage: true,
+            timeout_ms: 10_000,
+            tools: None,
+            tool_choice: None,
+            protocol: ApiProtocol::OpenAiResponses,
+            chatgpt_auth: None,
+            cache_key: Some(fb_chat),
+            codex_turn_state: None,
+        };
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(16);
+        let t3 = tokio::spawn(stream_chat(
+            client,
+            fb_params,
+            Arc::new(AtomicBool::new(false)),
+            tx3,
+        ));
+
+        // First connection is WS GET -> return 404.
+        let (mut ws_sock, _) = fb_listener.accept().await.unwrap();
+        let mut hbuf = Vec::new();
+        let mut htmp = [0u8; 1024];
+        while !hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = ws_sock.read(&mut htmp).await.unwrap();
+            hbuf.extend_from_slice(&htmp[..n]);
+        }
+        assert!(String::from_utf8_lossy(&hbuf).starts_with("GET /codex/responses "));
+        ws_sock
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(ws_sock);
+
+        // Second connection is HTTP POST SSE fallback!
+        let (mut http_sock, headers, body) = read_http_request(&fb_listener).await;
+        assert!(headers.starts_with("POST /codex/responses "));
+        assert!(body.get("previous_response_id").is_none());
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"sse fallback\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        http_sock.write_all(sse.as_bytes()).await.unwrap();
+        drop(http_sock);
+
+        let mut out3 = String::new();
+        while let Some(ev) = rx3.recv().await {
+            if let StreamEvent::Delta(d) = ev {
+                out3.push_str(&d);
+            }
+        }
+        t3.await.unwrap();
+        assert_eq!(out3, "sse fallback");
+        assert!(!responses_ws::supports_responses_ws(&format!(
+            "{fb_base}/responses"
+        )));
+    }
+
+    #[tokio::test]
+    async fn responses_compact_uses_native_endpoint_and_falls_back_on_404() {
+        let client = build_local_http_client();
+        let msgs = vec![
+            ModelMessage {
+                role: Role::User,
+                content: "Summarize the project layout".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            },
+            ModelMessage {
+                role: Role::Assistant,
+                content: "The repo is a Rust GPUI desktop app.".into(),
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                responses_reasoning: None,
+            },
+        ];
+
+        // 1) Native /responses/compact succeeds with prompt_cache_key + session_id.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/codex", listener.local_addr().unwrap());
+        let task = tokio::spawn({
+            let client = client.clone();
+            let base = base.clone();
+            let msgs = msgs.clone();
+            async move {
+                run_compaction_with_cache(
+                    &client,
+                    &base,
+                    "oauth-compact",
+                    "gpt-6.3-astra",
+                    &msgs,
+                    None,
+                    ApiProtocol::OpenAiResponses,
+                    Some("compact-chat-1"),
+                )
+                .await
+            }
+        });
+        let (mut sock, headers, body) = read_http_request(&listener).await;
+        assert!(
+            headers.starts_with("POST /codex/responses/compact "),
+            "{headers}"
+        );
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("session_id: compact-chat-1")
+        );
+        assert_eq!(body["prompt_cache_key"], "compact-chat-1");
+        let resp_json = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Brief: Rust GPUI app."}]}],"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":100},"output_tokens":12}}"#;
+        sock.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                resp_json.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(sock);
+        let (summary, usage) = task.await.unwrap().unwrap();
+        assert_eq!(summary, "Brief: Rust GPUI app.");
+        assert_eq!(usage.and_then(|u| u.cached_tokens), Some(100));
+
+        // 2) 404 on /responses/compact falls back cleanly to /responses and caches unsupported endpoint.
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_base = format!("http://{}/codex", fb_listener.local_addr().unwrap());
+        let task2 = tokio::spawn({
+            let client = client.clone();
+            let fb_base = fb_base.clone();
+            async move {
+                run_compaction_with_cache(
+                    &client,
+                    &fb_base,
+                    "oauth-compact",
+                    "gpt-6.3-astra",
+                    &msgs,
+                    None,
+                    ApiProtocol::OpenAiResponses,
+                    Some("compact-chat-2"),
+                )
+                .await
+            }
+        });
+        let (mut s_404, h_404, _) = read_http_request(&fb_listener).await;
+        assert!(
+            h_404.starts_with("POST /codex/responses/compact "),
+            "{h_404}"
+        );
+        s_404
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(s_404);
+
+        let (mut s_fb, h_fb, _) = read_http_request(&fb_listener).await;
+        assert!(h_fb.starts_with("POST /codex/responses "), "{h_fb}");
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Fallback summary.\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        s_fb.write_all(sse.as_bytes()).await.unwrap();
+        drop(s_fb);
+
+        let (summary2, _) = task2.await.unwrap().unwrap();
+        assert_eq!(summary2, "Fallback summary.");
+        assert!(!supports_native_responses_compact(&fb_base));
     }
 }

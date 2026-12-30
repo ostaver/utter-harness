@@ -218,6 +218,7 @@ fn test_build_api_messages_tool_and_assistant_wire_shapes() {
         images: Vec::new(),
         tool_call_id: Some("call_1".into()),
         tool_calls: None,
+        responses_reasoning: None,
     };
     let assistant_call = ModelMessage {
         role: Role::Assistant,
@@ -232,6 +233,7 @@ fn test_build_api_messages_tool_and_assistant_wire_shapes() {
                 arguments: "{\"path\":\"src/main.rs\"}".into(),
             },
         }]),
+        responses_reasoning: None,
     };
     let user = ModelMessage {
         role: Role::User,
@@ -239,6 +241,7 @@ fn test_build_api_messages_tool_and_assistant_wire_shapes() {
         images: Vec::new(),
         tool_call_id: None,
         tool_calls: None,
+        responses_reasoning: None,
     };
 
     let arr = build_api_messages(
@@ -283,6 +286,7 @@ fn test_build_api_messages_tool_and_assistant_wire_shapes() {
         images: Vec::new(),
         tool_call_id: None,
         tool_calls: None,
+        responses_reasoning: None,
     };
     let structured_img = ModelMessage {
         role: Role::User,
@@ -290,6 +294,7 @@ fn test_build_api_messages_tool_and_assistant_wire_shapes() {
         images: vec!["data:image/png;base64,AAAA".into()],
         tool_call_id: None,
         tool_calls: None,
+        responses_reasoning: None,
     };
     let wire = build_api_messages("", &[literal_tag, structured_img]);
     let items = wire.as_array().unwrap();
@@ -440,6 +445,7 @@ mod completion_http {
                     images: Vec::new(),
                     tool_call_id: None,
                     tool_calls: None,
+                    responses_reasoning: None,
                 }],
                 system_prompt: String::new(),
                 temperature: 0.7,
@@ -450,6 +456,8 @@ mod completion_http {
                 tool_choice: None,
                 protocol: crate::provider::ApiProtocol::ChatCompletions,
                 chatgpt_auth: None,
+                cache_key: None,
+                codex_turn_state: None,
             };
             let (tx, events) = tokio::sync::mpsc::channel(32);
             let cancel = Arc::new(AtomicBool::new(false));
@@ -873,6 +881,7 @@ fn subq_savant_live_smoke() {
             images: Vec::new(),
             tool_call_id: None,
             tool_calls: None,
+            responses_reasoning: None,
         }],
         system_prompt: String::new(),
         // Deliberately non-1: `effective_temperature` must force 1 for Savant
@@ -885,6 +894,8 @@ fn subq_savant_live_smoke() {
         tool_choice: None,
         protocol: crate::provider::ApiProtocol::ChatCompletions,
         chatgpt_auth: None,
+        cache_key: None,
+        codex_turn_state: None,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1061,6 +1072,7 @@ fn test_compaction_pipeline() {
             images: Vec::new(),
             tool_call_id: None,
             tool_calls: None,
+            responses_reasoning: None,
         }],
         500,
     );
@@ -1849,6 +1861,7 @@ fn test_security_and_edge_case_regressions() {
             images: Vec::new(),
             tool_call_id: Some("call_x".into()),
             tool_calls: None,
+            responses_reasoning: None,
         },
         ModelMessage {
             role: Role::User,
@@ -1856,6 +1869,7 @@ fn test_security_and_edge_case_regressions() {
             images: Vec::new(),
             tool_call_id: None,
             tool_calls: None,
+            responses_reasoning: None,
         },
     ]);
     assert_eq!(cleaned.len(), 1);
@@ -2230,6 +2244,7 @@ fn test_sanitize_tool_pairing_dedupes_duplicate_tool_replies() {
         images: Vec::new(),
         tool_call_id: Some("call_1".into()),
         tool_calls: None,
+        responses_reasoning: None,
     };
     let cleaned = sanitize_tool_pairing(vec![
         ModelMessage {
@@ -2245,6 +2260,7 @@ fn test_sanitize_tool_pairing_dedupes_duplicate_tool_replies() {
                     arguments: "{}".into(),
                 },
             }]),
+            responses_reasoning: None,
         },
         tool("first reply"),
         tool("duplicate reply"),
@@ -2254,6 +2270,7 @@ fn test_sanitize_tool_pairing_dedupes_duplicate_tool_replies() {
             images: Vec::new(),
             tool_call_id: None,
             tool_calls: None,
+            responses_reasoning: None,
         },
     ]);
     // Assistant + exactly one tool reply + user.
