@@ -27,32 +27,6 @@ impl UtterApp {
             (Some(name), None) => name.to_owned(),
             (None, title) => title.unwrap_or_default().to_owned(),
         };
-        let selection = self.model_selection();
-        let model_badge = if selection.mode == crate::models::ProviderMode::Local {
-            let model = selection.model;
-            let runtime = selection.local_runtime.label();
-            let label = if model.is_empty() { runtime } else { model };
-            match self.effective_context_window() {
-                Some(n) => format!(
-                    "{runtime} · {label} · {}",
-                    crate::usage::format_compact_tokens(n)
-                ),
-                None if model.is_empty() => self.settings.language.local_mode().to_owned(),
-                None => format!("{runtime} · {label}"),
-            }
-        } else if selection.base_url.is_empty() {
-            self.settings.language.chat_provider_missing().to_owned()
-        } else if selection.subq {
-            format!("SubQ · {}", selection.model)
-        } else if selection.mode == crate::models::ProviderMode::ApiKey {
-            format!(
-                "{} · {}",
-                self.api_label(selection.base_url),
-                selection.model
-            )
-        } else {
-            selection.model.to_owned()
-        };
         let forked_origin = self
             .active_chat()
             .and_then(|c| c.forked_from.clone())
@@ -84,17 +58,6 @@ impl UtterApp {
             .settings_ui
             .modal_progress(self.settings_open, now, motion);
         let settings_morph = hp_settings.max(settings_p);
-        let details_p = if self.details_open {
-            ease_glide(self.header_popover_progress(now))
-        } else if let Some((PopoverExit::Details, at)) = self.popover_exit {
-            1.0 - ease_glide(motion.progress(
-                MotionCue::PopoverOut,
-                now.saturating_duration_since(at).as_secs_f32(),
-            ))
-        } else {
-            0.0
-        };
-        let hp_details = self.hover_p("hdr:details", HOVER_CONTROL, cx);
         let stage_tl = self
             .tab_motion
             .stage_tl_radius_with_sidebar(self.sidebar_anim);
@@ -485,75 +448,6 @@ impl UtterApp {
                                 ),
                         )
                     })
-                    .child(
-                        div()
-                            .id("details-toggle-btn")
-                            .hint(text.session_details(), cx)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .rounded(radius::MD)
-                            .border(px(theme.border_width()))
-                            .border_color(hover_mix(
-                                hover_mix(
-                                    clear,
-                                    theme.border_strong(),
-                                    hp_details
-                                        * (0.55 + 0.45 * theme.contrast_factor.clamp(0.0, 1.0)),
-                                ),
-                                theme.accent,
-                                details_p,
-                            ))
-                            .bg(hover_mix(
-                                hover_mix(clear, theme.surface_2, hp_details),
-                                theme.accent_soft,
-                                details_p,
-                            ))
-                            .px_2p5()
-                            .py_1p5()
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.set_hover("hdr:details", *hovered, cx);
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    // Same as the settings toggle: the catcher
-                                    // leaves this popover to the button while it
-                                    // hovers it, so this is a clean toggle.
-                                    cx.stop_propagation();
-                                    if this.details_open {
-                                        this.begin_popover_exit(PopoverExit::Details);
-                                    }
-                                    this.details_open = !this.details_open;
-                                    if this.details_open {
-                                        this.close_settings(cx);
-                                        this.start_header_popover(PopoverExit::Details);
-                                        this.maybe_refresh_usage_quota(cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(220.0))
-                                    .truncate()
-                                    .font_family(FONT_MONO)
-                                    .text_size(typography::CAPTION)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg)
-                                    .child(model_badge),
-                            )
-                            .child(
-                                svg()
-                                    .path("icons/chevron-down.svg")
-                                    .size(px(12.0))
-                                    .text_color(hover_mix(theme.muted, theme.accent_ink, details_p))
-                                    .with_transformation(Transformation::rotate(radians(
-                                        std::f32::consts::PI * details_p,
-                                    ))),
-                            ),
-                    )
             })
     }
 

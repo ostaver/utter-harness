@@ -25,6 +25,8 @@ For official framework guides and patterns (layout, text, lists, custom elements
 4. Mutate in the listener and call `cx.notify()`. Inline [TextInput](../src/ui/text_input.rs) (`Focusable`, `EventEmitter<TextInputEvent>`, `Render`, custom `TextInputTextElement` `Element`, `.on_key_down`) and `HoverSet` updates don't dirty the parent automatically. Register each in `UtterApp::new` with `cx.observe` and retain or detach the subscription. Include new inputs in focus tracking for caret redraws.
 5. For shortcuts use `normalize_shortcut_key` and exclude Alt from Ctrl chords so AltGr still types (on macOS, allow Option-composed `key_char` input and follow Cmd line/doc navigation plus Option word navigation). Respect `has_blocking_modal()` (including in `can_submit()`) and wire dismissal into `close_top_overlay`. `Ctrl+Shift+P` / `⌘⇧P` toggles the unified Command Palette (switching chats, running slash commands, toggling themes/contrast, and jumping to Settings sections; supports `>` commands-only and `#`/`@` chats-only prefixes). `Ctrl+1`–`Ctrl+9` / `Cmd+1`–`Cmd+9` jumps to open tabs, `Ctrl+Tab` / `Cmd+Shift+[` / `Cmd+Shift+]` cycles tabs, and `Ctrl+F` / `Cmd+F` focuses and selects the query even when Find is already open.
 
+Use `/stats` for Session Details. In Settings, **Connected** marks each configured provider card, independently of which card is selected.
+
 ## Interface copy
 
 **Settings → General → Language** saves the interface choice. English is the default; DevTerms shows stable message keys such as `⟦theme.dark⟧`. Formatted messages identify each named placeholder beside its live value. Downloadable language packs are not available yet.

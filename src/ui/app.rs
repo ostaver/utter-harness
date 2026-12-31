@@ -7086,14 +7086,10 @@ impl Render for UtterApp {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        let on_details_btn =
-                                            this.hovers.read(cx).is_hovered("hdr:details");
                                         let on_slash_pill =
                                             this.hovers.read(cx).is_hovered("cmp:pill:slash");
-                                        if !on_details_btn {
-                                            if this.details_open {
-                                                this.begin_popover_exit(PopoverExit::Details);
-                                            }
+                                        if this.details_open {
+                                            this.begin_popover_exit(PopoverExit::Details);
                                             this.details_open = false;
                                         }
                                         if !on_slash_pill {

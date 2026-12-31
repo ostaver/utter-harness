@@ -6033,7 +6033,15 @@ impl UtterApp {
                                         )),
                                 )
                                 .when(configured, |el| {
-                                    el.child(render_animated_check_badge(16.0, 1.0, motion, theme))
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(typography::CAPTION)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent_ink)
+                                            .child(text.provider_connected()),
+                                    )
                                 }),
                         )
                         .child(

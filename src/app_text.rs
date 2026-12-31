@@ -599,6 +599,7 @@ labels! {
     settings_session_override_reset => "settings.session_override.reset", "Use default";
     provider_subscriptions_desc => "provider.subscriptions.desc", "Connect ChatGPT, GitHub Copilot, or OpenCode Go.";
     provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, or a compatible endpoint.";
+    provider_connected => "provider.connected", "Connected";
     provider_not_configured => "provider.not_configured", "Not connected";
     settings_max_iterations_desc => "settings.max_iterations.desc", "Maximum consecutive tool rounds per assistant turn (1–50).";
     settings_shell_timeout_desc => "settings.shell_timeout.desc", "Default timeout for local shell commands (5–300 s).";
