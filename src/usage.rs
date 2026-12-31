@@ -5,6 +5,7 @@ mod accounts;
 mod cache;
 mod headers;
 mod probe;
+mod targets;
 
 use crate::models::{ActivityUsageEvent, Conversation, RequestCost, Role, Usage};
 use crate::providers::auth::chatgpt::base64url_decode;
@@ -15,6 +16,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
+pub(crate) use targets::{Report, Request, Target, connected};
 
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub const CHATGPT_SETTINGS_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -1001,6 +1003,7 @@ mod tests {
             folder: None,
             tags: Vec::new(),
             forked_from: None,
+            model_pick: None,
             unloaded_meta: None,
             messages: vec![
                 Message {
@@ -1023,6 +1026,7 @@ mod tests {
                         reported_cost_usd: Some(0.25),
                         ..Default::default()
                     }),
+                    reasoning_effort: None,
                     tokens_per_second: None,
                     attachments: Vec::new(),
                     tool_calls: None,
@@ -1049,6 +1053,7 @@ mod tests {
                         reported_cost_usd: Some(0.50),
                         ..Default::default()
                     }),
+                    reasoning_effort: None,
                     tokens_per_second: None,
                     attachments: Vec::new(),
                     tool_calls: None,

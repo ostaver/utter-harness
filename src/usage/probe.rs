@@ -125,32 +125,35 @@ pub(super) async fn request(
 
 async fn probe_chatgpt(
     client: &reqwest::Client,
-    auth: ChatGptAuth,
+    auth: &ChatGptAuth,
     url_override: Option<&str>,
 ) -> Result<ProbeOutcome, ProbeFailure> {
-    if !auth.is_signed_in() {
+    if !super::targets::valid_auth(auth) {
         return Err(ProbeFailure::from(QuotaError::Auth));
     }
     let now_unix = Utc::now().timestamp();
-    let mut active_auth = auth;
-    let mut refreshed_auth = None;
-
-    if active_auth.needs_refresh(now_unix) && active_auth.can_refresh() {
-        match refresh_tokens(client, &OAuthEndpoints::default(), &active_auth).await {
-            Ok(refreshed) => {
-                active_auth = refreshed.clone();
-                refreshed_auth = Some(refreshed);
-            }
-            Err(_) => {
-                return Err(ProbeFailure::from(QuotaError::Auth));
-            }
-        }
-    }
+    let mut refreshed_auth = if auth.needs_refresh(now_unix) && auth.can_refresh() {
+        Some(
+            refresh_tokens(client, &OAuthEndpoints::default(), auth)
+                .await
+                .map_err(|_| ProbeFailure::from(QuotaError::Auth))?,
+        )
+    } else {
+        None
+    };
 
     let url = url_override.unwrap_or(CHATGPT_USAGE_URL);
     let started = Instant::now();
     let mut auth_retried = false;
     let val = loop {
+        let active_auth = refreshed_auth.as_ref().unwrap_or(auth);
+        if !super::targets::valid_token(&active_auth.access_token)
+            || active_auth
+                .expires_at
+                .is_some_and(|exp| exp <= Utc::now().timestamp())
+        {
+            return Err(ProbeFailure::from(QuotaError::Auth));
+        }
         let account_id = extract_chatgpt_account_id(&active_auth.access_token);
         match request(
             client,
@@ -170,13 +173,12 @@ async fn probe_chatgpt(
                 match crate::providers::auth::chatgpt::refresh_tokens_with_reason(
                     client,
                     &OAuthEndpoints::default(),
-                    &active_auth,
+                    active_auth,
                     "unauthorized_recovery",
                 )
                 .await
                 {
                     Ok(refreshed) => {
-                        active_auth = refreshed.clone();
                         refreshed_auth = Some(refreshed);
                     }
                     Err(_) => return Err(failure),
@@ -200,7 +202,7 @@ pub(crate) async fn probe(
     mode: ProviderMode,
     base_url: &str,
     api_key: &str,
-    chatgpt_auth: Option<ChatGptAuth>,
+    chatgpt_auth: Option<&ChatGptAuth>,
 ) -> Result<ProbeOutcome, ProbeFailure> {
     match mode {
         ProviderMode::Local => Err(ProbeFailure::from(QuotaError::Local)),
@@ -214,6 +216,9 @@ pub(crate) async fn probe(
             }
             if api_key.trim().is_empty() {
                 return Err(ProbeFailure::from(QuotaError::MissingKey));
+            }
+            if !super::targets::valid_token(api_key) {
+                return Err(ProbeFailure::from(QuotaError::Auth));
             }
             let snapshot = accounts::probe_api_key(client, base_url, api_key).await?;
             Ok(ProbeOutcome {
@@ -282,19 +287,21 @@ mod tests {
             access_token: "tok".into(),
             ..Default::default()
         };
-        let err = probe_chatgpt(&client, auth.clone(), Some(&u401))
+        let err = probe_chatgpt(&client, &auth, Some(&u401))
             .await
             .unwrap_err();
         assert_eq!(err.error, QuotaError::Auth);
 
         let u403 = serve_status("403 Forbidden", "", "{}").await;
-        let err = probe_chatgpt(&client, auth.clone(), Some(&u403))
+        let err = probe_chatgpt(&client, &auth, Some(&u403))
             .await
             .unwrap_err();
         assert_eq!(err.error, QuotaError::Forbidden);
 
         let u429 = serve_status("429 Too Many Requests", "Retry-After: 45\r\n", "{}").await;
-        let err = probe_chatgpt(&client, auth, Some(&u429)).await.unwrap_err();
+        let err = probe_chatgpt(&client, &auth, Some(&u429))
+            .await
+            .unwrap_err();
         assert_eq!(err.error, QuotaError::RateLimited);
         assert_eq!(err.retry_after_secs, Some(45));
     }

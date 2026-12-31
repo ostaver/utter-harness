@@ -3222,6 +3222,72 @@ mod responses_api_tests {
         check_local_discovery("").await;
     }
 
+    #[tokio::test]
+    async fn provider_profiles_route_identical_ids_to_their_own_gateways() {
+        use crate::models::{EnvConfig, ProviderMode, Settings, provider_origin};
+        use crate::provider::{Connection, Route};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let env = EnvConfig::load();
+        let mut settings = Settings {
+            provider_mode: Some(ProviderMode::ApiKey),
+            api_base_url: format!("{host}/a"),
+            api_key: "marker-a".into(),
+            api_origin: provider_origin(&host),
+            model: "shared".into(),
+            ..Default::default()
+        };
+        let first = Connection::current(&settings, &env);
+        let pinned = Route::resolve(&env, &settings, &[], None);
+        let second = Connection::preset(&mut settings, &env, &format!("{host}/b"));
+        second.activate(&mut settings, &env);
+        assert!(settings.api_key.is_empty());
+        settings.api_key = "marker-b".into();
+        settings.api_origin = provider_origin(&host);
+        settings.model = "shared".into();
+        let other = Route::resolve(&env, &settings, &[], None);
+        first.activate(&mut settings, &env);
+        let restored = Route::resolve(&env, &settings, &[], None);
+
+        let server = tokio::spawn(async move {
+            for (path, expected, forbidden) in [
+                ("b", "marker-b", "marker-a"),
+                ("a", "marker-a", "marker-b"),
+                ("a", "marker-a", "marker-b"),
+            ] {
+                let (mut socket, headers, body) = read_request(&listener).await;
+                assert!(headers.starts_with(&format!("POST /{path}/chat/completions ")));
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains(&format!("authorization: bearer {expected}"))
+                );
+                assert!(!headers.contains(forbidden));
+                assert_eq!(body["model"], "shared");
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = http_client_builder().no_proxy().build().unwrap();
+        for route in [other, pinned, restored] {
+            post_for(
+                &client,
+                &format!("{}/chat/completions", route.base_url),
+                route.protocol,
+                &route.api_key,
+                Some(&route.model),
+                &json!({"model":route.model}),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        server.await.unwrap();
+    }
+
     async fn check_local_discovery(key: &'static str) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());

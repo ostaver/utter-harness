@@ -61,7 +61,9 @@ impl UtterApp {
         };
         let replace_id = overrides.replace_id;
 
-        let mut route = overrides.route.unwrap_or_else(|| self.resolve_route());
+        let mut route = overrides
+            .route
+            .unwrap_or_else(|| self.route_for_chat(&chat_id));
         let Route {
             model,
             api_key,
@@ -84,6 +86,7 @@ impl UtterApp {
             thought_ms: None,
             work_ms: None,
             model: Some(model.clone()),
+            reasoning_effort: None,
             usage: None,
             tokens_per_second: None,
             attachments: Vec::new(),
@@ -145,11 +148,8 @@ impl UtterApp {
         let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
         let ctx_window = route.context_window;
-        let reasoning_effort = crate::catalog::effort(
-            route.reasoning,
-            &route.efforts,
-            self.effective_reasoning_effort(),
-        );
+        let reasoning_effort =
+            crate::catalog::effort(route.reasoning, &route.efforts, route.effort.clone());
         let route_reasoning = route.reasoning;
         let route_efforts = route.efforts.clone();
         let temperature = self.settings.temperature;
@@ -274,7 +274,7 @@ impl UtterApp {
             .generations
             .get(&chat_id)
             .and_then(|run| run.codex_turn_state.clone());
-        let (input_tx, mut input_rx) = tokio::sync::oneshot::channel();
+        let (request_tx, mut request_rx) = tokio::sync::oneshot::channel();
         let (turn_ctx_tx, mut turn_ctx_rx) =
             tokio::sync::oneshot::channel::<(String, Option<String>)>();
 
@@ -409,7 +409,7 @@ impl UtterApp {
                 (content, images)
             };
 
-            let mut effective_reasoning = reasoning_effort.clone();
+            let mut effective_reasoning = reasoning_effort;
             let mut outgoing = if let Some(job) = turn_books {
                 let cancel_wait = cancel.clone();
                 let wait_cancel_idx = async move {
@@ -532,6 +532,7 @@ impl UtterApp {
             if !book_mode {
                 crate::compaction::prune_stale_context_for_wire(&mut outgoing, ctx_window);
             }
+            let mut estimated_input = 0;
             if let Some(goal) = chat_snapshot.goal.as_ref().filter(|g| g.active()) {
                 super::goals::add_context(goal, &mut outgoing);
                 let bytes = system_prompt.len()
@@ -550,8 +551,9 @@ impl UtterApp {
                     + harness_tools
                         .as_ref()
                         .map_or(0, |tools| serde_json::to_vec(tools).map_or(0, |v| v.len()));
-                let _ = input_tx.send(crate::compaction::estimate_tokens(bytes) as u64);
+                estimated_input = crate::compaction::estimate_tokens(bytes) as u64;
             }
+            let _ = request_tx.send((estimated_input, effective_reasoning.clone()));
             // Release the pinned chat before the stream so later saves and deltas
             // are the only owners of the live conversation.
             drop(chat_snapshot);
@@ -583,6 +585,7 @@ impl UtterApp {
 
         cx.spawn(async move |this, cx| {
             let mut saw_done = false;
+            let mut estimated_input = 0;
             // Until a successful terminal event, no tool request is executable or persistent.
             let mut calls = Vec::new();
             while let Some(first_ev) = rx.recv().await {
@@ -600,6 +603,14 @@ impl UtterApp {
                     .update(cx, |this, cx| {
                         if !this.is_current(&chat_id, &stream_gen) {
                             return false;
+                        }
+                        if let Ok((input, effort)) = request_rx.try_recv() {
+                            estimated_input = input;
+                            if !effort.is_empty()
+                                && let Some(msg) = this.assistant_mut(&chat_id, &assistant_id)
+                            {
+                                msg.reasoning_effort = Some(effort);
+                            }
                         }
                         if let Ok((uid, ctx)) = turn_ctx_rx.try_recv() {
                             if this.turn_on_demand_contexts.len() >= 512 {
@@ -803,7 +814,7 @@ impl UtterApp {
                                             goal,
                                             msg.model.as_deref().unwrap_or(&route.model),
                                             msg.usage.as_ref(),
-                                            input_rx.try_recv().unwrap_or_default(),
+                                            estimated_input,
                                             output,
                                             route.pricing,
                                         );
@@ -857,7 +868,7 @@ impl UtterApp {
                                         }
                                         this.generations.remove(&chat_id);
                                         if success {
-                                            this.refresh_local_context(cx);
+                                            this.refresh_local_context(&route, cx);
                                         }
                                         let auto_compact = if success
                                             && !goal_active

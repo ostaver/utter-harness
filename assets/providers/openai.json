@@ -7,7 +7,7 @@
   "auth": "api-key",
   "defaults": {
     "model": "gpt-6.3-astra",
-    "reasoningEffort": "medium"
+    "reasoningEffort": "low"
   },
   "compat": {
     "datedAliases": true

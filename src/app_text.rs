@@ -159,7 +159,26 @@ labels! {
     chatgpt_toast_signed_out => "chatgpt.toast.signed_out", "Signed out of ChatGPT.";
     chatgpt_open_browser_again => "chatgpt.open_browser", "Open browser";
     provider_presets => "provider.presets", "Presets";
-    provider_api_key_note => "provider.api_key_note", "ChatGPT subscription sign-in is separate. These providers use an API key; GitHub Copilot accepts a user token from an OAuth app you register.";
+    provider_api_key_note => "provider.api_key_note", "ChatGPT sign-in is separate. For GitHub Copilot, use a user token from an OAuth app you register.";
+    provider_preset_hint => "provider.preset_hint", "Choose a preset to switch to a saved connection or add a new one. Each keeps its own key and model.";
+    provider_active => "provider.active", "Default";
+    provider_edit_default => "provider.edit_default", "Set as default to edit";
+    provider_subscriptions => "provider.subscriptions", "Provider subscriptions";
+    provider_subscription_hint => "provider.subscription_hint", "Signing in or opening a plan in the API key editor sets it as the default for new chats.";
+    provider_copilot_hint => "provider.copilot_hint", "Use a user token from a GitHub OAuth app you register.";
+    provider_go_hint => "provider.go_hint", "Use an API key from your OpenCode Go subscription.";
+    provider_connect => "provider.connect", "Connect";
+    provider_manage => "provider.manage", "Manage";
+    provider_saved => "provider.saved", "Other connections";
+    provider_custom => "provider.custom", "Add custom";
+    provider_switch => "provider.switch", "Use as default";
+    provider_remove_prompt => "provider.remove_prompt", "Remove this connection and its saved key from this device?";
+    provider_invalid_url => "provider.invalid_url", "Check the base URL";
+    provider_key_set => "provider.key_set", "Key configured";
+    provider_key_env => "provider.key_env", "Environment key";
+    provider_key_needed => "provider.key_needed", "No API key";
+    provider_key_unbound => "provider.key_unbound", "Re-enter key";
+    provider_auto_model => "provider.auto_model", "Automatic model";
     provider_request_failed => "provider.request_failed", "Could not reach the provider. Check the address and your connection.";
     connection_timeout => "connection.timeout", "Timed out connecting to the provider.";
     stream_idle_timeout => "stream.idle_timeout", "The provider stopped sending data and the connection timed out.";
@@ -225,8 +244,8 @@ labels! {
     command_new_desc => "command.new_desc", "Start a fresh chat in a new tab";
     command_export_desc => "command.export_desc", "Save this chat as a Markdown file";
     command_goal_desc => "command.goal_desc", "Set and verify a goal: /goal [objective|pause|resume|edit|verify|budget|off]";
-    command_switch_desc => "command.switch_desc", "Switch model for this session only: /switch [model|reset]";
-    command_effort_desc => "command.effort_desc", "Set reasoning effort: auto, low, medium, high, max";
+    command_switch_desc => "command.switch_desc", "Change this chat’s model: /switch [model|reset]";
+    command_effort_desc => "command.effort_desc", "Set this chat’s reasoning effort: auto, low, medium, high, max";
     command_usage_desc => "command.usage_desc", "Show session, workspace and provider usage";
     command_theme_desc => "command.theme_desc", "Switch theme: light, paper, stone, dark, midnight, cursor, graphite, espresso, pine, arctic, obsidian, auto";
     command_rename_desc => "command.rename_desc", "Rename this chat: /rename <title>";
@@ -333,6 +352,7 @@ labels! {
     usage_modal_title => "usage.modal_title", "Usage";
     usage_checking => "usage.checking", "checking…";
     usage_not_checked => "usage.not_checked", "not checked yet";
+    usage_no_connections => "usage.no_connections", "Connect a provider in Providers to see its usage here.";
     usage_refresh => "usage.refresh", "Refresh";
     usage_activity_heading => "usage.activity_heading", "Activity";
     usage_reported_spend => "usage.reported_spend", "Provider-reported spend";
@@ -361,7 +381,10 @@ labels! {
     usage_legend_less => "usage.legend_less", "Less";
     usage_legend_more => "usage.legend_more", "More";
     usage_no_requests_day => "usage.no_requests_day", "No requests";
-    session_override_badge => "switch.session_badge", "session";
+    session_override_badge => "switch.session_badge", "saved for this chat";
+    model_this_chat => "model.this_chat", "This chat";
+    model_new_chats => "model.new_chats", "New chats";
+    chat_provider_missing => "model.missing_connection", "Connection removed. Choose another provider for this chat.";
     book_index_btn => "book.index_btn", "Book Index";
     book_index_search_placeholder => "book.index_search_placeholder", "Filter chapters, pages, or topics…";
     book_index_full_context => "book.index_full_context", "Full book in context";
@@ -495,10 +518,10 @@ labels! {
     settings_sub_general => "settings.sub.general", "Configure language, chat composer input, next-message predictions, and app details.";
     settings_sub_appearance => "settings.sub.appearance", "Personalize Utter’s palette, surface contrast edges, and motion intensity.";
     settings_sub_shortcuts => "settings.sub.shortcuts", "Navigate tabs, search conversations, and drive the composer from your keyboard.";
-    settings_sub_model => "settings.sub.model", "Choose your default model, reasoning depth, temperature, and system instructions.";
-    settings_sub_providers => "settings.sub.providers", "Choose how Utter connects to models and configure web search.";
+    settings_sub_model => "settings.sub.model", "Choose a provider, model and reasoning effort for this chat or new chats. Temperature and system instructions apply to all chats.";
+    settings_sub_providers => "settings.sub.providers", "Manage shared connections, the default for new chats, and web search.";
     settings_sub_harness => "settings.sub.harness", "Manage local agent tools, trusted folders, execution limits, permission rules, and MCP servers.";
-    settings_sub_usage => "settings.sub.usage", "Review provider limits or balance and workspace activity.";
+    settings_sub_usage => "settings.sub.usage", "Review limits and balances for all connected providers and workspace activity.";
     settings_sub_performance => "settings.sub.performance", "Live resource usage for the Utter process.";
     settings_sub_data => "settings.sub.data", "Back up conversations, import archives, or restore settings to defaults.";
     performance_cpu => "performance.cpu", "CPU usage";
@@ -518,9 +541,9 @@ labels! {
     settings_group_application => "settings.group.application", "Application";
     settings_group_appearance => "settings.group.appearance", "Appearance";
     settings_group_palette => "settings.group.palette", "Theme Palette";
-    settings_group_default_model => "settings.group.default_model", "Default Model";
+    settings_group_default_model => "settings.group.default_model", "Provider, model & reasoning";
     settings_group_generation => "settings.group.generation", "Generation & Reasoning";
-    settings_group_primary_provider => "settings.group.primary_provider", "Model Connection";
+    settings_group_primary_provider => "settings.group.primary_provider", "Model Connections";
     settings_group_web_search => "settings.group.web_search", "Web Search";
     settings_group_limits => "settings.group.limits", "Execution Limits";
     settings_group_conversations => "settings.group.conversations", "Conversations";
@@ -573,8 +596,8 @@ labels! {
     settings_contrast_desc => "settings.contrast.desc", "Strengthen borders, dividers, control separation, and secondary text contrast.";
     settings_reasoning_desc => "settings.reasoning.desc", "Controls how deeply reasoning models think before replying.";
     settings_temperature_desc => "settings.temperature.desc", "Higher values increase variety. Double-click the slider to reset to 0.7.";
-    settings_session_override_reset => "settings.session_override.reset", "Clear override";
-    provider_chatgpt_desc => "provider.chatgpt.desc", "Use your ChatGPT Plus or Pro plan directly with browser sign-in.";
+    settings_session_override_reset => "settings.session_override.reset", "Use default";
+    provider_subscriptions_desc => "provider.subscriptions.desc", "Connect ChatGPT, GitHub Copilot, or OpenCode Go.";
     provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, or a compatible endpoint.";
     provider_not_configured => "provider.not_configured", "Not connected";
     settings_max_iterations_desc => "settings.max_iterations.desc", "Maximum consecutive tool rounds per assistant turn (1–50).";
@@ -806,7 +829,7 @@ impl Language {
         phrase!(
             self,
             "settings.session_override.note",
-            "Session override active: {model} (via /switch)",
+            "This chat: {model}",
             model
         )
     }
@@ -1178,7 +1201,7 @@ impl Language {
         phrase!(
             self,
             "switch.changed",
-            "Session model: {model} (not saved to Settings)",
+            "Model for this chat: {model}",
             model
         )
     }
@@ -1821,6 +1844,7 @@ impl Language {
             "low" => self.reasoning_low(),
             "medium" => self.reasoning_med(),
             "high" => self.reasoning_high(),
+            "xhigh" => term!(self, "effort.xhigh", "Extra high"),
             "max" => self.reasoning_max(),
             _ => term!(self, "effort.none", "None"),
         }

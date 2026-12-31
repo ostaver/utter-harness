@@ -146,11 +146,13 @@ type NavRectCell = Rc<Cell<Option<(f32, f32)>>>;
 pub struct SettingsUiState {
     pub active_tab: SettingsTab,
     pub confirm_reset: bool,
+    pub confirm_profile_removal: Option<usize>,
     modal_anim: Option<(MotionTrack, MotionCue)>,
     pub(super) pane_opened_at: Option<Instant>,
     pub(super) pane_dir: f32,
     search_results_opened_at: Option<Instant>,
     last_search_sig: String,
+    provider_editor: Option<ProviderMode>,
     provider_body_opened_at: Option<Instant>,
     usage_bars_opened_at: Option<Instant>,
     nav_container_top: Rc<Cell<f32>>,
@@ -202,11 +204,13 @@ impl Default for SettingsUiState {
         Self {
             active_tab: SettingsTab::default(),
             confirm_reset: false,
+            confirm_profile_removal: None,
             modal_anim: None,
             pane_opened_at: None,
             pane_dir: 0.0,
             search_results_opened_at: None,
             last_search_sig: String::new(),
+            provider_editor: None,
             provider_body_opened_at: None,
             usage_bars_opened_at: None,
             nav_container_top: Rc::new(Cell::new(0.0)),
@@ -267,6 +271,7 @@ impl SettingsUiState {
         self.pane_dir = if mode.animated() { 1.0 } else { 0.0 };
         self.usage_bars_opened_at =
             (mode.animated() && self.active_tab == SettingsTab::Usage).then_some(now);
+        self.provider_editor = None;
         self.provider_body_opened_at = None;
         self.search_results_opened_at = None;
         self.initialized_live = false;
@@ -438,15 +443,12 @@ impl SettingsUiState {
             self.scroll_theme_menu_into_view.set(false);
         }
         self.active_tab = tab;
-        self.confirm_reset = false;
+        self.cancel_reset();
     }
 
     pub(super) fn trigger_provider_body(&mut self, now: Instant, mode: MotionMode) {
+        self.confirm_profile_removal = None;
         self.provider_body_opened_at = mode.animated().then_some(now);
-    }
-
-    pub(super) fn trigger_usage_bars(&mut self, now: Instant, mode: MotionMode) {
-        self.usage_bars_opened_at = mode.animated().then_some(now);
     }
 
     pub(super) fn trigger_value_pulse(
@@ -606,9 +608,10 @@ impl SettingsUiState {
         self.confirm_reset = true;
     }
 
-    /// Clears an armed reset confirmation, returning `true` if one was active.
+    /// Dismiss the pending destructive action on Escape, search or navigation.
     pub fn cancel_reset(&mut self) -> bool {
-        std::mem::replace(&mut self.confirm_reset, false)
+        let removing = self.confirm_profile_removal.take().is_some();
+        std::mem::take(&mut self.confirm_reset) || removing
     }
 
     pub(super) fn sync_performance(&mut self, style: Option<(UtterTheme, Language)>, cx: &mut App) {
@@ -623,7 +626,7 @@ impl SettingsUiState {
     /// Resets transient confirmation and animation state when Settings closes while preserving `active_tab`.
     pub fn on_close(&mut self) {
         self.performance = None;
-        self.confirm_reset = false;
+        self.cancel_reset();
         self.recording_quick_hotkey = false;
         self.quick_hotkey_record_hint = None;
         self.modal_anim = None;
@@ -883,7 +886,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Model,
             title: text.model(),
             description: text.settings_sub_model(),
-            keywords: "model default catalog switch refresh gpt claude deepseek mistral ollama",
+            keywords: "model default catalog switch provider connection refresh gpt claude deepseek mistral ollama",
         },
         SettingsSearchEntry {
             id: "reasoning",
@@ -911,7 +914,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Providers,
             title: text.provider_connection(),
             description: text.settings_sub_providers(),
-            keywords: "provider chatgpt oauth sign in api key openai anthropic claude gemini google xai grok mistral openrouter deepseek groq moonshot zai minimax together fireworks cerebras nvidia github copilot opencode subq local ollama llama.cpp custom base url preset",
+            keywords: "provider subscriptions plans profiles saved connections add switch remove chatgpt oauth sign in api key openai anthropic claude gemini google xai grok mistral openrouter deepseek groq moonshot zai minimax together fireworks cerebras nvidia github copilot opencode go subq local ollama llama.cpp custom base url preset",
         },
         SettingsSearchEntry {
             id: "web-search",
@@ -1329,6 +1332,7 @@ impl UtterApp {
         cx: &Context<Self>,
     ) -> bool {
         let mode = self.settings.motion;
+        let show_pick = self.editing_chat_model && self.chat_pick().is_some();
         if !mode.animated() {
             self.settings_ui.prune_settled(now, mode);
             self.settings_ui.predictions_expand = if self.settings.composer.predictions {
@@ -1343,12 +1347,8 @@ impl UtterApp {
             };
             self.settings_ui.model_menu_p = if self.model_dropdown_open { 1.0 } else { 0.0 };
             self.settings_ui.theme_menu_p = if self.theme_dropdown_open { 1.0 } else { 0.0 };
-            self.settings_ui.override_banner_p = if self.session_model_override.is_some() {
-                1.0
-            } else {
-                0.0
-            };
-            if self.session_model_override.is_none() {
+            self.settings_ui.override_banner_p = if show_pick { 1.0 } else { 0.0 };
+            if !show_pick {
                 self.settings_ui.override_banner_label = None;
             }
             self.settings_ui.harness_expand = if self.settings.harness_enabled {
@@ -1422,12 +1422,9 @@ impl UtterApp {
             } else {
                 0.0
             };
-            self.settings_ui.override_banner_p = if self.session_model_override.is_some() {
-                1.0
-            } else {
-                0.0
-            };
-            self.settings_ui.override_banner_label = self.session_model_override.clone();
+            self.settings_ui.override_banner_p = if show_pick { 1.0 } else { 0.0 };
+            self.settings_ui.override_banner_label =
+                show_pick.then(|| self.effective_model().to_owned());
             self.settings_ui.search_mode_p = if searching { 1.0 } else { 0.0 };
             self.settings_ui.search_clear_p = if self.settings_search_query.is_empty() {
                 0.0
@@ -1448,15 +1445,17 @@ impl UtterApp {
             self.settings_ui.input_focus.clear();
         }
 
-        // Remember latest session override label while banner smoothly collapses.
-        if let Some(ov) = &self.session_model_override
-            && self.settings_ui.override_banner_label.as_deref() != Some(ov.as_str())
+        if show_pick
+            && self.settings_ui.override_banner_label.as_deref() != Some(self.effective_model())
         {
-            self.settings_ui.override_banner_label = Some(ov.clone());
+            self.settings_ui.override_banner_label = Some(self.effective_model().to_owned());
         }
 
-        let prov_mode = self.effective_provider_mode();
-        let usage_checking_active = self.usage_checking_active();
+        let prov_mode = self
+            .settings_ui
+            .provider_editor
+            .unwrap_or_else(|| self.effective_provider_mode());
+        let usage_checking = self.usage_checking_any();
         let ui = &mut self.settings_ui;
         running |= mode.approach(
             MotionCue::SettingsNav,
@@ -1524,7 +1523,7 @@ impl UtterApp {
         running |= mode.approach(
             MotionCue::SettingsAccordion,
             &mut ui.override_banner_p,
-            self.session_model_override.is_some(),
+            show_pick,
             dt,
         );
         running |= mode.approach(
@@ -1661,7 +1660,7 @@ impl UtterApp {
             || ui.provider_body_opened_at.is_some()
             || ui.usage_bars_opened_at.is_some()
             || !ui.value_pulses.is_empty()
-            || (usage_checking_active && ui.active_tab == SettingsTab::Usage)
+            || (usage_checking && ui.active_tab == SettingsTab::Usage)
             || (matches!(
                 self.update_state,
                 UpdateState::Checking | UpdateState::Verifying | UpdateState::Installing
@@ -2130,6 +2129,8 @@ impl UtterApp {
             .child(
                 div()
                     .id("settings-modal-card")
+                    .track_focus(&self.settings_focus)
+                    .tab_group()
                     .aria_label(text.settings())
                     .mt(px(rise * travel))
                     .opacity(p)
@@ -4842,36 +4843,48 @@ impl UtterApp {
             )
         };
 
-        let default_model = self.effective_default_model().to_string();
-        let local = self.effective_provider_mode() == ProviderMode::Local;
+        let chat_scope = self.editing_chat_model;
+        let pick = self.chat_pick().filter(|_| chat_scope);
+        let selection = if chat_scope {
+            self.model_selection()
+        } else {
+            self.global_selection()
+        };
+        let local = selection.mode == ProviderMode::Local;
+        let models = self.models_for(pick);
+        let default_model = if pick.is_some() {
+            crate::provider::default_for(&self.env, selection.mode, selection.base_url, models)
+        } else {
+            self.effective_default_model()
+        }
+        .to_owned();
+        let selected_model = pick.map_or(&self.settings.model, |p| &p.model).clone();
         let mut model_choices = if local {
             Vec::new()
         } else {
             vec![(String::new(), text.server_default(&default_model))]
         };
-        for m in &self.models {
-            if local || m.id != default_model {
+        for m in models {
+            if local || m.id != default_model || selected_model == default_model {
                 model_choices.push((m.id.clone(), m.id.clone()));
             }
         }
 
         let selected_label = model_choices
             .iter()
-            .find(|(val, _)| *val == self.settings.model)
+            .find(|(val, _)| *val == selected_model)
             .map(|(_, lbl)| lbl.clone())
             .unwrap_or_else(|| {
-                if local {
-                    self.local_status().map(str::to_string).unwrap_or_else(|| {
-                        if self.settings.model.is_empty() {
-                            self.settings.local_runtime.label().to_string()
-                        } else {
-                            self.settings.model.clone()
-                        }
-                    })
-                } else if self.settings.model.is_empty() {
-                    text.server_default(&default_model)
+                if selection.base_url.is_empty() {
+                    text.chat_provider_missing().to_owned()
+                } else if !selected_model.is_empty() {
+                    selected_model.clone()
+                } else if local {
+                    self.local_status()
+                        .unwrap_or_else(|| selection.local_runtime.label())
+                        .to_owned()
                 } else {
-                    self.settings.model.clone()
+                    text.server_default(&default_model)
                 }
             });
         let now = Instant::now();
@@ -4897,16 +4910,28 @@ impl UtterApp {
         ];
         let effort = choices
             .iter()
-            .find(|c| c.value == self.settings.reasoning_effort)
+            .find(|c| {
+                c.value == pick.map_or(self.settings.reasoning_effort.as_str(), |p| &p.effort)
+            })
             .map(|c| c.value);
         let reasoning_control = self.inline_selector(
             Selector::Reasoning,
             effort,
             choices,
             |this, value, cx| {
-                value.clone_into(&mut this.settings.reasoning_effort);
-                this.persist();
-                cx.notify();
+                if this.editing_chat_model {
+                    this.set_chat_effort(value, cx);
+                } else {
+                    if this.effective_provider_mode() == ProviderMode::ChatGpt
+                        && this.settings.model.is_empty()
+                        && !value.is_empty()
+                    {
+                        this.settings.model = this.global_selection().model.to_owned();
+                    }
+                    value.clone_into(&mut this.settings.reasoning_effort);
+                    this.persist();
+                    cx.notify();
+                }
             },
             theme,
             cx,
@@ -4926,19 +4951,70 @@ impl UtterApp {
         let knob_lift = temp_drag_p.max(hp_temp_knob);
         let ov_p = self.settings_ui.override_banner_p;
         let ov_h = self.settings_ui.override_banner_h.clone();
-        let ov_label = self
-            .session_model_override
-            .clone()
+        let ov_live = chat_scope && self.chat_pick().is_some();
+        let ov_label = ov_live
+            .then(|| self.effective_model().to_owned())
             .or_else(|| self.settings_ui.override_banner_label.clone());
-        let ov_live = self.session_model_override.is_some();
 
-        let active_model = self.effective_model();
+        let mut scopes = div().flex().flex_wrap().gap_1p5();
+        for (chat, label) in [
+            (true, text.model_this_chat()),
+            (false, text.model_new_chats()),
+        ] {
+            scopes = scopes.child(self.provider_button(
+                format!("set:model-scope:{chat}"),
+                label.into(),
+                chat_scope == chat,
+                theme,
+                cx,
+                move |this, _, cx| {
+                    this.editing_chat_model = chat;
+                    this.model_dropdown_open = false;
+                    this.pending_settings_focus = true;
+                    cx.notify();
+                },
+            ));
+        }
+        let current = if chat_scope {
+            self.chat_provider()
+        } else {
+            self.current_provider()
+        };
+        let mut connections = div().flex().flex_wrap().gap_1p5();
+        for (index, (connection, label)) in self.provider_choices().into_iter().enumerate() {
+            let selected = connection == current;
+            connections = connections.child(self.provider_button(
+                format!("set:model-provider:{index}"),
+                label.into(),
+                selected,
+                theme,
+                cx,
+                move |this, _, cx| {
+                    if !selected {
+                        if chat_scope {
+                            this.choose_chat_model(connection.clone(), None, cx);
+                            this.model_dropdown_open = true;
+                        } else {
+                            this.choose_provider(&connection, cx);
+                        }
+                    }
+                },
+            ));
+        }
+
+        let active_model = if chat_scope {
+            self.effective_model()
+        } else {
+            self.global_selection().model
+        };
         let model_picker_block = div()
             .px_4()
             .py_3()
             .flex()
             .flex_col()
             .gap_2p5()
+            .child(scopes)
+            .child(connections)
             .child(
                 div()
                     .flex()
@@ -5014,13 +5090,17 @@ impl UtterApp {
                         cx.listener(|this, h: &bool, _, cx| {
                             this.set_hover("set:model-refresh", *h, cx);
                         }),
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(move |this, _, _, cx| {
                             if !this.settings_open {
                                 return;
                             }
                             cx.stop_propagation();
                             this.pending_settings_focus = true;
-                            this.refresh_models(cx);
+                            if chat_scope {
+                                this.refresh_catalog(this.chat_provider(), cx);
+                            } else {
+                                this.refresh_models(cx);
+                            }
                             let msg = this.settings.language.toast_refreshing_models();
                             this.show_toast(msg, None, cx);
                         }),
@@ -5039,7 +5119,9 @@ impl UtterApp {
                 )
             })
             .when_some(
-                self.models.iter().find(|m| m.id == active_model),
+                self.models_for(self.chat_pick().filter(|_| chat_scope))
+                    .iter()
+                    .find(|m| m.id == active_model),
                 |el, model| {
                     let meta = &model.metadata;
                     let mut fields = Vec::new();
@@ -5116,9 +5198,7 @@ impl UtterApp {
                                             }
                                             cx.stop_propagation();
                                             this.pending_settings_focus = true;
-                                            this.session_model_override = None;
-                                            this.cancel_prediction();
-                                            cx.notify();
+                                            this.set_chat_pick(None, cx);
                                         }),
                                     )
                                 })
@@ -5163,7 +5243,7 @@ impl UtterApp {
                         })
                         .children(model_choices.into_iter().enumerate().map(
                             |(i, (val, label))| {
-                                let selected = self.settings.model == val;
+                                let selected = selected_model == val;
                                 let val_clone = val.clone();
                                 let key = format!(
                                     "set:model-opt:{}",
@@ -5202,16 +5282,26 @@ impl UtterApp {
                                                 }
                                                 cx.stop_propagation();
                                                 this.pending_settings_focus = true;
-                                                this.settings.model = val_clone.clone();
-                                                if this.effective_provider_mode()
-                                                    == ProviderMode::Local
-                                                {
-                                                    this.settings.local_model = val_clone.clone();
-                                                }
-                                                this.session_model_override = None;
                                                 this.model_dropdown_open = false;
-                                                this.persist();
-                                                cx.notify();
+                                                if chat_scope {
+                                                    this.choose_chat_model(
+                                                        this.chat_provider(),
+                                                        Some(val_clone.clone()),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.settings.model.clone_from(&val_clone);
+                                                    if this.effective_provider_mode()
+                                                        == ProviderMode::Local
+                                                    {
+                                                        this.settings
+                                                            .local_model
+                                                            .clone_from(&val_clone);
+                                                    }
+                                                    this.cancel_prediction();
+                                                    this.persist();
+                                                    cx.notify();
+                                                }
                                             }),
                                         )
                                     })
@@ -5487,7 +5577,6 @@ impl UtterApp {
                         this.settings.local_runtime = choice;
                         this.settings.model.clear();
                         this.settings.local_model.clear();
-                        this.session_model_override = None;
                         this.cancel_prediction();
                         this.persist();
                     }
@@ -5580,7 +5669,6 @@ impl UtterApp {
                         cx.stop_propagation();
                         this.settings.model = name.clone();
                         this.settings.local_model = name.clone();
-                        this.session_model_override = None;
                         this.cancel_prediction();
                         this.persist();
                         cx.notify();
@@ -5589,6 +5677,242 @@ impl UtterApp {
         }
         panel = panel.child(list);
         panel.into_any_element()
+    }
+
+    fn provider_button(
+        &self,
+        id: String,
+        label: SharedString,
+        accent: bool,
+        theme: UtterTheme,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let hp = self.hover_p(&id, HOVER_CONTROL, cx);
+        settings_tab_target(&self.settings_ui.body_scroll)
+            .id(id.clone())
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label(label.clone())
+            .cursor_pointer()
+            .max_w_full()
+            .px_2p5()
+            .py_1p5()
+            .rounded(radius::MD)
+            .border(px(theme.border_width()))
+            .border_color(hover_mix(theme.hairline(), theme.border_strong(), hp))
+            .bg(if accent {
+                hover_mix(theme.accent_soft, theme.surface_2, hp * 0.35)
+            } else {
+                hover_mix(theme.bg, theme.surface_2, hp)
+            })
+            .focus_visible(|s| s.border_color(theme.accent_ink))
+            .text_size(typography::SM)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if accent { theme.accent_ink } else { theme.fg })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(&id, *hovered, cx);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.settings_open {
+                    cx.stop_propagation();
+                    action(this, window, cx);
+                    cx.notify();
+                }
+            }))
+            .child(div().truncate().child(label))
+    }
+
+    fn saved_api_profiles(
+        &self,
+        theme: UtterTheme,
+        editor: &ScrollAnchor,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text = self.settings.language;
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .child(field_label(theme, text.provider_saved()));
+        for (index, profile) in self.settings.api_profiles.iter().enumerate() {
+            let base = if profile.base_url.trim().is_empty() {
+                &self.env.api_base_url
+            } else {
+                &profile.base_url
+            };
+            let summary = api_profile_summary(
+                theme,
+                text,
+                base,
+                &profile.model,
+                !profile.api_key.trim().is_empty(),
+                !self.env.effective_profile_key(profile).is_empty(),
+            );
+            let confirming = self.settings_ui.confirm_profile_removal == Some(index);
+            let mut actions = div().flex().flex_wrap().gap_1p5();
+            if confirming {
+                actions = actions.child(self.provider_button(
+                    format!("set:confirm-remove:{index}"),
+                    text.settings_remove().into(),
+                    true,
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        if this.settings_ui.confirm_profile_removal.take() == Some(index) {
+                            this.pending_settings_focus = true;
+                            this.remove_api_profile(index, cx);
+                        }
+                    },
+                ));
+            } else {
+                let editor = editor.clone();
+                actions = actions.child(self.provider_button(
+                    format!("set:switch:{index}"),
+                    text.provider_switch().into(),
+                    true,
+                    theme,
+                    cx,
+                    move |this, window, cx| {
+                        this.settings_ui.confirm_profile_removal = None;
+                        this.pending_settings_focus = true;
+                        this.activate_api_profile(index, cx);
+                        editor.scroll_to(window, cx);
+                    },
+                ));
+            }
+            actions = actions.child(
+                self.provider_button(
+                    format!("set:remove:{index}"),
+                    if confirming {
+                        text.cancel()
+                    } else {
+                        text.settings_remove()
+                    }
+                    .into(),
+                    false,
+                    theme,
+                    cx,
+                    move |this, _, _| {
+                        this.settings_ui.confirm_profile_removal = (!confirming).then_some(index);
+                    },
+                ),
+            );
+            list = list.child(
+                div()
+                    .py_2()
+                    .when(index > 0, |el| {
+                        el.border_t(px(theme.border_width()))
+                            .border_color(theme.hairline())
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(summary)
+                            .child(actions),
+                    )
+                    .when(confirming, |el| {
+                        el.child(
+                            div()
+                                .text_size(typography::SM)
+                                .text_color(theme.danger)
+                                .child(text.provider_remove_prompt()),
+                        )
+                    }),
+            );
+        }
+        list
+    }
+
+    fn subscription_rows(
+        &self,
+        indicators: &ProviderIndicators,
+        theme: UtterTheme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text = self.settings.language;
+        let mut rows = div().flex().flex_col().gap_3();
+        for provider in crate::providers::registry::api_presets() {
+            let (plan, hint) = match provider.id {
+                "github-copilot" => (indicators.copilot, text.provider_copilot_hint()),
+                "opencode-go" => (indicators.go, text.provider_go_hint()),
+                _ => continue,
+            };
+            let action = self.provider_button(
+                format!("set:plan:{}", provider.id),
+                if plan.configured {
+                    text.provider_manage()
+                } else {
+                    text.provider_connect()
+                }
+                .into(),
+                !plan.configured,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.settings_ui.provider_editor = Some(ProviderMode::ApiKey);
+                    this.settings_ui
+                        .trigger_provider_body(Instant::now(), this.settings.motion);
+                    match plan.profile {
+                        Some(PlanProfile::Current) => {
+                            this.set_provider_mode(ProviderMode::ApiKey, cx)
+                        }
+                        Some(PlanProfile::Saved(index)) => this.activate_api_profile(index, cx),
+                        None => this.apply_provider_preset(provider.base_url, cx),
+                    }
+                    this.pending_settings_focus = false;
+                    let focus = this.api_key_input.read(cx).focus_handle.clone();
+                    focus.focus(window, cx);
+                },
+            );
+            rows = rows.child(
+                div()
+                    .border_t(px(theme.border_width()))
+                    .border_color(theme.hairline())
+                    .pt_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_size(typography::SM)
+                            .text_color(theme.muted)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(typography::MD)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .child(provider.label),
+                                    )
+                                    .child(if plan.configured {
+                                        text.provider_key_set()
+                                    } else {
+                                        text.provider_not_configured()
+                                    }),
+                            )
+                            .child(hint),
+                    )
+                    .child(action),
+            );
+        }
+        rows
     }
 
     fn render_settings_providers_pane(
@@ -5605,22 +5929,25 @@ impl UtterApp {
         let prov_body_at = self.settings_ui.provider_body_opened_at;
         let caret = self.caret_on();
         let interactive = self.settings_open;
-        let mode = self.effective_provider_mode();
-        let hp_refresh_models = self.hover_p("set:refresh-models", HOVER_CONTROL, cx);
+        let default = self.effective_provider_mode();
+        let mode = self.settings_ui.provider_editor.unwrap_or(default);
+        let indicators = ProviderIndicators::new(&self.settings, &self.env);
 
         let mut connection_cards = div().flex().gap_3();
-        for (choice, id, hover_key, sel_key, icon, title, desc) in [
+        for (choice, configured, id, hover_key, sel_key, icon, title, desc) in [
             (
                 ProviderMode::ChatGpt,
-                "settings-provider-chatgpt",
+                indicators.subscriptions(),
+                "settings-provider-subscriptions",
                 "set:prov:chatgpt",
                 "prov:chatgpt",
                 "icons/sparkles.svg",
-                text.chatgpt_mode(),
-                text.provider_chatgpt_desc(),
+                text.provider_subscriptions(),
+                text.provider_subscriptions_desc(),
             ),
             (
                 ProviderMode::Local,
+                indicators.local,
                 "settings-provider-local",
                 "set:prov:local",
                 "prov:local",
@@ -5630,6 +5957,7 @@ impl UtterApp {
             ),
             (
                 ProviderMode::ApiKey,
+                indicators.api_key,
                 "settings-provider-apikey",
                 "set:prov:apikey",
                 "prov:apikey",
@@ -5643,8 +5971,12 @@ impl UtterApp {
             let hp = self.hover_p(hover_key, HOVER_CARD, cx);
             connection_cards =
                 connection_cards.child(
-                    div()
+                    settings_tab_target(&self.settings_ui.body_scroll)
                         .id(id)
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(title)
+                        .focus_visible(|s| s.border_color(theme.accent_ink))
                         .cursor_pointer()
                         .flex_1()
                         .min_w_0()
@@ -5672,17 +6004,17 @@ impl UtterApp {
                         .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                             this.set_hover(hover_key, *h, cx);
                         }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if !this.settings_open {
-                                    return;
-                                }
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.settings_open {
                                 cx.stop_propagation();
+                                this.settings_ui.provider_editor = Some(choice);
+                                this.settings_ui
+                                    .trigger_provider_body(Instant::now(), this.settings.motion);
                                 this.pending_settings_focus = true;
-                                this.set_provider_mode(choice, cx);
-                            }),
-                        )
+                                cx.notify();
+                            }
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -5700,8 +6032,8 @@ impl UtterApp {
                                             hover_mix(theme.accent_ink, theme.on_accent, sel),
                                         )),
                                 )
-                                .when(sel > 0.01, |el| {
-                                    el.child(render_animated_check_badge(16.0, sel, motion, theme))
+                                .when(configured, |el| {
+                                    el.child(render_animated_check_badge(16.0, 1.0, motion, theme))
                                 }),
                         )
                         .child(
@@ -5727,7 +6059,69 @@ impl UtterApp {
                 );
         }
 
-        let primary_body = if mode == ProviderMode::Local {
+        let primary_body = if mode != default && mode != ProviderMode::ChatGpt {
+            // These controls edit the global catalog and inputs. Browsing a card
+            // must not swap the active connection or refresh another account.
+            let editor = ScrollAnchor::for_handle(self.settings_ui.body_scroll.clone());
+            let summary = if mode == ProviderMode::Local {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .text_size(typography::MD)
+                    .text_color(theme.fg)
+                    .child(self.settings.local_runtime.label())
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(typography::SM)
+                            .text_color(theme.muted)
+                            .child(self.settings.local_model.clone()),
+                    )
+            } else {
+                api_profile_summary(
+                    theme,
+                    text,
+                    self.env.effective_api_base_url(&self.settings),
+                    &self.settings.api_model,
+                    !self.settings.api_key.trim().is_empty(),
+                    !self.env.effective_api_key(&self.settings).is_empty(),
+                )
+            };
+            div()
+                .id("provider-preview")
+                .anchor_scroll(Some(editor.clone()))
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(summary)
+                        .child(self.provider_button(
+                            "set:provider-default".into(),
+                            text.provider_edit_default().into(),
+                            true,
+                            theme,
+                            cx,
+                            move |this, _, cx| {
+                                this.pending_settings_focus = true;
+                                this.set_provider_mode(mode, cx);
+                            },
+                        )),
+                )
+                .when(
+                    mode == ProviderMode::ApiKey && !self.settings.api_profiles.is_empty(),
+                    |el| el.child(self.saved_api_profiles(theme, &editor, cx)),
+                )
+                .into_any_element()
+        } else if mode == ProviderMode::Local {
             self.local_controls(cx)
         } else if mode == ProviderMode::ChatGpt {
             let signed_in = self.settings.chatgpt_auth.is_signed_in();
@@ -5778,8 +6172,12 @@ impl UtterApp {
                             .gap_1p5()
                             .child(settings_action_btn(
                                 "set-chatgpt-refresh",
-                                text.refresh_models(),
-                                hp_refresh_models,
+                                if default == ProviderMode::ChatGpt {
+                                    text.refresh_models()
+                                } else {
+                                    text.provider_switch()
+                                },
+                                self.hover_p("set:refresh-models", HOVER_CONTROL, cx),
                                 true,
                                 theme,
                                 cx.listener(|this, h: &bool, _, cx| {
@@ -5791,9 +6189,13 @@ impl UtterApp {
                                     }
                                     cx.stop_propagation();
                                     this.pending_settings_focus = true;
-                                    this.refresh_models(cx);
-                                    let msg = this.settings.language.toast_refreshing_models();
-                                    this.show_toast(msg, None, cx);
+                                    if this.effective_provider_mode() == ProviderMode::ChatGpt {
+                                        this.refresh_models(cx);
+                                        let msg = this.settings.language.toast_refreshing_models();
+                                        this.show_toast(msg, None, cx);
+                                    } else {
+                                        this.set_provider_mode(ProviderMode::ChatGpt, cx);
+                                    }
                                 }),
                             ))
                             .child(settings_action_btn(
@@ -5898,7 +6300,7 @@ impl UtterApp {
                                     .min_w_0()
                                     .text_size(typography::MD)
                                     .text_color(theme.muted)
-                                    .child(text.chatgpt_not_signed_in()),
+                                    .child(text.provider_not_configured()),
                             )
                             .child(
                                 div()
@@ -5950,6 +6352,13 @@ impl UtterApp {
                 .flex()
                 .flex_col()
                 .gap_2p5()
+                .child(
+                    div()
+                        .text_size(typography::SM)
+                        .text_color(theme.muted)
+                        .child(text.provider_subscription_hint()),
+                )
+                .child(field_label(theme, text.chatgpt_mode()))
                 .child(status_row)
                 .child(
                     div()
@@ -5958,9 +6367,19 @@ impl UtterApp {
                         .text_color(theme.muted)
                         .child(text.chatgpt_plan_hint()),
                 )
+                .child(self.subscription_rows(&indicators, theme, cx))
                 .into_any_element()
         } else {
+            let editor = ScrollAnchor::for_handle(self.settings_ui.body_scroll.clone());
             let effective_base = self.env.effective_api_base_url(&self.settings);
+            let summary = api_profile_summary(
+                theme,
+                text,
+                effective_base,
+                self.global_selection().model,
+                !self.settings.api_key.trim().is_empty(),
+                !self.env.effective_api_key(&self.settings).is_empty(),
+            );
             let resolved_preset = crate::providers::registry::resolve(effective_base).map(|p| p.id);
             let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
             for provider in crate::providers::registry::api_presets() {
@@ -5975,9 +6394,14 @@ impl UtterApp {
                     self.hover_p(&hover_key, HOVER_CONTROL, cx)
                 };
                 let hover_id = hover_key.clone();
+                let editor = editor.clone();
                 preset_row = preset_row.child(
-                    div()
+                    settings_tab_target(&self.settings_ui.body_scroll)
                         .id(hover_id)
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(label)
+                        .focus_visible(|s| s.bg(theme.accent_soft).text_color(theme.accent_ink))
                         .cursor_pointer()
                         .px_2p5()
                         .py_1()
@@ -6004,17 +6428,17 @@ impl UtterApp {
                         .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                             this.set_hover(&hover_key, *h, cx);
                         }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                if !this.settings_open {
-                                    return;
-                                }
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.settings_open {
                                 cx.stop_propagation();
+                                this.settings_ui.confirm_profile_removal = None;
                                 this.pending_settings_focus = true;
                                 this.apply_provider_preset(url, cx);
-                            }),
-                        )
+                                editor.scroll_to(window, cx);
+                                cx.notify();
+                            }
+                        }))
                         .child(label),
                 );
             }
@@ -6040,7 +6464,10 @@ impl UtterApp {
                 window,
                 cx,
             );
+            let add_editor = editor.clone();
             div()
+                .id("api-profile-editor")
+                .anchor_scroll(Some(editor.clone()))
                 .px_4()
                 .py_3()
                 .flex()
@@ -6049,44 +6476,32 @@ impl UtterApp {
                 .child(
                     div()
                         .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap_3()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(field_label(theme, text.provider_presets()))
-                                .child(preset_row)
-                                .child(
-                                    div()
-                                        .text_size(typography::CAPTION)
-                                        .text_color(theme.muted)
-                                        .child(text.provider_api_key_note()),
-                                ),
+                                .px_2()
+                                .py_1()
+                                .rounded(radius::SM)
+                                .bg(theme.accent_soft)
+                                .text_color(theme.accent_ink)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(typography::CAPTION)
+                                .child(text.provider_active()),
                         )
-                        .child(settings_action_btn(
-                            "refresh-models-btn",
-                            text.refresh_models(),
-                            hp_refresh_models,
-                            true,
+                        .child(summary)
+                        .child(self.provider_button(
+                            "refresh-models-btn".into(),
+                            text.refresh_models().into(),
+                            false,
                             theme,
-                            cx.listener(|this, h: &bool, _, cx| {
-                                this.set_hover("set:refresh-models", *h, cx);
-                            }),
-                            cx.listener(|this, _, _, cx| {
-                                if !this.settings_open {
-                                    return;
-                                }
-                                cx.stop_propagation();
-                                this.pending_settings_focus = true;
+                            cx,
+                            |this, _, cx| {
                                 this.refresh_models(cx);
                                 let msg = this.settings.language.toast_refreshing_models();
                                 this.show_toast(msg, None, cx);
-                            }),
+                            },
                         )),
                 )
                 .child(f_api_url)
@@ -6099,6 +6514,58 @@ impl UtterApp {
                             .child(text.reenter_key()),
                     )
                 })
+                .when(!self.settings.api_profiles.is_empty(), |el| {
+                    el.child(self.saved_api_profiles(theme, &editor, cx))
+                })
+                .child(
+                    div()
+                        .border_t(px(theme.border_width()))
+                        .border_color(theme.hairline())
+                        .pt_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(group_heading(theme, text.provider_presets()))
+                                .child(self.provider_button(
+                                    "set:add-api".into(),
+                                    text.provider_custom().into(),
+                                    true,
+                                    theme,
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.settings_ui.confirm_profile_removal = None;
+                                        this.add_api_profile(cx);
+                                        add_editor.scroll_to(window, cx);
+                                        this.pending_settings_focus = false;
+                                        let focus =
+                                            this.api_base_url_input.read(cx).focus_handle.clone();
+                                        focus.focus(window, cx);
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(typography::SM)
+                                .line_height(typography::LEADING_SNUG)
+                                .text_color(theme.muted)
+                                .child(text.provider_preset_hint()),
+                        )
+                        .child(preset_row)
+                        .child(
+                            div()
+                                .text_size(typography::CAPTION)
+                                .line_height(typography::LEADING_SNUG)
+                                .text_color(theme.muted)
+                                .child(text.provider_api_key_note()),
+                        ),
+                )
                 .into_any_element()
         };
 
@@ -6293,16 +6760,31 @@ impl UtterApp {
         bars_at: Option<Instant>,
         compact: bool,
     ) -> Div {
+        let report = self.active_usage_report();
+        let provider = report
+            .quota
+            .map(|q| q.provider_label.clone())
+            .unwrap_or_else(|| self.active_provider_summary());
+        self.render_provider_usage(theme, bars_at, compact, provider, &report)
+    }
+
+    fn render_provider_usage(
+        &self,
+        theme: UtterTheme,
+        bars_at: Option<Instant>,
+        compact: bool,
+        provider: String,
+        usage: &crate::usage::Report<'_>,
+    ) -> Div {
         use crate::usage::{QuotaError, QuotaSource};
 
         let text = self.settings.language;
-        let quota = self.active_usage_quota();
-        let provider = quota
-            .map(|q| q.provider_label.clone())
-            .unwrap_or_else(|| self.active_provider_summary());
+        let quota = usage.quota;
         let now = chrono::Utc::now();
-        let status = self.active_usage_error().map(|error| match error {
-            QuotaError::Auth if self.usage_is_chatgpt() => text.usage_chatgpt_quota_signed_out(),
+        let status = usage.error.map(|error| match error {
+            QuotaError::Auth if usage.chatgpt && !self.settings.chatgpt_auth.is_signed_in() => {
+                text.usage_chatgpt_quota_signed_out()
+            }
             QuotaError::Auth => text.usage_auth(),
             QuotaError::Forbidden => text.usage_forbidden(),
             QuotaError::Network => text.usage_network(),
@@ -6362,7 +6844,7 @@ impl UtterApp {
                     .items_center()
                     .gap_x_2()
                     .gap_y_1()
-                    .when(self.usage_checking_active(), |el| {
+                    .when(usage.checking, |el| {
                         let alpha = if self.settings.motion.animated() {
                             0.72 + 0.27 * (self.decor_clock.now_s(Instant::now()) * 5.2).sin()
                         } else {
@@ -6385,10 +6867,9 @@ impl UtterApp {
                     })
                     .when_some(status, |el, message| el.child(message))
                     .when(
-                        quota.is_none() && !self.usage_checking_active() && status.is_none(),
+                        quota.is_none() && !usage.checking && status.is_none(),
                         |el| {
-                            if self.usage_is_chatgpt() && self.settings.chatgpt_auth.is_signed_in()
-                            {
+                            if usage.chatgpt {
                                 el.child(text.usage_chatgpt_manage_hint())
                             } else {
                                 el.child(text.usage_not_checked())
@@ -6468,69 +6949,65 @@ impl UtterApp {
         let pane_dir = self.settings_ui.pane_dir;
         let activity = self.activity_summary();
         let hp_heatmap = self.hover_p("set:usage:heatmap", HOVER_CONTROL, cx);
-        let chatgpt = self.usage_is_chatgpt();
-        let refresh = self.usage_can_refresh() && !self.usage_checking_active();
-        let quota_card = div()
-            .px_4()
-            .py_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.render_usage_report(theme, self.settings_ui.usage_bars_opened_at, false))
-            .when(chatgpt || refresh, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .when(chatgpt, |el| {
-                            el.child(settings_action_btn(
-                                "set-usage-chatgpt-link",
-                                text.usage_open_chatgpt_settings(),
-                                self.hover_p("set:usage:chatgpt", HOVER_CONTROL, cx),
-                                false,
-                                theme,
-                                cx.listener(|this, h: &bool, _, cx| {
-                                    this.set_hover("set:usage:chatgpt", *h, cx);
-                                }),
-                                cx.listener(|this, _, _, cx| {
-                                    if !this.settings_open || !this.usage_is_chatgpt() {
-                                        return;
-                                    }
-                                    cx.stop_propagation();
-                                    this.pending_settings_focus = true;
-                                    crate::theme::open_external_url(
-                                        crate::usage::CHATGPT_SETTINGS_USAGE_URL,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                        })
-                        .when(refresh, |el| {
-                            el.child(settings_action_btn(
-                                "set-usage-refresh-btn",
-                                text.usage_refresh(),
-                                self.hover_p("set:usage:refresh", HOVER_CONTROL, cx),
-                                true,
-                                theme,
-                                cx.listener(|this, h: &bool, _, cx| {
-                                    this.set_hover("set:usage:refresh", *h, cx);
-                                }),
-                                cx.listener(|this, _, _, cx| {
-                                    if !this.settings_open {
-                                        return;
-                                    }
-                                    cx.stop_propagation();
-                                    this.pending_settings_focus = true;
-                                    this.settings_ui
-                                        .trigger_usage_bars(Instant::now(), this.settings.motion);
-                                    this.refresh_usage_quota(cx);
-                                }),
-                            ))
-                        }),
-                )
-            });
+        let reports = self.settings_usage_reports();
+        let mut quota_rows = Vec::with_capacity(reports.len().max(1));
+        if reports.is_empty() {
+            quota_rows.push(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_size(typography::SM)
+                    .text_color(theme.muted)
+                    .child(text.usage_no_connections())
+                    .into_any_element(),
+            );
+        }
+        for (index, (provider, usage)) in reports.into_iter().enumerate() {
+            let report = self.render_provider_usage(
+                theme,
+                self.settings_ui.usage_bars_opened_at,
+                false,
+                provider,
+                &usage,
+            );
+            let mut row = div().px_4().py_3().flex().flex_col().gap_3().child(report);
+            if usage.chatgpt || usage.refresh.is_some() {
+                let mut actions = div().flex().flex_wrap().items_center().gap_1p5();
+                if usage.chatgpt {
+                    actions = actions.child(self.provider_button(
+                        "set:usage:chatgpt".into(),
+                        text.usage_open_chatgpt_settings().into(),
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| {
+                            if this.settings.chatgpt_auth.is_signed_in() {
+                                this.pending_settings_focus = true;
+                                crate::theme::open_external_url(
+                                    crate::usage::CHATGPT_SETTINGS_USAGE_URL,
+                                    cx,
+                                );
+                            }
+                        },
+                    ));
+                }
+                if let Some(scope) = usage.refresh {
+                    actions = actions.child(self.provider_button(
+                        format!("set:usage:refresh:{index}"),
+                        text.usage_refresh().into(),
+                        true,
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            this.pending_settings_focus = true;
+                            this.refresh_settings_usage(Some(&scope), cx);
+                        },
+                    ));
+                }
+                row = row.child(actions);
+            }
+            quota_rows.push(row.into_any_element());
+        }
 
         let kpi_card = |label: &'static str, value: String| {
             div()
@@ -6640,11 +7117,7 @@ impl UtterApp {
                 pane_at,
                 pane_dir,
                 motion,
-                settings_section_group(
-                    theme,
-                    text.settings_group_quota(),
-                    vec![quota_card.into_any_element()],
-                ),
+                settings_section_group(theme, text.settings_group_quota(), quota_rows),
             ))
             .child(settings_stagger_el(
                 1,
@@ -7314,6 +7787,164 @@ fn adjusted_prediction_timeout(ms: u64, delta: i64) -> u64 {
         .max(MIN_PREDICTION_TIMEOUT_MS)
 }
 
+// A plain GPUI scroll container doesn't reveal tab stops. Use the newly focused
+// control's bounds on Tab release, leaving subsequent manual scrolling alone.
+fn settings_tab_target(scroll: &ScrollHandle) -> Div {
+    let bounds = Rc::new(Cell::new(Bounds::default()));
+    let measured = bounds.clone();
+    let scroll = scroll.clone();
+    div()
+        .relative()
+        .child(
+            canvas(move |rect, _, _| measured.set(rect), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
+        .on_key_up(move |event: &KeyUpEvent, window, _| {
+            if event.keystroke.key != "tab" {
+                return;
+            }
+            let viewport = scroll.bounds();
+            let rect = bounds.get();
+            let above = viewport.top() + spacing::MD - rect.top();
+            let below = rect.bottom() + spacing::MD - viewport.bottom();
+            if above > px(0.0) || below > px(0.0) {
+                let offset = scroll.offset();
+                let delta = if above > px(0.0) { above } else { -below };
+                scroll.set_offset(point(offset.x, offset.y + delta));
+                window.refresh();
+            }
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanProfile {
+    Current,
+    Saved(usize),
+}
+
+#[derive(Default, Clone, Copy)]
+struct TokenPlan {
+    configured: bool,
+    profile: Option<PlanProfile>,
+}
+
+#[derive(Default)]
+struct ProviderIndicators {
+    chatgpt: bool,
+    copilot: TokenPlan,
+    go: TokenPlan,
+    local: bool,
+    api_key: bool,
+}
+
+impl ProviderIndicators {
+    fn new(settings: &crate::models::Settings, env: &crate::models::EnvConfig) -> Self {
+        let mut indicators = Self {
+            chatgpt: settings.chatgpt_auth.is_signed_in(),
+            local: settings.local_enabled || !settings.local_model.trim().is_empty(),
+            api_key: env.subq_enabled(),
+            ..Self::default()
+        };
+        indicators.record(
+            env.effective_api_base_url(settings),
+            !env.effective_api_key(settings).is_empty(),
+            PlanProfile::Current,
+        );
+        for (index, profile) in settings.api_profiles.iter().enumerate() {
+            let base = if profile.base_url.trim().is_empty() {
+                &env.api_base_url
+            } else {
+                &profile.base_url
+            };
+            indicators.record(
+                base,
+                !env.effective_profile_key(profile).is_empty(),
+                PlanProfile::Saved(index),
+            );
+        }
+        indicators
+    }
+
+    fn subscriptions(&self) -> bool {
+        self.chatgpt || self.copilot.configured || self.go.configured
+    }
+
+    fn record(&mut self, base: &str, authorized: bool, profile: PlanProfile) {
+        let plan = match crate::providers::registry::resolve(base).map(|p| p.id) {
+            Some("github-copilot") => &mut self.copilot,
+            Some("opencode-go") => &mut self.go,
+            _ => {
+                self.api_key |= authorized || crate::models::is_loopback_provider(base);
+                return;
+            }
+        };
+        // Prefer the active connection, but never let a blank duplicate hide
+        // an authorized account at the same endpoint.
+        if plan.profile.is_none() || (authorized && !plan.configured) {
+            plan.configured = authorized;
+            plan.profile = Some(profile);
+        }
+    }
+}
+
+fn api_profile_summary(
+    theme: UtterTheme,
+    text: Language,
+    base: &str,
+    model: &str,
+    configured: bool,
+    authorized: bool,
+) -> Div {
+    // Never echo arbitrary URL paths, credentials or query parameters in summaries.
+    let endpoint = crate::models::provider_origin(base)
+        .map(SharedString::from)
+        .unwrap_or_else(|| text.provider_invalid_url().into());
+    let status = match (configured, authorized) {
+        (true, true) => text.provider_key_set(),
+        (true, false) => text.provider_key_unbound(),
+        (false, true) => text.provider_key_env(),
+        (false, false) => text.provider_key_needed(),
+    };
+    let model = if model.is_empty() {
+        text.provider_auto_model()
+    } else {
+        model
+    };
+    div()
+        .flex_grow(1.0)
+        .flex_basis(px(184.0))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .truncate()
+                .text_size(typography::MD)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .child(endpoint),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .text_size(typography::CAPTION)
+                .text_color(theme.muted)
+                .child(div().font_weight(FontWeight::MEDIUM).child(status))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(FONT_MONO)
+                        .child(model.to_owned()),
+                ),
+        )
+}
+
 fn field_label(theme: UtterTheme, text: &str) -> Div {
     div()
         .text_size(typography::CAPTION)
@@ -7344,7 +7975,7 @@ fn settings_text_field(
     } else {
         static_input_preview(input, px(30.0), typography::SM, theme, cx)
     };
-    div()
+    settings_tab_target(&settings_ui.body_scroll)
         .flex()
         .flex_col()
         .gap_1()
@@ -7429,6 +8060,75 @@ mod settings_ui {
         state.select_tab(SettingsTab::Harness);
         assert_eq!(state.active_tab, SettingsTab::Harness);
         assert!(!state.confirm_reset);
+    }
+
+    #[test]
+    fn provider_indicators_track_credentials_independently_of_default() {
+        use super::{PlanProfile, ProviderIndicators};
+        use crate::models::{ApiProfile, EnvConfig, ProviderMode, Settings, provider_origin};
+
+        let mut env = EnvConfig::load();
+        env.api_key.clear();
+        env.subq_api_key.clear();
+        env.api_base_url = "https://env.example/v1".into();
+        let mut settings = Settings {
+            provider_mode: Some(ProviderMode::ChatGpt),
+            ..Default::default()
+        };
+        let empty = ProviderIndicators::new(&settings, &env);
+        assert!(!empty.subscriptions() && !empty.api_key && !empty.local);
+
+        settings.local_model = "saved-local".into();
+        settings.chatgpt_auth.refresh_token = "test-refresh".into();
+        env.api_key = "test-env".into();
+        let all = ProviderIndicators::new(&settings, &env);
+        assert!(all.subscriptions() && all.local && all.api_key);
+
+        settings.chatgpt_auth.clear();
+        settings.local_model.clear();
+        settings.local_enabled = true;
+        settings.provider_mode = Some(ProviderMode::ApiKey);
+        settings.api_base_url = "https://api.githubcopilot.com".into();
+        settings.api_key = "unbound".into();
+        settings.api_origin = provider_origin(&env.api_base_url);
+        let unbound = ProviderIndicators::new(&settings, &env);
+        assert!(!unbound.subscriptions() && !unbound.api_key && unbound.local);
+
+        let account = |base: &str| ApiProfile {
+            base_url: base.into(),
+            api_key: "test-token".into(),
+            api_origin: provider_origin(base),
+            ..Default::default()
+        };
+        settings.api_profiles = vec![
+            account("https://api.githubcopilot.com/"),
+            account("https://opencode.ai/inference/go/v1"),
+        ];
+        let plans = ProviderIndicators::new(&settings, &env);
+        assert!(plans.subscriptions() && !plans.api_key);
+        assert!(plans.copilot.configured && plans.go.configured);
+        assert_eq!(plans.copilot.profile, Some(PlanProfile::Saved(0)));
+        assert_eq!(plans.go.profile, Some(PlanProfile::Saved(1)));
+
+        settings.api_profiles.push(account("https://other.example"));
+        let mixed = ProviderIndicators::new(&settings, &env);
+        assert!(mixed.api_key && mixed.subscriptions() && mixed.local);
+    }
+
+    #[test]
+    fn leaving_profile_management_disarms_removal() {
+        let mut state = SettingsUiState::default();
+        state.select_tab(SettingsTab::Providers);
+        state.confirm_profile_removal = Some(0);
+        assert!(state.cancel_reset());
+        assert_eq!(state.confirm_profile_removal, None);
+        state.confirm_profile_removal = Some(1);
+        state.select_tab(SettingsTab::Model);
+        assert_eq!(state.confirm_profile_removal, None);
+        state.select_tab(SettingsTab::Providers);
+        state.confirm_profile_removal = Some(2);
+        state.on_close();
+        assert_eq!(state.confirm_profile_removal, None);
     }
 
     #[test]

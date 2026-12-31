@@ -2019,6 +2019,7 @@ mod tests {
             folder: None,
             tags: Vec::new(),
             forked_from: None,
+            model_pick: None,
             unloaded_meta: None,
         })
     }

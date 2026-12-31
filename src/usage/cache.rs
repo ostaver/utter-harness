@@ -71,10 +71,12 @@ impl Scope {
             }
             ProviderMode::ApiKey => {
                 let key = api_key.trim();
-                if key.is_empty() {
+                if key.is_empty() && !is_loopback_provider(base_url) {
                     return None;
                 }
-                let base = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+                // Hosts are case-insensitive; paths on a shared gateway need not be.
+                let url = reqwest::Url::parse(base_url.trim()).ok()?;
+                let base = url.as_str().trim_end_matches('/');
                 Some(hash_prefix("api", &format!("{base}\0{key}")))
             }
         }
@@ -83,8 +85,6 @@ impl Scope {
     pub(crate) fn for_route(route: &Route) -> Option<Self> {
         if let Some(auth) = route.chatgpt_auth.as_ref() {
             Self::for_selection(ProviderMode::ChatGpt, &route.base_url, "", Some(auth))
-        } else if is_loopback_provider(&route.base_url) && route.api_key.trim().is_empty() {
-            None
         } else {
             Self::for_selection(ProviderMode::ApiKey, &route.base_url, &route.api_key, None)
         }
@@ -108,6 +108,8 @@ struct PersistedEntry {
 #[derive(Debug, Default)]
 pub(crate) struct QuotaCache {
     entries: HashMap<Scope, Entry>,
+    pending: HashMap<Scope, u64>,
+    generation: u64,
 }
 
 impl QuotaCache {
@@ -139,7 +141,39 @@ impl QuotaCache {
                 },
             );
         }
-        Self { entries }
+        Self {
+            entries,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn checking(&self, scope: &Scope) -> bool {
+        self.pending.contains_key(scope)
+    }
+
+    pub(crate) fn checking_any(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn begin(&mut self, scope: &Scope) -> Option<u64> {
+        if self.checking(scope) {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.insert(scope.clone(), self.generation);
+        Some(self.generation)
+    }
+
+    pub(crate) fn retain_checks(&mut self, connected: &[Scope]) {
+        self.pending.retain(|scope, _| connected.contains(scope));
+    }
+
+    pub(crate) fn finish(&mut self, scope: &Scope, generation: u64) -> bool {
+        if self.pending.get(scope) != Some(&generation) {
+            return false;
+        }
+        self.pending.remove(scope);
+        true
     }
 
     pub(crate) fn save_snapshot_map(&self) -> Vec<(Scope, ProviderQuotaSnapshot)> {
@@ -199,7 +233,10 @@ impl QuotaCache {
             return false;
         }
         match entry.snapshot.as_ref() {
-            Some(snap) => now_ms.saturating_sub(snap.checked_at_unix_ms) >= FRESH_TTL_MS,
+            Some(snap) => {
+                snap.source == QuotaSource::ResponseHeaders
+                    || now_ms.saturating_sub(snap.checked_at_unix_ms) >= FRESH_TTL_MS
+            }
             None => true,
         }
     }
@@ -229,7 +266,15 @@ impl QuotaCache {
             QuotaSource::CodexHeaders | QuotaSource::ResponseHeaders
         );
         let entry = self.entries.entry(scope).or_default();
-        entry.snapshot = Some(snapshot);
+        // Generic request limits are a fallback, not a replacement for account data.
+        if snapshot.source != QuotaSource::ResponseHeaders
+            || !entry
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| matches!(s.source, QuotaSource::Account | QuotaSource::Balance))
+        {
+            entry.snapshot = Some(snapshot);
+        }
         if is_live_headers
             && matches!(
                 entry.last_error,
@@ -360,11 +405,42 @@ mod tests {
         .unwrap();
         assert_eq!(api1, api2);
         assert_ne!(api1, api3);
+        let gateway = |base| Scope::for_selection(ProviderMode::ApiKey, base, "same-key", None);
+        assert_ne!(
+            gateway("https://gateway.example/Team"),
+            gateway("https://gateway.example/team")
+        );
         assert!(!api1.0.contains("sk-secret"));
         assert!(
             Scope::for_selection(ProviderMode::Local, "http://localhost:11434/v1", "", None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parallel_scopes_finish_independently_and_ignore_replaced_checks() {
+        let mut cache = QuotaCache::default();
+        let first = Scope("first".into());
+        let second = Scope("second".into());
+        let old = cache.begin(&first).unwrap();
+        let other = cache.begin(&second).unwrap();
+        assert!(cache.begin(&second).is_none());
+        cache.retain_checks(std::slice::from_ref(&second));
+        let new = cache.begin(&first).unwrap();
+        assert!(!cache.finish(&first, old));
+        assert!(cache.finish(&second, other));
+        cache.record_error(second.clone(), QuotaError::RateLimited, Some(45), 1000);
+        assert!(cache.checking(&first));
+        assert!(cache.finish(&first, new));
+        cache.record_probe_success(
+            first.clone(),
+            sample_snap(2000, "first", QuotaSource::Account),
+        );
+        assert!(!cache.checking_any());
+        assert!(cache.is_rate_limited(&second, 3000));
+        assert!(!cache.is_rate_limited(&first, 3000));
+        assert_eq!(cache.snapshot(&first).unwrap().provider_label, "first");
+        assert!(cache.snapshot(&second).is_none());
     }
 
     #[test]
@@ -400,6 +476,22 @@ mod tests {
             sample_snap(101_000, "OpenRouter", QuotaSource::ResponseHeaders),
         );
         assert_eq!(cache.last_error(&scope), None);
+    }
+
+    #[test]
+    fn response_limits_do_not_hide_balances_or_suppress_account_checks() {
+        let mut cache = QuotaCache::default();
+        let scope = Scope("account".into());
+        let headers = sample_snap(1000, "API", QuotaSource::ResponseHeaders);
+        cache.record_headers(scope.clone(), headers.clone());
+        assert!(cache.should_auto_refresh(&scope, 1001));
+        cache.record_probe_success(
+            scope.clone(),
+            sample_snap(1002, "API", QuotaSource::Balance),
+        );
+        cache.record_headers(scope.clone(), headers);
+        assert_eq!(cache.snapshot(&scope).unwrap().source, QuotaSource::Balance);
+        assert!(!cache.should_auto_refresh(&scope, 1003));
     }
 
     #[test]

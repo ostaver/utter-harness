@@ -5,6 +5,7 @@ use crate::app_text::Language;
 use crate::assets::FONT_MONO;
 use crate::commands::{SLASH_COMMANDS, SlashCommandId};
 use crate::models::MotionMode;
+use crate::provider::Connection;
 use crate::theme::{
     ThemeMode, ease_glide, ease_reveal, hover_mix, radius, scale_shadows, with_alpha,
 };
@@ -23,6 +24,8 @@ const MAX_TOTAL_RESULTS: usize = 60;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCategory {
     Chats,
+    Providers,
+    Models,
     Actions,
     Commands,
     Themes,
@@ -33,6 +36,8 @@ impl PaletteCategory {
     fn label(self, text: Language) -> &'static str {
         match self {
             Self::Chats => text.palette_cat_chats(),
+            Self::Providers => text.settings_tab_providers(),
+            Self::Models => text.settings_tab_model(),
             Self::Actions => text.palette_cat_actions(),
             Self::Commands => text.palette_cat_commands(),
             Self::Themes => text.palette_cat_themes(),
@@ -44,6 +49,7 @@ impl PaletteCategory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     SwitchChat(String),
+    SelectProvider(Connection, Option<String>),
     SlashCommand(SlashCommandId),
     SetTheme(ThemeMode),
     ToggleTheme,
@@ -436,6 +442,117 @@ impl UtterApp {
         }
     }
 
+    fn provider_palette_items(&self, items: &mut Vec<PaletteItem>) {
+        let (mode, query) = parse_palette_query(&self.command_palette.query);
+        if mode == PaletteFilterMode::ChatsOnly {
+            return;
+        }
+        let current = self.current_provider();
+        let settings = &self.settings;
+        let tokens: Vec<_> = query.split_whitespace().collect();
+        let mut subq_added = false;
+        for (connection, label) in self.provider_choices() {
+            let active = current == connection;
+            let (base, saved) = match &connection {
+                Connection::ChatGpt => (
+                    crate::providers::auth::chatgpt::CHATGPT_API_BASE_URL,
+                    settings.chatgpt_model.as_str(),
+                ),
+                Connection::Local => (
+                    settings.local_runtime.base_url(),
+                    settings.local_model.as_str(),
+                ),
+                Connection::Api(id) if id == &settings.api_profile_id => (
+                    self.env.effective_api_base_url(settings),
+                    settings.api_model.as_str(),
+                ),
+                Connection::Api(id) => {
+                    let Some(profile) = settings.api_profiles.iter().find(|p| p.id == *id) else {
+                        continue;
+                    };
+                    let base = if profile.base_url.trim().is_empty() {
+                        self.env.api_base_url.as_str()
+                    } else {
+                        profile.base_url.as_str()
+                    };
+                    (base, profile.model.as_str())
+                }
+            };
+            let saved = if active {
+                self.global_selection().model
+            } else {
+                saved
+            };
+            items.push(PaletteItem {
+                id: format!("cp:provider:{connection:?}"),
+                category: PaletteCategory::Providers,
+                icon: "icons/sparkles.svg",
+                title: label.clone(),
+                subtitle: (!saved.is_empty()).then(|| saved.to_owned()),
+                badge: None,
+                keywords: "switch provider account connection".into(),
+                action: PaletteAction::SelectProvider(connection.clone(), None),
+            });
+            if tokens.is_empty() {
+                continue;
+            }
+            let catalog = if active {
+                Some(&self.models)
+            } else {
+                self.inactive_catalogs.get(&connection)
+            };
+            let mut push_model = |id: &str| {
+                let subq =
+                    connection != Connection::Local && crate::provider::is_subq(&self.env, id);
+                let provider = if subq { "SubQ" } else { &label };
+                if id.is_empty()
+                    || (subq && (subq_added || !active))
+                    || !tokens.iter().all(|token| {
+                        [id, provider, "model"].iter().any(|s| {
+                            s.as_bytes()
+                                .windows(token.len())
+                                .any(|w| w.eq_ignore_ascii_case(token.as_bytes()))
+                        })
+                    })
+                {
+                    return;
+                }
+                subq_added |= subq;
+                items.push(PaletteItem {
+                    id: format!("cp:model:{connection:?}:{id}"),
+                    category: PaletteCategory::Models,
+                    icon: "icons/sparkles.svg",
+                    title: id.to_owned(),
+                    subtitle: Some(provider.to_owned()),
+                    badge: None,
+                    keywords: "model".into(),
+                    action: PaletteAction::SelectProvider(connection.clone(), Some(id.to_owned())),
+                });
+            };
+            if let Some(models) = catalog.filter(|list| !list.is_empty()) {
+                for model in models {
+                    push_model(&model.id);
+                }
+            } else {
+                push_model(saved);
+                let protocol = if connection == Connection::ChatGpt {
+                    crate::provider::ApiProtocol::OpenAiResponses
+                } else {
+                    crate::providers::registry::protocol_for_base(base)
+                };
+                if connection != Connection::Local
+                    && let Some(provider) = crate::providers::registry::for_route(base, protocol)
+                {
+                    for id in provider.models().keys() {
+                        if id != saved && crate::model_filter::is_chat_capable_model(id) {
+                            push_model(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn build_command_palette_items(&self) -> Vec<PaletteItem> {
         let text = self.settings.language;
         let mod_key = if cfg!(target_os = "macos") {
@@ -632,6 +749,8 @@ impl UtterApp {
             });
         }
 
+        self.provider_palette_items(&mut items);
+
         // 3. Slash Commands
         for cmd in SLASH_COMMANDS {
             let (icon, desc) = slash_command_meta(cmd.id, text);
@@ -790,6 +909,9 @@ impl UtterApp {
         self.close_command_palette(restores_composer, cx);
 
         match action {
+            PaletteAction::SelectProvider(connection, model) => {
+                self.choose_chat_model(connection, model, cx);
+            }
             PaletteAction::SwitchChat(id) => {
                 self.select_chat(id, cx);
                 self.pending_composer_focus = true;

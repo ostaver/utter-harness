@@ -255,9 +255,11 @@ impl Render for QuickOverlayView {
         let prompt = self.input.read(cx).value.trim();
         let blocker = app.quick_overlay_blocker(self.target_chat.as_deref(), prompt, cx);
         let can_send = blocker.is_none() && !prompt.is_empty();
-        let header_label = blocker
-            .map(str::to_owned)
-            .unwrap_or_else(|| app.effective_model().to_owned());
+        let header_label = blocker.map(str::to_owned).unwrap_or_else(|| {
+            app.selection_for(self.target_chat.as_deref())
+                .model
+                .to_owned()
+        });
         let now = Instant::now();
         let dt = if self.frame_was_animating {
             now.saturating_duration_since(self.last_tick_at)

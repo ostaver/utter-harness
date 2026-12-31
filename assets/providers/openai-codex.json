@@ -9,8 +9,8 @@
   "protocol": "openai-responses",
   "auth": "chatgpt-oauth",
   "defaults": {
-    "model": "gpt-6.3-astra",
-    "reasoningEffort": "low"
+    "model": "gpt-6.2-sol",
+    "reasoningEffort": "medium"
   },
   "compat": {
     "fallbackProvider": "openai",

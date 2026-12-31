@@ -190,13 +190,25 @@ pub fn shutdown_writer() {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiCredential {
+    api_key: String,
+    api_origin: Option<String>,
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredSecrets {
-    #[serde(default)]
+    // Only old single-key stores and pending migrations use these fields.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     api_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     api_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    api_profiles: HashMap<String, ApiCredential>,
     #[serde(
         default,
         skip_serializing_if = "crate::providers::auth::chatgpt::ChatGptAuth::is_empty"
@@ -220,17 +232,37 @@ enum SecretAccess {
 
 impl From<&Settings> for StoredSecrets {
     fn from(settings: &Settings) -> Self {
+        let mut api_profiles = HashMap::new();
+        let mut store = |id: &str, key: &str, origin: &Option<String>| {
+            if !key.is_empty() {
+                api_profiles.insert(
+                    id.to_owned(),
+                    ApiCredential {
+                        api_key: key.to_owned(),
+                        api_origin: origin.clone(),
+                    },
+                );
+            }
+        };
+        store(
+            &settings.api_profile_id,
+            &settings.api_key,
+            &settings.api_origin,
+        );
+        for profile in &settings.api_profiles {
+            store(&profile.id, &profile.api_key, &profile.api_origin);
+        }
         Self {
-            api_key: settings.api_key.clone(),
-            api_origin: settings.api_origin.clone(),
+            api_profiles,
             chatgpt_auth: settings.chatgpt_auth.clone(),
+            ..Default::default()
         }
     }
 }
 
 impl StoredSecrets {
     fn is_empty(&self) -> bool {
-        self.api_key.is_empty() && self.chatgpt_auth.is_empty()
+        self.api_key.is_empty() && self.api_profiles.is_empty() && self.chatgpt_auth.is_empty()
     }
 }
 
@@ -258,6 +290,7 @@ impl std::fmt::Debug for StoredSecrets {
         };
         f.debug_struct("StoredSecrets")
             .field("api_key", &redact(&self.api_key))
+            .field("api_profiles_len", &self.api_profiles.len())
             .field("chatgpt_auth", &self.chatgpt_auth)
             .finish()
     }
@@ -401,6 +434,8 @@ struct ConversationSummaryRaw {
     tags: Vec<String>,
     #[serde(default)]
     forked_from: Option<ForkOrigin>,
+    #[serde(default)]
+    model_pick: Option<crate::provider::ModelPick>,
     #[serde(
         default,
         deserialize_with = "crate::models::deserialize_display_metadata"
@@ -454,6 +489,7 @@ impl ConversationSummaryRaw {
             folder: self.folder,
             tags: self.tags,
             forked_from: self.forked_from,
+            model_pick: self.model_pick,
             unloaded_meta: Some(Arc::new(UnloadedConversationMeta {
                 // Running and verifying also restore paused after a restart.
                 paused_goal: self
@@ -862,9 +898,15 @@ fn load_secrets(path: &Path) -> Result<Option<StoredSecrets>> {
     };
     // Recognize legacy stores containing only the retired key, but never load it.
     anyhow::ensure!(
-        ["apiKey", "ablApiKey", "chatgptAuth"]
-            .iter()
-            .any(|k| value.get(k).is_some()),
+        [
+            "apiKey",
+            "ablApiKey",
+            "chatgptAuth",
+            "apiProfiles",
+            "apiProfileId"
+        ]
+        .iter()
+        .any(|k| value.get(k).is_some()),
         "unknown credential format"
     );
     Ok(Some(serde_json::from_value(value)?))
@@ -1220,7 +1262,10 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
         }
         Ok(value) => Ok(value),
     };
-    let api_origin = legacy_api_origin(settings);
+    let mut legacy_origin = legacy_api_origin(settings);
+    if !settings.api_key.is_empty() {
+        settings.api_origin = Some(legacy_origin.clone());
+    }
     *access = if primary.is_err() || pending.is_err() {
         settings.secrets_unavailable = true;
         warnings.push(StorageWarning::CredentialsUnavailable);
@@ -1228,8 +1273,10 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
         // discard inline credentials or bind old keys to an edited endpoint.
         let original = (!matches!(pending, Ok(Some(_)))).then(|| {
             Box::new(StoredSecrets {
-                api_origin: Some(api_origin.clone()),
-                ..StoredSecrets::from(&*settings)
+                api_origin: Some(legacy_origin.clone()),
+                api_profile_id: Some(settings.api_profile_id.clone()),
+                api_key: settings.api_key.clone(),
+                ..Default::default()
             })
         });
         SecretAccess::Unavailable(original)
@@ -1241,14 +1288,45 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
 
     // Inline legacy keys take precedence, followed by any interrupted migration.
     // Explicit bindings in the primary store always beat inferred origins.
-    for sec in [pending, primary]
+    let mut legacy_id = None;
+    for mut sec in [pending, primary]
         .into_iter()
         .filter_map(Result::ok)
         .flatten()
     {
-        if settings.api_key.is_empty() {
-            settings.api_key = sec.api_key;
-            settings.api_origin = sec.api_origin.or(settings.api_origin.take());
+        // A pending migration pins the original slot even if the user
+        // switched providers while the legacy store was locked.
+        legacy_id = sec.api_profile_id.or(legacy_id);
+        if let Some(origin) = sec.api_origin {
+            legacy_origin = origin;
+        }
+        if !sec.api_key.is_empty() {
+            sec.api_profiles.insert(
+                legacy_id
+                    .as_ref()
+                    .unwrap_or(&settings.api_profile_id)
+                    .clone(),
+                ApiCredential {
+                    api_key: sec.api_key,
+                    api_origin: Some(legacy_origin.clone()),
+                },
+            );
+        }
+        // Never infer a profile binding from editable state, even if the
+        // stored credential has no origin. An unbound key stays withheld.
+        if settings.api_key.is_empty()
+            && let Some(credential) = sec.api_profiles.remove(&settings.api_profile_id)
+        {
+            settings.api_key = credential.api_key;
+            settings.api_origin = credential.api_origin;
+        }
+        for profile in &mut settings.api_profiles {
+            if profile.api_key.is_empty()
+                && let Some(credential) = sec.api_profiles.remove(&profile.id)
+            {
+                profile.api_key = credential.api_key;
+                profile.api_origin = credential.api_origin;
+            }
         }
         if settings.chatgpt_auth.is_empty() && !sec.chatgpt_auth.is_empty() {
             settings.chatgpt_auth = sec.chatgpt_auth;
@@ -1259,10 +1337,18 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
         // Existing profiles upgrading from API-key-only versions keep API-key mode.
         settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
     }
-    if !settings.api_key.is_empty() && settings.api_origin.is_none() {
-        settings.api_origin = Some(api_origin);
-    }
 
+    // Older subscription sign-ins saved Low even when the model was automatic.
+    if settings.chatgpt_auth.is_signed_in()
+        && settings
+            .provider_mode
+            .is_none_or(|mode| mode == crate::models::ProviderMode::ChatGpt)
+        && settings.model.trim().is_empty()
+        && settings.reasoning_effort == "low"
+    {
+        crate::providers::auth::chatgpt::DEFAULT_CHATGPT_REASONING_EFFORT
+            .clone_into(&mut settings.reasoning_effort);
+    }
     let warning = (!warnings.is_empty()).then_some(StorageWarnings(warnings));
     (state, warning)
 }
@@ -1276,7 +1362,7 @@ fn is_false_ref(b: &bool) -> bool {
 struct LightState<'a> {
     conversations: [Conversation; 0],
     active_id: &'a Option<String>,
-    settings: Settings,
+    settings: &'a Settings,
     theme: crate::theme::ThemeMode,
     sidebar_collapsed: bool,
     intro_seen: bool,
@@ -1399,6 +1485,19 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
         // Validate the complete snapshot before touching any file. In
         // particular, a duplicate late in the vector must not leave earlier
         // conversations written and the rest of the save partially applied.
+        anyhow::ensure!(
+            !state.settings.api_profile_id.is_empty(),
+            "blank API profile id"
+        );
+        let mut profile_ids = HashSet::new();
+        for profile in &state.settings.api_profiles {
+            anyhow::ensure!(
+                !profile.id.is_empty()
+                    && profile.id != state.settings.api_profile_id
+                    && profile_ids.insert(&profile.id),
+                "invalid or duplicate API profile id"
+            );
+        }
         let mut live_names = HashSet::with_capacity(state.conversations.len());
         let mut live_keys = HashSet::with_capacity(state.conversations.len());
         let mut live_ids = HashSet::with_capacity(state.conversations.len());
@@ -1450,6 +1549,7 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
                     full.folder = conv.folder.clone();
                     full.tags = conv.tags.clone();
                     full.forked_from = conv.forked_from.clone();
+                    full.model_pick.clone_from(&conv.model_pick);
                     transaction.write(&path, &serde_json::to_vec_pretty(&full)?)?;
                 } else {
                     transaction.write(&path, &serde_json::to_vec_pretty(conv)?)?;
@@ -1468,6 +1568,7 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
             SecretAccess::Unavailable(original) => {
                 if let Some(legacy) = original
                     && (!legacy.is_empty()
+                        || legacy.api_profile_id.as_ref() != Some(&state.settings.api_profile_id)
                         || Some(legacy_api_origin(&state.settings)) != legacy.api_origin)
                 {
                     let path = pending_secrets_path();
@@ -1516,13 +1617,10 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
         }
 
         // 3. Write lightweight state.json without cloning conversations or storing secret keys.
-        let mut light_settings = state.settings.clone();
-        light_settings.api_key.clear();
-        light_settings.chatgpt_auth.clear();
         let light_state = LightState {
             conversations: [],
             active_id: &state.active_id,
-            settings: light_settings,
+            settings: &state.settings,
             theme: state.theme,
             sidebar_collapsed: state.sidebar_collapsed,
             intro_seen: state.intro_seen,
@@ -1654,6 +1752,37 @@ pub(crate) fn export_all_json(path: &Path, conversations: &[Arc<Conversation>]) 
     })
 }
 
+// Allowlist portable fields without cloning messages or exposing profile-local routes.
+#[derive(Serialize)]
+#[serde(remote = "Conversation", rename_all = "camelCase")]
+struct PortableFields {
+    id: String,
+    title: String,
+    messages: Vec<crate::models::Message>,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill: Option<SkillId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<crate::goal::Goal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<crate::models::CompactionState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prediction_usage: Vec<crate::prediction_usage::PredictionUsage>,
+    #[serde(skip_serializing_if = "is_false_ref")]
+    pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forked_from: Option<ForkOrigin>,
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+struct PortableChat<'a>(#[serde(with = "PortableFields")] &'a Conversation);
+
 struct BundleConversations<'a>(&'a [Arc<Conversation>]);
 
 impl Serialize for BundleConversations<'_> {
@@ -1674,9 +1803,9 @@ impl Serialize for BundleConversations<'_> {
                         path.display()
                     )));
                 }
-                seq.serialize_element(&full)?;
+                seq.serialize_element(&PortableChat(&full))?;
             } else {
-                seq.serialize_element(conv.as_ref())?;
+                seq.serialize_element(&PortableChat(conv))?;
             }
         }
         seq.end()
@@ -1786,6 +1915,8 @@ fn parse_import_json(input: impl Read, limit: usize) -> Result<Vec<Conversation>
     }
     drop(ids);
     for chat in &mut chats {
+        // Imported history cannot select a local connection for future requests.
+        chat.model_pick = None;
         // An imported label must never select a locally trusted project.
         chat.folder = None;
         // Imported history cannot supply a resumable objective or enable legacy Goal Mode.
@@ -1978,6 +2109,7 @@ mod tests {
             folder: None,
             tags: Vec::new(),
             forked_from: None,
+            model_pick: None,
             unloaded_meta: None,
         })
     }
@@ -2067,6 +2199,25 @@ mod tests {
         assert!(folder.is_dir());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn model_pick() -> crate::provider::ModelPick {
+        crate::provider::ModelPick {
+            connection: crate::provider::Connection::Api("private-profile-marker".into()),
+            model: "chat-model".into(),
+            effort: "high".into(),
+            local_runtime: crate::local::Runtime::LlamaCpp,
+        }
+    }
+
+    #[test]
+    fn import_cannot_select_a_local_connection() {
+        let mut foreign = chat("foreign", "history", 1);
+        Arc::make_mut(&mut foreign).model_pick = Some(model_pick());
+        let raw = serde_json::to_string(&[foreign]).unwrap();
+        assert!(raw.contains("private-profile-marker"));
+        let imported = parse_import_json_str(&raw).unwrap();
+        assert!(imported[0].model_pick.is_none());
     }
 
     fn parse_import_json_str(raw: &str) -> Result<Vec<Conversation>, ImportError> {
@@ -2322,9 +2473,10 @@ mod tests {
 
         // An inaccessible primary store must not cause an inline legacy key
         // to be discarded or rebound to a newly entered provider address.
-        recovered.settings.api_key = "inline-original".into();
         recovered.settings.api_base_url = "https://original.example/v1".into();
-        fs::write(state_path(), serde_json::to_vec(&recovered).unwrap()).unwrap();
+        let mut inline = serde_json::to_value(&recovered).unwrap();
+        inline["settings"]["apiKey"] = "inline-original".into();
+        fs::write(state_path(), serde_json::to_vec(&inline).unwrap()).unwrap();
         let mut unavailable = load_state();
         unavailable.settings.api_key = "session-only".into();
         unavailable.settings.api_base_url = "https://other.example/v1".into();
@@ -2382,6 +2534,123 @@ mod tests {
         assert!(env.effective_api_key(&restored.settings).is_empty());
         save_state_now(&restored).unwrap();
         assert!(env.effective_api_key(&load_state().settings).is_empty());
+    }
+
+    #[test]
+    fn api_profiles_keep_independent_credentials_across_edits_and_recovery() {
+        const CHILD: &str = "UTTER_API_PROFILES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("utter-test-{}", uuid::Uuid::new_v4()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::api_profiles_keep_independent_credentials_across_edits_and_recovery",
+                ])
+                .env_remove("API_KEY")
+                .env("UTTER_STATE_DIR", &dir)
+                .env("UTTER_ENV_FILE", dir.join("missing.env"))
+                .env(CHILD, &dir)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let _lock = lock_profile(&data_dir()).unwrap();
+        let env = crate::models::EnvConfig::load();
+        let profile = |model: &str, key: &str| crate::models::ApiProfile {
+            base_url: "https://shared.example/v1".into(),
+            model: model.into(),
+            api_key: key.into(),
+            api_origin: Some("https://shared.example".into()),
+            ..Default::default()
+        };
+        let state = PersistedState {
+            settings: Settings {
+                api_model: "active-model".into(),
+                chatgpt_model: "plan-model".into(),
+                api_base_url: "https://active.example/v1".into(),
+                api_key: "marker-active".into(),
+                api_origin: Some("https://active.example".into()),
+                api_profiles: vec![
+                    profile("first", "marker-first"),
+                    profile("second", "marker-second"),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        save_state_now(&state).unwrap();
+        let settings = &state.settings;
+        let secrets = StoredSecrets::from(settings);
+        assert!(!format!("{settings:?} {secrets:?}").contains("marker-"));
+        assert!(!serde_json::to_string(&state).unwrap().contains("marker-"));
+        let raw = fs::read_to_string(state_path()).unwrap();
+        assert!(!raw.contains("marker-") && !raw.contains("apiOrigin"));
+        let mut edited: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let profiles = edited["settings"]["apiProfiles"].as_array_mut().unwrap();
+        profiles.reverse();
+        profiles[0]["baseUrl"] = "https://edited.example/v1".into();
+        profiles[0]["apiOrigin"] = "https://edited.example".into();
+        profiles[1]["apiKey"] = "injected".into();
+        fs::write(state_path(), serde_json::to_vec(&edited).unwrap()).unwrap();
+        let loaded = load_state();
+        let settings = &loaded.settings;
+        assert_eq!(settings.api_model, "active-model");
+        assert_eq!(settings.chatgpt_model, "plan-model");
+        assert_eq!(env.effective_api_key(settings), "marker-active");
+        let profiles = &settings.api_profiles;
+        assert_eq!(profiles[0].model, "second");
+        assert_eq!(profiles[0].api_key, "marker-second");
+        assert!(env.effective_profile_key(&profiles[0]).is_empty());
+        assert_eq!(env.effective_profile_key(&profiles[1]), "marker-first");
+
+        // Switching slots while the store is unavailable must not reassign
+        // keys on recovery, or write session-only edits to either file.
+        let original = fs::read(secrets_path()).unwrap();
+        fs::write(secrets_path(), "{broken").unwrap();
+        let (mut locked, warning) = load_state_with_warning();
+        assert!(warning.is_some() && locked.settings.secrets_unavailable);
+        let s = &mut locked.settings;
+        let first = &mut s.api_profiles[1];
+        std::mem::swap(&mut first.id, &mut s.api_profile_id);
+        std::mem::swap(&mut first.base_url, &mut s.api_base_url);
+        first.api_key = "marker-session-only".into();
+        save_state_now(&locked).unwrap();
+        assert_eq!(fs::read_to_string(secrets_path()).unwrap(), "{broken");
+        assert!(
+            !fs::read_to_string(state_path())
+                .unwrap()
+                .contains("marker-")
+        );
+        let pending = load_secrets(&pending_secrets_path()).unwrap().unwrap();
+        assert!(pending.is_empty());
+        fs::write(secrets_path(), original).unwrap();
+        let mut restored = load_state();
+        assert_eq!(env.effective_api_key(&restored.settings), "marker-first");
+        let profiles = &mut restored.settings.api_profiles;
+        assert_eq!(env.effective_profile_key(&profiles[1]), "marker-active");
+        let removed = profiles.remove(0);
+        profiles[0].api_origin = None;
+        save_state_now(&restored).unwrap();
+        let secrets = load_secrets(&secrets_path()).unwrap().unwrap();
+        assert!(!secrets.api_profiles.contains_key(&removed.id));
+        let mut restored = load_state();
+        let unbound = &restored.settings.api_profiles[0];
+        assert_eq!(unbound.api_key, "marker-active");
+        assert!(env.effective_profile_key(unbound).is_empty());
+
+        restored.settings.api_key.clear();
+        save_state_now(&restored).unwrap();
+        let mut inactive_only = load_state();
+        assert_eq!(
+            inactive_only.settings.api_profiles[0].api_key,
+            "marker-active"
+        );
+        inactive_only.settings.api_profiles.clear();
+        save_state_now(&inactive_only).unwrap();
+        assert!(!secrets_path().exists());
     }
 
     #[test]
@@ -2617,8 +2886,8 @@ mod tests {
         // the legacy-credential save path.
         fs::remove_dir_all(conversations_dir()).unwrap();
         fs::remove_file(state_path()).unwrap();
-        let mut legacy = PersistedState::default();
-        legacy.settings.api_key = "dummy-legacy-key".into();
+        let mut legacy = serde_json::to_value(PersistedState::default()).unwrap();
+        legacy["settings"]["apiKey"] = "dummy-legacy-key".into();
         fs::write(state_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
         fs::write(pending_secrets_path(), "{broken").unwrap();
         let (loaded, warning) = load_state_with_warning();
@@ -2645,6 +2914,7 @@ mod tests {
             email: Some("test@example.com".into()),
             name: Some("Test User".into()),
         };
+        chatgpt_state.settings.reasoning_effort = "low".into();
         save_state_now(&chatgpt_state).unwrap();
         let raw_state = fs::read_to_string(state_path()).unwrap();
         assert!(!raw_state.contains("at_secret_test"));
@@ -2653,6 +2923,7 @@ mod tests {
         assert!(secrets_path().exists());
         let (reloaded, warning) = load_state_with_warning();
         assert!(warning.is_none());
+        assert_eq!(reloaded.settings.reasoning_effort, "medium");
         assert_eq!(
             reloaded.settings.chatgpt_auth.access_token,
             "at_secret_test"
@@ -2738,6 +3009,7 @@ mod tests {
                     reported_cost_usd: (id == "c2").then_some(0.25),
                     ..Default::default()
                 }),
+                reasoning_effort: None,
                 tokens_per_second: None,
                 attachments: attach
                     .map(|name| {
@@ -2781,6 +3053,7 @@ mod tests {
             folder: None,
             tags: Vec::new(),
             forked_from: None,
+            model_pick: Some(model_pick()),
             unloaded_meta: None,
         });
         let closed = Arc::new(Conversation {
@@ -2814,6 +3087,7 @@ mod tests {
             folder: None,
             tags: Vec::new(),
             forked_from: None,
+            model_pick: Some(model_pick()),
             unloaded_meta: None,
         });
 
@@ -2843,6 +3117,8 @@ mod tests {
             .unwrap();
         assert!(!loaded_active.is_unloaded());
         assert_eq!(loaded_active.messages.len(), 1);
+        assert_eq!(loaded_active.model_pick, Some(model_pick()));
+        assert_eq!(loaded_closed.model_pick, Some(model_pick()));
         assert!(loaded_closed.is_unloaded());
         assert!(loaded_closed.messages.is_empty());
         assert_eq!(loaded_closed.session_usage().reported_tokens, Some(250));
@@ -2874,6 +3150,9 @@ mod tests {
         // Exports and pre-import backups stream unloaded conversations in full.
         let export_path = dir.join("export.json");
         export_all_json(&export_path, &loaded.conversations).unwrap();
+        let raw = fs::read_to_string(&export_path).unwrap();
+        assert!(!raw.contains("private-profile-marker"));
+        assert!(!raw.contains("\"modelPick\""));
         let exported = read_import_json(&export_path).unwrap();
         let exported_closed = exported.iter().find(|c| c.title == "Closed").unwrap();
         assert_eq!(exported_closed.messages.len(), 2);
@@ -2885,12 +3164,17 @@ mod tests {
             .iter()
             .position(|c| c.id == "closed")
             .unwrap();
-        Arc::make_mut(&mut loaded.conversations[closed_pos]).title = "Renamed Closed".into();
+        let edited = Arc::make_mut(&mut loaded.conversations[closed_pos]);
+        edited.title = "Renamed Closed".into();
+        let mut updated_pick = model_pick();
+        updated_pick.effort = "low".into();
+        edited.model_pick = Some(updated_pick.clone());
         save_state_now(&loaded).unwrap();
 
         let full_closed = load_conversation("closed").unwrap();
         assert!(!full_closed.is_unloaded());
         assert_eq!(full_closed.title, "Renamed Closed");
+        assert_eq!(full_closed.model_pick.as_ref(), Some(&updated_pick));
         assert_eq!(full_closed.messages.len(), 2);
         assert_eq!(full_closed.messages[0].attachments.len(), 1);
 
@@ -2899,6 +3183,7 @@ mod tests {
         assert!(stub.is_unloaded());
         assert!(stub.messages.is_empty());
         assert_eq!(stub.session_usage().reported_tokens, Some(250));
+        assert_eq!(stub.model_pick, Some(updated_pick));
 
         let mut dirty = full_closed;
         Arc::make_mut(&mut dirty).title = "Unsaved Edit".into();
@@ -2971,6 +3256,7 @@ mod tests {
             work_ms: None,
             model: None,
             usage: None,
+            reasoning_effort: None,
             tokens_per_second: None,
             attachments: vec![
                 crate::models::AttachmentFile {
@@ -3030,6 +3316,7 @@ mod tests {
                 from_message_id: "m0".into(),
                 message_count: 1,
             }),
+            model_pick: None,
             unloaded_meta: None,
         });
 

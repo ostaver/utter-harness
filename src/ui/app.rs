@@ -12,7 +12,7 @@ use crate::models::{
     AgentPhase, AttachmentFile, CompactionState, Conversation, EnvConfig, Message, PersistedState,
     ProviderModel, Role, Settings, SkillId,
 };
-use crate::provider::Route;
+use crate::provider::{Connection, ModelPick, Route, Selection};
 use crate::storage::{
     ImportConflictPolicy, backup_conversations_before_import, export_all_json,
     export_conversation_markdown, load_state_with_warning,
@@ -764,6 +764,7 @@ pub struct UtterApp {
 
     // Runtime state
     pub models: Vec<ProviderModel>,
+    pub(super) inactive_catalogs: HashMap<Connection, Vec<ProviderModel>>,
     pub(super) local_loading: bool,
     pub(super) local_offline: bool,
     model_refresh: u64,
@@ -796,8 +797,8 @@ pub struct UtterApp {
     pub(super) pending_local_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
     pub(super) discovered_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
     discovered_skills_gen: u64,
-    /// Session-only model override set via `/switch` (never persisted to Settings).
-    pub session_model_override: Option<String>,
+    pub(super) editing_chat_model: bool,
+    catalog_requests: HashMap<Connection, Arc<()>>,
     pub editing_message_id: Option<String>,
 
     // Sidebar search & rename
@@ -823,9 +824,7 @@ pub struct UtterApp {
     pub book_index_open: bool,
     pub usage_open: bool,
     usage_cache: crate::usage::QuotaCache,
-    pub usage_checking: bool,
-    usage_checking_scope: Option<crate::usage::Scope>,
-    pub usage_fetch_gen: u64,
+    usage_writer: Option<tokio::task::JoinHandle<()>>,
     pub usage_hovered_day: Option<usize>,
     pub usage_activity_cache: Option<(u64, chrono::NaiveDate, Arc<crate::usage::ActivitySummary>)>,
     pub update_state: UpdateState,
@@ -878,6 +877,7 @@ pub struct UtterApp {
     pub pending_sidebar_search_focus: bool,
     pub pending_thread_find_focus: bool,
     pub root_focus: FocusHandle,
+    pub(super) settings_focus: FocusHandle,
 
     // Native tray / background hiding & Quick Composer overlay shortcut
     pub(super) tray: crate::tray::TrayHandle,
@@ -1715,6 +1715,7 @@ impl UtterApp {
             theme_anim: 1.0,
             theme_blend: None,
             models: Vec::new(),
+            inactive_catalogs: HashMap::new(),
             local_loading: false,
             local_offline: false,
             model_refresh: 0,
@@ -1737,7 +1738,8 @@ impl UtterApp {
             pending_local_skills: Vec::new(),
             discovered_skills: Vec::new(),
             discovered_skills_gen: 0,
-            session_model_override: None,
+            editing_chat_model: true,
+            catalog_requests: HashMap::new(),
             editing_message_id: None,
             search_open: false,
             search_input,
@@ -1759,9 +1761,7 @@ impl UtterApp {
             book_index_open: false,
             usage_open: false,
             usage_cache: crate::usage::QuotaCache::load(&crate::storage::data_dir()),
-            usage_checking: false,
-            usage_checking_scope: None,
-            usage_fetch_gen: 0,
+            usage_writer: None,
             usage_hovered_day: None,
             usage_activity_cache: None,
             update_state: UpdateState::Idle,
@@ -1808,6 +1808,7 @@ impl UtterApp {
             pending_sidebar_search_focus: false,
             pending_thread_find_focus: false,
             root_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
             tray,
             tray_events_tx,
             window_hidden: false,
@@ -1831,6 +1832,7 @@ impl UtterApp {
         app.restore_prediction();
         app.sync_quick_overlay_hotkey();
         app.refresh_models(cx);
+        app.ensure_chat_catalog(cx);
         app.refresh_discovered_skills(cx);
         if crate::updater::IS_OFFICIAL_BUILD
             && std::env::var_os("UTTER_DISABLE_CATALOG_UPDATES").is_none()
@@ -2404,7 +2406,7 @@ impl UtterApp {
         }
         if parse_slash_command(prompt)
             .is_none_or(|p| slash_command_requires_inference(p.id, &p.args))
-            && let Some(status) = self.inference_blocker()
+            && let Some(status) = self.inference_blocker(target)
         {
             return Some(status);
         }
@@ -3152,22 +3154,146 @@ impl UtterApp {
             == Some(SkillId::Book)
     }
 
-    fn model_selection(&self) -> crate::provider::Selection<'_> {
-        crate::provider::Selection::new(
-            &self.env,
-            &self.settings,
-            &self.models,
-            self.session_model_override.as_deref(),
-        )
+    pub(super) fn pick_for(&self, id: Option<&str>) -> Option<&ModelPick> {
+        let id = id?;
+        self.chats
+            .iter()
+            .find(|chat| chat.id == id)?
+            .model_pick
+            .as_ref()
+    }
+
+    pub(super) fn chat_pick(&self) -> Option<&ModelPick> {
+        self.pick_for(self.active_id.as_deref())
+    }
+
+    pub(super) fn chat_provider(&self) -> Connection {
+        self.chat_pick()
+            .map_or_else(|| self.current_provider(), |p| p.connection.clone())
+    }
+
+    pub(super) fn models_for(&self, pick: Option<&ModelPick>) -> &[ProviderModel] {
+        let Some(pick) = pick else {
+            return &self.models;
+        };
+        if pick.connection == Connection::Local && pick.local_runtime != self.settings.local_runtime
+        {
+            return &[];
+        }
+        if pick.connection.is_current(&self.settings, &self.env) {
+            &self.models
+        } else {
+            self.inactive_catalogs
+                .get(&pick.connection)
+                .map_or(&[], Vec::as_slice)
+        }
+    }
+
+    pub(super) fn chat_models(&self) -> &[ProviderModel] {
+        self.models_for(self.chat_pick())
+    }
+
+    pub(super) fn global_selection(&self) -> Selection<'_> {
+        Selection::new(&self.env, &self.settings, &self.models, None)
+    }
+
+    pub(super) fn selection_for(&self, id: Option<&str>) -> Selection<'_> {
+        let pick = self.pick_for(id);
+        Selection::new(&self.env, &self.settings, self.models_for(pick), pick)
+    }
+
+    pub(super) fn model_selection(&self) -> Selection<'_> {
+        self.selection_for(self.active_id.as_deref())
+    }
+
+    pub(super) fn chat_api_key(&self) -> &str {
+        self.model_selection().api_key(&self.env, &self.settings)
+    }
+
+    pub(super) fn route_for_chat(&self, id: &str) -> Route {
+        let pick = self.pick_for(Some(id));
+        Route::resolve(&self.env, &self.settings, self.models_for(pick), pick)
     }
 
     pub fn resolve_route(&self) -> Route {
-        Route::resolve(
-            &self.env,
-            &self.settings,
-            &self.models,
-            self.session_model_override.as_deref(),
-        )
+        let pick = self.chat_pick();
+        Route::resolve(&self.env, &self.settings, self.models_for(pick), pick)
+    }
+
+    fn pin_chat_model(&mut self) {
+        if self.chat_pick().is_some_and(|p| !p.model.is_empty()) {
+            return;
+        }
+        let mut pick = self.current_pick();
+        if pick.model.is_empty() {
+            pick.model = self.effective_model().to_owned();
+        }
+        if let Some(chat) = self.active_chat_mut() {
+            chat.model_pick = Some(pick);
+        }
+    }
+
+    fn current_pick(&self) -> ModelPick {
+        self.chat_pick()
+            .cloned()
+            .unwrap_or_else(|| ModelPick::global(&self.settings, &self.env, &self.models))
+    }
+
+    pub(super) fn set_chat_pick(&mut self, pick: Option<ModelPick>, cx: &mut Context<Self>) {
+        if pick
+            .as_ref()
+            .is_some_and(|p| p.connection == Connection::Local)
+        {
+            self.settings.local_enabled = true;
+        }
+        // A selection gives even an unsent draft its own stable tab and storage ID.
+        if pick.is_some() {
+            self.ensure_composer_chat(Utc::now().timestamp_millis());
+        }
+        let Some(chat) = self.active_chat_mut() else {
+            return;
+        };
+        chat.model_pick = pick;
+        chat.invalidate_prediction();
+        self.persist();
+        self.cancel_prediction();
+        self.on_usage_scope_changed();
+        self.ensure_chat_catalog(cx);
+        cx.notify();
+    }
+
+    pub(super) fn choose_chat_model(
+        &mut self,
+        connection: Connection,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut pick = self.current_pick();
+        if pick.connection != connection
+            || (connection == Connection::Local
+                && pick.local_runtime != self.settings.local_runtime)
+        {
+            pick.model = connection.saved_model(&self.settings, &self.env).to_owned();
+            pick.connection = connection;
+            pick.local_runtime = self.settings.local_runtime;
+        }
+        if let Some(model) = model {
+            pick.model = model;
+        }
+        self.set_chat_pick(Some(pick), cx);
+    }
+
+    pub(super) fn set_chat_effort(&mut self, value: &str, cx: &mut Context<Self>) {
+        let mut pick = self.current_pick();
+        value.clone_into(&mut pick.effort);
+        self.set_chat_pick(Some(pick), cx);
+    }
+
+    pub(super) fn open_chat_models(&mut self, cx: &mut Context<Self>) {
+        self.open_settings(Some(SettingsTab::Model), cx);
+        self.model_dropdown_open = true;
+        self.ensure_chat_catalog(cx);
+        cx.notify();
     }
 
     pub fn workspace_reported_tokens(&self) -> Option<u64> {
@@ -3184,15 +3310,10 @@ impl UtterApp {
 
     pub fn active_provider_summary(&self) -> String {
         let selection = self.model_selection();
-        let model =
-            if selection.mode == crate::models::ProviderMode::Local && self.models.is_empty() {
-                ""
-            } else {
-                selection.model
-            };
+        let model = selection.model;
         let mode_label = match selection.mode {
             _ if selection.subq => "SubQ".to_string(),
-            crate::models::ProviderMode::Local => self.settings.local_runtime.label().to_string(),
+            crate::models::ProviderMode::Local => selection.local_runtime.label().to_string(),
             crate::models::ProviderMode::ChatGpt => {
                 let label = self.settings.language.chatgpt_mode();
                 if let Some(email) = self
@@ -3207,10 +3328,7 @@ impl UtterApp {
                     label.to_string()
                 }
             }
-            crate::models::ProviderMode::ApiKey => reqwest::Url::parse(selection.base_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "API Key".to_string()),
+            crate::models::ProviderMode::ApiKey => self.api_label(selection.base_url),
         };
         format!("{mode_label} · {model}")
     }
@@ -3224,29 +3342,16 @@ impl UtterApp {
     }
 
     pub fn effective_model(&self) -> &str {
-        if self.effective_provider_mode() == crate::models::ProviderMode::Local
-            && self.models.is_empty()
-        {
-            return "";
-        }
         self.model_selection().model
     }
 
     pub fn effective_reasoning_effort(&self) -> String {
-        if !self.settings.reasoning_effort.trim().is_empty() {
-            self.settings.reasoning_effort.trim().to_string()
-        } else {
-            let selected = self.model_selection();
-            crate::providers::registry::for_route(selected.base_url, selected.protocol)
-                .and_then(|p| p.reasoning_effort)
-                .unwrap_or(&self.env.default_reasoning_effort)
-                .to_owned()
-        }
+        self.model_selection().effort.to_owned()
     }
 
     pub fn effective_context_window(&self) -> Option<u64> {
         self.model_selection()
-            .metadata(&self.models)
+            .metadata(self.chat_models())
             .and_then(|m| m.context_window)
             .filter(|&window| window > 0)
     }
@@ -3419,18 +3524,133 @@ impl UtterApp {
     fn reset_model_selection(&mut self) {
         self.models.clear();
         self.settings.model.clear();
-        self.session_model_override = None;
+    }
+
+    pub(super) fn api_label(&self, base: &str) -> String {
+        let base = if base.trim().is_empty() {
+            self.env.api_base_url.trim()
+        } else {
+            base.trim()
+        };
+        if let Some(provider) = crate::providers::registry::resolve(base) {
+            return provider.label.to_owned();
+        }
+        reqwest::Url::parse(base)
+            .ok()
+            .and_then(|url| {
+                let host = url.host_str()?;
+                Some(match url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                })
+            })
+            .unwrap_or_else(|| self.settings.language.api_key_mode().to_owned())
+    }
+
+    pub(super) fn current_provider(&self) -> Connection {
+        Connection::current(&self.settings, &self.env)
+    }
+
+    pub(super) fn provider_choices(&self) -> Vec<(Connection, String)> {
+        use crate::models::ProviderMode;
+        let settings = &self.settings;
+        let mode = self.effective_provider_mode();
+        let mut choices = Vec::with_capacity(settings.api_profiles.len() + 3);
+        if mode == ProviderMode::ChatGpt || settings.chatgpt_auth.is_signed_in() {
+            choices.push((
+                Connection::ChatGpt,
+                settings.language.chatgpt_mode().to_owned(),
+            ));
+        }
+        if mode == ProviderMode::ApiKey
+            || !settings.api_base_url.trim().is_empty()
+            || !settings.api_key.trim().is_empty()
+            || !self.env.api_key.trim().is_empty()
+            || crate::models::is_loopback_provider(&self.env.api_base_url)
+        {
+            choices.push((
+                Connection::Api(settings.api_profile_id.clone()),
+                self.api_label(&settings.api_base_url),
+            ));
+        }
+        for profile in &settings.api_profiles {
+            choices.push((
+                Connection::Api(profile.id.clone()),
+                self.api_label(&profile.base_url),
+            ));
+        }
+        // Distinguish multiple accounts at the same service without exposing keys.
+        for i in 0..choices.len() {
+            if choices
+                .iter()
+                .enumerate()
+                .any(|(j, (_, name))| i != j && *name == choices[i].1)
+            {
+                let name = choices[i].1.clone();
+                for (connection, label) in &mut choices {
+                    if *label == name
+                        && let Connection::Api(id) = connection
+                    {
+                        label.push_str(" · ");
+                        label.extend(id.chars().take(6));
+                    }
+                }
+            }
+        }
+        choices.push((Connection::Local, settings.local_runtime.label().to_owned()));
+        choices
     }
 
     pub fn set_provider_mode(&mut self, mode: crate::models::ProviderMode, cx: &mut Context<Self>) {
-        if self.effective_provider_mode() == mode && self.settings.provider_mode == Some(mode) {
+        use crate::models::ProviderMode;
+        let connection = match mode {
+            ProviderMode::ApiKey => Connection::Api(self.settings.api_profile_id.clone()),
+            ProviderMode::Local => Connection::Local,
+            ProviderMode::ChatGpt => Connection::ChatGpt,
+        };
+        self.choose_provider(&connection, cx);
+    }
+
+    pub(super) fn choose_provider(&mut self, connection: &Connection, cx: &mut Context<Self>) {
+        let previous = self.current_provider();
+        if &previous == connection && self.settings.provider_mode.is_some() {
             return;
         }
-        self.reset_model_selection();
-        self.settings.provider_mode = Some(mode);
-        if mode == crate::models::ProviderMode::Local {
-            self.settings.model.clone_from(&self.settings.local_model);
+        if !connection.activate(&mut self.settings, &self.env) {
+            return;
         }
+        self.catalog_requests.remove(connection);
+        self.catalog_requests.remove(&previous);
+        if previous == Connection::Local {
+            self.local_loading = false;
+        }
+        if self.chatgpt_signing_in() && connection != &Connection::ChatGpt {
+            self.cancel_chatgpt_sign_in(cx);
+        }
+        if matches!(connection, Connection::Api(_)) {
+            self.api_base_url_input
+                .update(cx, |ti, cx| ti.set_value(&self.settings.api_base_url, cx));
+            self.api_key_input
+                .update(cx, |ti, cx| ti.set_value(&self.settings.api_key, cx));
+        }
+        let retained = match &previous {
+            Connection::Api(id) => {
+                id == &self.settings.api_profile_id
+                    || self.settings.api_profiles.iter().any(|p| &p.id == id)
+            }
+            Connection::ChatGpt => self.settings.chatgpt_auth.is_signed_in(),
+            Connection::Local => true,
+        };
+        if retained && !self.models.is_empty() {
+            self.inactive_catalogs
+                .insert(previous, std::mem::take(&mut self.models));
+        }
+        self.models = self
+            .inactive_catalogs
+            .remove(connection)
+            .unwrap_or_default();
+        self.model_dropdown_open = false;
+        self.settings_ui.cancel_reset();
         self.settings_ui
             .trigger_provider_body(Instant::now(), self.settings.motion);
         self.chatgpt_sign_in_error = None;
@@ -3438,20 +3658,36 @@ impl UtterApp {
         self.cancel_prediction();
         self.persist();
         self.refresh_models(cx);
+        self.ensure_chat_catalog(cx);
         cx.notify();
     }
 
     pub fn apply_provider_preset(&mut self, base_url: &str, cx: &mut Context<Self>) {
-        self.settings.provider_mode = Some(crate::models::ProviderMode::ApiKey);
-        self.settings.api_base_url = base_url.to_string();
-        self.reset_model_selection();
-        self.api_base_url_input
-            .update(cx, |ti, cx| ti.set_value(base_url, cx));
-        self.on_usage_scope_changed();
-        self.cancel_prediction();
-        self.persist();
-        self.refresh_models(cx);
-        cx.notify();
+        let connection = Connection::preset(&mut self.settings, &self.env, base_url);
+        self.choose_provider(&connection, cx);
+    }
+
+    pub(super) fn add_api_profile(&mut self, cx: &mut Context<Self>) {
+        self.apply_provider_preset("", cx);
+    }
+
+    pub(super) fn activate_api_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(profile) = self.settings.api_profiles.get(index) {
+            self.choose_provider(&Connection::Api(profile.id.clone()), cx);
+        }
+    }
+
+    pub(super) fn remove_api_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.settings.api_profiles.len() {
+            let profile = self.settings.api_profiles.remove(index);
+            let connection = Connection::Api(profile.id);
+            self.catalog_requests.remove(&connection);
+            self.inactive_catalogs.remove(&connection);
+            self.on_usage_scope_changed();
+            self.settings_ui.cancel_reset();
+            self.persist();
+            cx.notify();
+        }
     }
 
     pub fn chatgpt_signing_in(&self) -> bool {
@@ -3571,7 +3807,9 @@ impl UtterApp {
                     this.chatgpt_sign_in_url = None;
                     match result {
                         Ok(auth) => {
-                            this.reset_model_selection();
+                            Connection::ChatGpt.activate(&mut this.settings, &this.env);
+                            this.models.clear();
+                            this.inactive_catalogs.remove(&Connection::ChatGpt);
                             crate::provider::sign_in_chatgpt(&mut this.settings, auth);
                             this.on_usage_scope_changed();
                             this.chatgpt_sign_in_error = None;
@@ -3607,6 +3845,8 @@ impl UtterApp {
             Some(&self.settings.chatgpt_auth),
         );
         self.settings.chatgpt_auth.clear();
+        self.catalog_requests.remove(&Connection::ChatGpt);
+        self.inactive_catalogs.remove(&Connection::ChatGpt);
         if let Some(scope) = old_scope {
             self.usage_cache.remove(&scope);
             self.persist_usage_cache();
@@ -3644,7 +3884,8 @@ impl UtterApp {
     pub(super) fn local_status(&self) -> Option<&'static str> {
         use crate::local::Runtime;
         let text = self.settings.language;
-        if self.effective_provider_mode() != crate::models::ProviderMode::Local {
+        let global = self.effective_provider_mode() == crate::models::ProviderMode::Local;
+        if !global && self.model_selection().mode != crate::models::ProviderMode::Local {
             return None;
         }
         if self.local_loading {
@@ -3656,21 +3897,32 @@ impl UtterApp {
                 Runtime::LlamaCpp => text.local_llama_offline(),
             });
         }
-        self.models.is_empty().then(|| text.local_empty())
+        let empty = if global {
+            self.models.is_empty()
+        } else {
+            self.chat_models().is_empty()
+        };
+        empty.then(|| text.local_empty())
     }
 
     // Ollama reports the allocated window only after a cold model has loaded.
-    pub(super) fn refresh_local_context(&mut self, cx: &mut Context<Self>) {
-        if self.effective_provider_mode() != crate::models::ProviderMode::Local
-            || self.models.is_empty()
-        {
+    pub(super) fn refresh_local_context(&mut self, route: &Route, cx: &mut Context<Self>) {
+        let runtime = self.settings.local_runtime;
+        if route.base_url != runtime.base_url() || !route.api_key.is_empty() || self.local_loading {
             return;
         }
+        let global = Connection::Local.is_current(&self.settings, &self.env);
+        let models = if global {
+            Some(&self.models)
+        } else {
+            self.inactive_catalogs.get(&Connection::Local)
+        };
+        let Some(mut models) = models.filter(|m| !m.is_empty()).cloned() else {
+            return;
+        };
         let revision = self.model_refresh;
-        let runtime = self.settings.local_runtime;
         let client = self.local_http.clone();
         let rt = self.rt.clone();
-        let mut models = self.models.clone();
         cx.spawn(async move |this, cx| {
             let (tx, rx) = flume::bounded(1);
             rt.spawn(async move {
@@ -3679,8 +3931,12 @@ impl UtterApp {
             });
             if let Ok(models) = rx.recv_async().await {
                 let _ = this.update(cx, |this, cx| {
-                    if this.model_refresh == revision {
-                        this.models = models;
+                    if this.model_refresh == revision && !this.local_loading {
+                        if global {
+                            this.models = models;
+                        } else {
+                            this.inactive_catalogs.insert(Connection::Local, models);
+                        }
                         cx.notify();
                     }
                 });
@@ -3689,17 +3945,65 @@ impl UtterApp {
         .detach();
     }
 
+    fn ensure_chat_catalog(&mut self, cx: &mut Context<Self>) {
+        if let Some(pick) = self.chat_pick()
+            && !pick.connection.is_current(&self.settings, &self.env)
+            && !self.inactive_catalogs.contains_key(&pick.connection)
+            && !self.catalog_requests.contains_key(&pick.connection)
+        {
+            self.refresh_catalog(pick.connection.clone(), cx);
+        }
+    }
+
     pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
-        self.model_refresh = self.model_refresh.wrapping_add(1);
-        let refresh = self.model_refresh;
-        let mode = self.effective_provider_mode();
-        let (base_url, api_key, default_model, protocol, chatgpt_auth) = match mode {
+        self.refresh_catalog(self.current_provider(), cx);
+    }
+
+    fn accept_catalog(
+        &mut self,
+        connection: &Connection,
+        token: &Arc<()>,
+        revision: Option<u64>,
+    ) -> bool {
+        if !self
+            .catalog_requests
+            .get(connection)
+            .is_some_and(|request| Arc::ptr_eq(request, token))
+        {
+            return false;
+        }
+        self.catalog_requests.remove(connection);
+        revision.is_none_or(|rev| rev == self.model_refresh)
+    }
+
+    pub(super) fn refresh_catalog(&mut self, connection: Connection, cx: &mut Context<Self>) {
+        let global = connection.is_current(&self.settings, &self.env);
+        let refresh = global.then(|| {
+            self.model_refresh = self.model_refresh.wrapping_add(1);
+            self.model_refresh
+        });
+        let pick = ModelPick {
+            connection: connection.clone(),
+            model: String::new(),
+            effort: String::new(),
+            local_runtime: self.settings.local_runtime,
+        };
+        let selection = Selection::new(&self.env, &self.settings, &[], Some(&pick));
+        if selection.base_url.is_empty() {
+            return;
+        }
+        let token = Arc::new(());
+        self.catalog_requests
+            .insert(connection.clone(), token.clone());
+        let (base_url, api_key, default_model, protocol, chatgpt_auth) = match selection.mode {
             crate::models::ProviderMode::Local => {
                 let runtime = self.settings.local_runtime;
                 let client = self.local_http.clone();
                 self.local_loading = true;
                 self.local_offline = false;
-                self.models.clear();
+                if global {
+                    self.models.clear();
+                }
                 let rt = self.rt.clone();
                 cx.spawn(async move |this, cx| {
                     let (tx, rx) = flume::bounded(1);
@@ -3708,11 +4012,17 @@ impl UtterApp {
                     });
                     if let Ok(result) = rx.recv_async().await {
                         let _ = this.update(cx, |this, cx| {
-                            if this.model_refresh != refresh {
+                            if !this.accept_catalog(&connection, &token, refresh) {
                                 return;
                             }
                             this.local_loading = false;
                             this.local_offline = result.is_err();
+                            if !global {
+                                this.inactive_catalogs
+                                    .insert(connection, result.unwrap_or_default());
+                                cx.notify();
+                                return;
+                            }
                             this.models = result.unwrap_or_default();
                             if let Some(first) = this.models.first()
                                 && !this.models.iter().any(|m| m.id == this.settings.model)
@@ -3738,16 +4048,13 @@ impl UtterApp {
                     .is_signed_in()
                     .then(|| self.settings.chatgpt_auth.clone()),
             ),
-            crate::models::ProviderMode::ApiKey => {
-                let base = self.env.effective_api_base_url(&self.settings);
-                (
-                    base.to_string(),
-                    self.env.effective_api_key(&self.settings).to_string(),
-                    crate::provider::default_model(&self.env, &self.settings, &[]).to_string(),
-                    crate::providers::registry::protocol_for_base(base),
-                    None,
-                )
-            }
+            crate::models::ProviderMode::ApiKey => (
+                selection.base_url.to_owned(),
+                selection.api_key(&self.env, &self.settings).to_owned(),
+                selection.model.to_owned(),
+                selection.protocol,
+                None,
+            ),
         };
         let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
@@ -3774,11 +4081,11 @@ impl UtterApp {
             });
             if let Ok((models, refreshed_auth)) = rx.recv_async().await {
                 let _ = this.update(cx, |this, cx| {
+                    if !this.accept_catalog(&connection, &token, refresh) {
+                        return;
+                    }
                     if let Some(auth) = refreshed_auth {
                         this.apply_refreshed_chatgpt_auth(auth);
-                    }
-                    if this.model_refresh != refresh {
-                        return;
                     }
                     // Surface the configured SubQ Savant provider as a picker
                     // option alongside the primary provider's catalog, so it is
@@ -3795,7 +4102,11 @@ impl UtterApp {
                             &serde_json::Value::Null,
                         ));
                     }
-                    this.models = models;
+                    if global {
+                        this.models = models;
+                    } else {
+                        this.inactive_catalogs.insert(connection, models);
+                    }
                     cx.notify();
                 });
             }
@@ -3931,10 +4242,15 @@ impl UtterApp {
             project_roots: std::mem::take(&mut self.settings.project_roots),
             model: restored_model,
             provider_mode,
+            local_enabled: self.settings.local_enabled,
             local_runtime,
             local_model,
             chatgpt_host_id,
             chatgpt_auth,
+            api_profile_id: std::mem::take(&mut self.settings.api_profile_id),
+            api_profiles: std::mem::take(&mut self.settings.api_profiles),
+            api_model: std::mem::take(&mut self.settings.api_model),
+            chatgpt_model: std::mem::take(&mut self.settings.chatgpt_model),
             api_origin: self.settings.api_origin.clone(),
             secrets_unavailable: self.settings.secrets_unavailable,
             api_key,
@@ -3960,7 +4276,6 @@ impl UtterApp {
         self.system_prompt_input.update(cx, |ti, cx| ti.clear(cx));
         self.searxng_endpoint_input
             .update(cx, |ti, cx| ti.clear(cx));
-        self.session_model_override = None;
         self.permission_engine.clear_session_rules();
         self.approvals = Default::default();
         self.sync_engine_from_settings();
@@ -4548,39 +4863,35 @@ impl UtterApp {
                 let query = args.trim();
                 let lang = self.settings.language;
                 if query.is_empty() {
-                    self.open_settings(Some(SettingsTab::Model), cx);
-                    self.model_dropdown_open = true;
-                    cx.notify();
+                    self.open_chat_models(cx);
                     return;
                 }
                 let lower = query.to_ascii_lowercase();
                 if matches!(lower.as_str(), "reset" | "off" | "default") {
-                    self.session_model_override = None;
-                    self.cancel_prediction();
+                    self.set_chat_pick(None, cx);
                     let restored = self.effective_model().to_string();
                     let msg = lang.toast_switch_reset(&restored);
                     self.show_toast(msg, None, cx);
                     cx.notify();
                     return;
                 }
-                let matched = self
-                    .models
+                let models = self.chat_models();
+                let matched = models
                     .iter()
                     .find(|m| m.id.eq_ignore_ascii_case(query))
                     .or_else(|| {
-                        self.models
+                        models
                             .iter()
                             .find(|m| m.id.to_ascii_lowercase().starts_with(&lower))
                     })
                     .or_else(|| {
-                        self.models
+                        models
                             .iter()
                             .find(|m| m.id.to_ascii_lowercase().contains(&lower))
                     })
                     .map(|m| m.id.clone())
                     .unwrap_or_else(|| query.to_string());
-                self.session_model_override = Some(matched.clone());
-                self.cancel_prediction();
+                self.choose_chat_model(self.chat_provider(), Some(matched.clone()), cx);
                 let msg = lang.toast_switch_model(&matched);
                 self.show_toast(msg, None, cx);
                 cx.notify();
@@ -4589,7 +4900,11 @@ impl UtterApp {
                 let lang = self.settings.language;
                 let arg = args.trim().to_ascii_lowercase();
                 let next = match arg.as_str() {
-                    "" => match self.settings.reasoning_effort.trim() {
+                    "" => match self
+                        .chat_pick()
+                        .map_or(&self.settings.reasoning_effort, |p| &p.effort)
+                        .trim()
+                    {
                         "" => "low",
                         "low" => "medium",
                         "medium" => "high",
@@ -4607,9 +4922,7 @@ impl UtterApp {
                         return;
                     }
                 };
-                self.settings.reasoning_effort = next.to_string();
-                self.cancel_prediction();
-                self.persist();
+                self.set_chat_effort(next, cx);
                 let label = lang.reasoning_effort_label(&self.effective_reasoning_effort());
                 let msg = lang.toast_effort(label);
                 self.show_toast(msg, None, cx);
@@ -4837,7 +5150,7 @@ impl UtterApp {
             protocol,
             chatgpt_auth,
             ..
-        } = route_override.unwrap_or_else(|| self.resolve_route());
+        } = route_override.unwrap_or_else(|| self.route_for_chat(&chat.id));
         let client = self.http_for_url(&base_url);
         let rt = self.rt.clone();
         let chat_id = chat.id.clone();
@@ -4977,16 +5290,25 @@ impl UtterApp {
         !self.has_blocking_modal() && self.composer_session.can_submit(self.streaming())
     }
 
-    fn inference_blocker(&self) -> Option<&'static str> {
-        self.local_status().or_else(|| {
-            self.effective_model()
-                .is_empty()
-                .then(|| self.settings.language.provider_model_missing())
-        })
+    fn inference_blocker(&self, target: Option<&str>) -> Option<&'static str> {
+        let selection = self.selection_for(target);
+        if selection.base_url.is_empty() {
+            return Some(self.settings.language.chat_provider_missing());
+        }
+        if selection.mode == crate::models::ProviderMode::Local
+            && selection.local_runtime == self.settings.local_runtime
+            && let Some(status) = self.local_status()
+        {
+            return Some(status);
+        }
+        selection
+            .model
+            .is_empty()
+            .then(|| self.settings.language.provider_model_missing())
     }
 
     pub(super) fn guard_local_inference(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(status) = self.inference_blocker() {
+        if let Some(status) = self.inference_blocker(self.active_id.as_deref()) {
             self.show_toast(status, None, cx);
             return false;
         }
@@ -5250,27 +5572,12 @@ impl UtterApp {
         true
     }
 
-    fn append_prompt(
-        &mut self,
-        prompt: String,
-        attachments: Vec<AttachmentFile>,
-        overrides: CompletionOverrides,
-        cx: &mut Context<Self>,
-    ) {
-        let now = Utc::now().timestamp_millis();
-
+    fn ensure_composer_chat(&mut self, now: i64) {
         if self.active_id.is_none() {
             let new_id = Uuid::new_v4().to_string();
-            let title = if !prompt.is_empty() {
-                title_from(&prompt)
-            } else if let Some(first) = attachments.first() {
-                title_from(&first.name)
-            } else {
-                "New chat".to_string()
-            };
             let conv = Conversation {
                 id: new_id.clone(),
-                title,
+                title: self.settings.language.new_chat().to_owned(),
                 messages: Vec::new(),
                 created_at: now,
                 updated_at: now,
@@ -5282,6 +5589,7 @@ impl UtterApp {
                 folder: self.pending_project.take(),
                 tags: Vec::new(),
                 forked_from: None,
+                model_pick: None,
                 unloaded_meta: None,
             };
             self.approvals.start_chat(&new_id);
@@ -5295,7 +5603,17 @@ impl UtterApp {
             }
             self.new_tab_pending = false;
         }
+    }
 
+    fn append_prompt(
+        &mut self,
+        prompt: String,
+        attachments: Vec<AttachmentFile>,
+        overrides: CompletionOverrides,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Utc::now().timestamp_millis();
+        self.ensure_composer_chat(now);
         let user_msg = Message {
             id: Uuid::new_v4().to_string(),
             role: Role::User,
@@ -5309,6 +5627,7 @@ impl UtterApp {
             work_ms: None,
             model: None,
             usage: None,
+            reasoning_effort: None,
             tokens_per_second: None,
             attachments,
             tool_calls: None,
@@ -5320,7 +5639,16 @@ impl UtterApp {
                 .insert(user_msg.id.clone(), Instant::now());
         }
 
+        self.pin_chat_model();
+        let new_chat = self.settings.language.new_chat();
         if let Some(chat) = self.active_chat_mut() {
+            if chat.messages.is_empty() && chat.title == new_chat {
+                if !user_msg.content.is_empty() {
+                    chat.title = title_from(&user_msg.content);
+                } else if let Some(first) = user_msg.attachments.first() {
+                    chat.title = title_from(&first.name);
+                }
+            }
             if overrides.start_goal {
                 let mut goal =
                     crate::goal::Goal::new(user_msg.content.clone(), chat.messages.len());
@@ -5421,6 +5749,7 @@ impl UtterApp {
 
     /// Restores the saved composer draft for `key`, or clears the composer if none.
     pub(super) fn load_tab_draft(&mut self, key: &TabDraftKey, cx: &mut Context<Self>) {
+        self.ensure_chat_catalog(cx);
         self.close_slash_palette();
         if let Some(draft) = self.tab_drafts.take(key) {
             self.composer_input.update(cx, |ti, cx| {
@@ -5529,13 +5858,14 @@ impl UtterApp {
         self.cancel_hotkey_recording();
         self.sync_settings_performance(cx);
         if tab == SettingsTab::Usage {
-            self.maybe_refresh_usage_quota(cx);
+            self.refresh_settings_usage(None, cx);
         }
         cx.notify();
     }
 
     /// Opens the centered Settings modal, optionally jumping to a specific section.
     pub fn open_settings(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
+        self.editing_chat_model = true;
         self.tab_context_menu = None;
         if let Some(target) = tab {
             if !self.settings_search_query.is_empty() {
@@ -5563,7 +5893,7 @@ impl UtterApp {
         self.pending_settings_focus = true;
         self.sync_settings_performance(cx);
         if self.settings_ui.active_tab == SettingsTab::Usage {
-            self.maybe_refresh_usage_quota(cx);
+            self.refresh_settings_usage(None, cx);
         }
         cx.notify();
     }
@@ -5760,16 +6090,24 @@ impl UtterApp {
         }
     }
 
-    fn on_usage_scope_changed(&mut self) {
-        self.usage_checking = false;
-        self.usage_checking_scope = None;
-        self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
+    pub(super) fn on_usage_scope_changed(&mut self) {
+        if self.usage_cache.checking_any() {
+            let connected: Vec<_> = crate::usage::connected(&self.settings, &self.env)
+                .filter_map(|(_, target)| target.scope())
+                .collect();
+            self.usage_cache.retain_checks(&connected);
+        }
     }
 
-    fn persist_usage_cache(&self) {
+    fn persist_usage_cache(&mut self) {
         let dir = crate::storage::data_dir();
         let entries = self.usage_cache.save_snapshot_map();
-        drop(self.rt.spawn(async move {
+        // Parallel probes can finish together. Never let an older snapshot win on disk.
+        let previous = self.usage_writer.take();
+        self.usage_writer = Some(self.rt.spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
             let _ = tokio::task::spawn_blocking(move || {
                 crate::usage::QuotaCache::write_to_dir(&dir, entries)
             })
@@ -5777,102 +6115,71 @@ impl UtterApp {
         }));
     }
 
-    fn usage_target(
-        &self,
-    ) -> (
-        crate::models::ProviderMode,
-        String,
-        String,
-        Option<crate::providers::auth::chatgpt::ChatGptAuth>,
-    ) {
+    fn usage_target(&self) -> crate::usage::Target<'_> {
+        use crate::models::ProviderMode;
         let selection = self.model_selection();
-        if selection.subq {
-            return (
-                crate::models::ProviderMode::ApiKey,
-                selection.base_url.to_string(),
-                self.env.effective_subq_key().to_string(),
-                None,
-            );
+        let mode = if selection.subq {
+            ProviderMode::ApiKey
+        } else {
+            selection.mode
+        };
+        crate::usage::Target {
+            mode,
+            base: selection.base_url,
+            key: match mode {
+                ProviderMode::ApiKey if selection.subq => self.env.effective_subq_key(),
+                ProviderMode::ApiKey => self.chat_api_key(),
+                _ => "",
+            },
+            auth: (mode == ProviderMode::ChatGpt).then_some(&self.settings.chatgpt_auth),
         }
-        match selection.mode {
-            crate::models::ProviderMode::Local => (
-                crate::models::ProviderMode::Local,
-                selection.base_url.to_string(),
-                String::new(),
-                None,
-            ),
-            crate::models::ProviderMode::ChatGpt => (
-                crate::models::ProviderMode::ChatGpt,
-                selection.base_url.to_string(),
-                String::new(),
-                Some(self.settings.chatgpt_auth.clone()),
-            ),
-            crate::models::ProviderMode::ApiKey => (
-                crate::models::ProviderMode::ApiKey,
-                selection.base_url.to_string(),
-                self.env.effective_api_key(&self.settings).to_string(),
-                None,
-            ),
-        }
-    }
-
-    pub(super) fn active_usage_scope(&self) -> Option<crate::usage::Scope> {
-        let (mode, base_url, api_key, auth) = self.usage_target();
-        crate::usage::Scope::for_selection(mode, &base_url, &api_key, auth.as_ref())
     }
 
     pub(super) fn usage_is_chatgpt(&self) -> bool {
-        let (mode, _, _, _) = self.usage_target();
-        mode == crate::models::ProviderMode::ChatGpt
+        self.usage_target().mode == crate::models::ProviderMode::ChatGpt
     }
 
     pub(super) fn usage_can_refresh(&self) -> bool {
-        let (mode, base_url, api_key, auth) = self.usage_target();
-        if !crate::usage::supports_probe(mode, &base_url) {
-            return false;
-        }
-        match mode {
-            crate::models::ProviderMode::Local => false,
-            crate::models::ProviderMode::ChatGpt => auth.as_ref().is_some_and(|a| a.is_signed_in()),
-            crate::models::ProviderMode::ApiKey => !api_key.trim().is_empty(),
-        }
+        self.usage_target().can_probe()
     }
 
     pub(super) fn usage_checking_active(&self) -> bool {
-        self.usage_checking
-            && self.usage_checking_scope.is_some()
-            && self.usage_checking_scope == self.active_usage_scope()
+        self.usage_cache.checking_any()
+            && self
+                .usage_target()
+                .scope()
+                .is_some_and(|s| self.usage_cache.checking(&s))
     }
 
-    pub(super) fn active_usage_quota(&self) -> Option<&crate::usage::ProviderQuotaSnapshot> {
-        let scope = self.active_usage_scope()?;
-        self.usage_cache.snapshot(&scope)
+    pub(super) fn usage_checking_any(&self) -> bool {
+        self.usage_cache.checking_any()
     }
 
-    pub(super) fn active_usage_error(&self) -> Option<crate::usage::QuotaError> {
+    pub(super) fn active_usage_report(&self) -> crate::usage::Report<'_> {
+        self.usage_target().report(&self.usage_cache)
+    }
+
+    pub(super) fn settings_usage_reports(&self) -> Vec<(String, crate::usage::Report<'_>)> {
         use crate::models::ProviderMode;
-        use crate::usage::QuotaError;
-
-        let (mode, base_url, api_key, auth) = self.usage_target();
-        if mode == ProviderMode::Local {
-            return Some(QuotaError::Local);
-        }
-        if mode == ProviderMode::ChatGpt && !auth.as_ref().is_some_and(|a| a.is_signed_in()) {
-            return Some(QuotaError::Auth);
-        }
-        if mode == ProviderMode::ApiKey && api_key.trim().is_empty() {
-            return Some(QuotaError::MissingKey);
-        }
-        let scope = crate::usage::Scope::for_selection(mode, &base_url, &api_key, auth.as_ref())?;
-        if let Some(err) = self.usage_cache.last_error(&scope) {
-            return Some(err);
-        }
-        if self.usage_cache.snapshot(&scope).is_none()
-            && !crate::usage::supports_probe(mode, &base_url)
-        {
-            return Some(QuotaError::HeadersOnly);
-        }
-        None
+        // Reuse the picker's disambiguated labels, not an account's cached service name.
+        let mut labels = self.provider_choices();
+        crate::usage::connected(&self.settings, &self.env)
+            .map(|(profile, target)| {
+                let label = match target.mode {
+                    ProviderMode::Local => self.settings.local_runtime.label().to_owned(),
+                    ProviderMode::ChatGpt => "ChatGPT".to_owned(),
+                    ProviderMode::ApiKey => match profile {
+                        None => "SubQ".to_owned(),
+                        Some(id) => labels
+                            .iter()
+                            .position(|(conn, _)| matches!(conn, Connection::Api(key) if key == id))
+                            .map(|i| labels.swap_remove(i).1)
+                            .unwrap_or_else(|| self.api_label(target.base)),
+                    },
+                };
+                (label, target.report(&self.usage_cache))
+            })
+            .collect()
     }
 
     pub(super) fn record_quota_headers(
@@ -5891,6 +6198,18 @@ impl UtterApp {
         let Some(scope) = crate::usage::Scope::for_route(route) else {
             return;
         };
+        if route.chatgpt_auth.is_some()
+            && crate::usage::Scope::for_selection(
+                crate::models::ProviderMode::ChatGpt,
+                "",
+                "",
+                Some(&self.settings.chatgpt_auth),
+            )
+            .as_ref()
+                != Some(&scope)
+        {
+            return;
+        }
         self.usage_cache.record_headers(scope, quota);
         self.persist_usage_cache();
     }
@@ -5904,48 +6223,53 @@ impl UtterApp {
     }
 
     fn refresh_usage_quota_inner(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (mode, base_url, api_key, auth) = self.usage_target();
-        let Some(scope) =
-            crate::usage::Scope::for_selection(mode, &base_url, &api_key, auth.as_ref())
-        else {
-            self.on_usage_scope_changed();
-            cx.notify();
+        let now = Utc::now().timestamp_millis();
+        if let Some(request) = self.usage_target().request(&self.usage_cache, force, now) {
+            self.start_usage_probe(request, cx);
+        }
+    }
+
+    pub(super) fn refresh_settings_usage(
+        &mut self,
+        requested: Option<&crate::usage::Scope>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Utc::now().timestamp_millis();
+        let requests: Vec<_> = crate::usage::connected(&self.settings, &self.env)
+            .filter(|(_, target)| requested.is_none_or(|s| target.scope().as_ref() == Some(s)))
+            .filter_map(|(_, target)| target.request(&self.usage_cache, requested.is_some(), now))
+            .collect();
+        for request in requests {
+            self.start_usage_probe(request, cx);
+        }
+    }
+
+    fn start_usage_probe(&mut self, request: crate::usage::Request, cx: &mut Context<Self>) {
+        let crate::usage::Request {
+            scope,
+            mode,
+            base,
+            key,
+            auth,
+        } = request;
+        let Some(generation) = self.usage_cache.begin(&scope) else {
             return;
         };
-        if !crate::usage::supports_probe(mode, &base_url) {
-            cx.notify();
-            return;
-        }
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        if !force && !self.usage_cache.should_auto_refresh(&scope, now_ms) {
-            return;
-        }
-        if force && self.usage_cache.is_rate_limited(&scope, now_ms) {
-            cx.notify();
-            return;
-        }
-        if self.usage_checking && self.usage_checking_scope.as_ref() == Some(&scope) {
-            return;
-        }
-        self.usage_fetch_gen = self.usage_fetch_gen.wrapping_add(1);
-        let fetch_gen = self.usage_fetch_gen;
-        self.usage_checking = true;
-        self.usage_checking_scope = Some(scope.clone());
-        let client = self.http_for_url(&base_url);
+        let client = self.http_for_url(&base);
         let task = self.rt.spawn(async move {
-            crate::usage::probe(&client, mode, &base_url, &api_key, auth).await
+            let result = crate::usage::probe(&client, mode, &base, &key, auth.as_ref()).await;
+            (result, auth)
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.usage_fetch_gen != fetch_gen {
+                if !this.usage_cache.finish(&scope, generation) {
                     return;
                 }
-                this.usage_checking = false;
-                this.usage_checking_scope = None;
-                let completed_ms = chrono::Utc::now().timestamp_millis();
+                let completed_ms = Utc::now().timestamp_millis();
                 match outcome {
-                    Ok(Ok(result)) => {
+                    Ok((_, Some(auth))) if auth != this.settings.chatgpt_auth => {}
+                    Ok((Ok(result), _)) => {
                         if let Some(refreshed) = result.refreshed_auth {
                             this.apply_refreshed_chatgpt_auth(refreshed);
                         }
@@ -5953,7 +6277,7 @@ impl UtterApp {
                             .record_probe_success(scope, result.snapshot);
                         this.persist_usage_cache();
                     }
-                    Ok(Err(failure)) => {
+                    Ok((Err(failure), _)) => {
                         this.usage_cache.record_error(
                             scope,
                             failure.error,
@@ -6208,7 +6532,8 @@ impl UtterApp {
         } else {
             match dismiss_step_with_search(
                 self.model_dropdown_open || self.theme_dropdown_open,
-                self.settings_ui.confirm_reset,
+                self.settings_ui.confirm_reset
+                    || self.settings_ui.confirm_profile_removal.is_some(),
                 !self.settings_search_query.trim().is_empty(),
                 self.settings_open,
             ) {
@@ -6443,7 +6768,26 @@ impl UtterApp {
                 _ => {}
             }
         }
-        if self.has_blocking_modal() {
+        if self.has_blocking_modal_except_settings() {
+            return;
+        }
+        if self.settings_open {
+            if ks.key == "tab"
+                && !ks.modifiers.control
+                && !ks.modifiers.platform
+                && !ks.modifiers.alt
+            {
+                if ks.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                if !self.settings_focus.contains_focused(window, cx) {
+                    let search = self.settings_search_input.read(cx).focus_handle.clone();
+                    window.focus(&search, cx);
+                }
+                cx.stop_propagation();
+            }
             return;
         }
         if self.tab_context_menu.is_some() || self.sidebar_chat_menu.is_some() {
@@ -6611,7 +6955,7 @@ impl Render for UtterApp {
             window.focus(&fh, cx);
         } else if self.pending_settings_focus && self.settings_open && self.intro.is_none() {
             self.pending_settings_focus = false;
-            window.focus(&self.root_focus, cx);
+            window.focus(&self.settings_focus, cx);
         }
         if self.pending_restore.is_some() && !self.root_focus.is_focused(window) {
             window.focus(&self.root_focus, cx);

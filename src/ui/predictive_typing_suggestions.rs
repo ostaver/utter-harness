@@ -370,7 +370,7 @@ impl UtterApp {
         let chat_id_for_cooldown = chat.id.clone();
 
         let (effective_model, pricing) = if let Some((cheap_model, cheap_pricing)) =
-            select_cheap_prediction_model(route, &self.models)
+            select_cheap_prediction_model(route, self.chat_models())
         {
             prefix.retarget_to_compact_model(&cheap_model);
             (cheap_model, cheap_pricing)
@@ -602,6 +602,7 @@ mod tests {
             api_key: "oauth".into(),
             base_url: "https://chatgpt.com/backend-api/codex".into(),
             model: "gpt-6.3-astra".into(),
+            effort: "low".into(),
             protocol: ApiProtocol::OpenAiResponses,
             context_window: Some(272_000),
             pricing: Pricing::default(),

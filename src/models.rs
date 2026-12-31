@@ -175,6 +175,9 @@ pub struct Message {
     pub work_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Effort requested for this reply, after catalog and book-scout adjustments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,6 +340,8 @@ pub struct Conversation {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_pick: Option<crate::provider::ModelPick>,
     #[serde(skip)]
     pub unloaded_meta: Option<Arc<UnloadedConversationMeta>>,
 }
@@ -362,6 +367,7 @@ impl Conversation {
             folder: self.folder.clone(),
             tags: self.tags.clone(),
             forked_from: self.forked_from.clone(),
+            model_pick: self.model_pick.clone(),
             unloaded_meta: Some(Arc::new(meta)),
         }
     }
@@ -397,6 +403,49 @@ where
         .as_u64()
         .unwrap_or_else(|| number.as_f64().unwrap_or_default() as u64);
     Ok(ms.max(MIN_PREDICTION_TIMEOUT_MS))
+}
+
+fn new_api_profile_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// A saved API connection outside the active API slot. Identity follows the
+/// connection across switches, independently of its editable address and model.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiProfile {
+    #[serde(default = "new_api_profile_id")]
+    pub id: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(skip)]
+    pub api_key: String,
+    #[serde(skip)]
+    pub api_origin: Option<String>,
+}
+
+impl Default for ApiProfile {
+    fn default() -> Self {
+        Self {
+            id: new_api_profile_id(),
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            api_origin: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ApiProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiProfile")
+            .field("id", &self.id)
+            .field("model", &self.model)
+            .field("api_key", &redact_secret(&self.api_key))
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -436,9 +485,13 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_mode: Option<ProviderMode>,
     #[serde(default)]
+    pub local_enabled: bool,
+    #[serde(default)]
     pub local_runtime: crate::local::Runtime,
     #[serde(default)]
     pub local_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_model: String,
     /// Stable per-installation host identifier (`urn:uuid:...`) for Sign in with ChatGPT.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chatgpt_host_id: String,
@@ -453,11 +506,17 @@ pub struct Settings {
     #[serde(skip)]
     pub secrets_unavailable: bool,
 
-    // Native desktop provider overrides (optional; falls back to .env / defaults)
-    #[serde(default)]
+    // Legacy state can contain an inline API key. Never write it back.
+    #[serde(default, skip_serializing)]
     pub api_key: String,
     #[serde(default)]
     pub api_base_url: String,
+    #[serde(default = "new_api_profile_id")]
+    pub api_profile_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_profiles: Vec<ApiProfile>,
 
     /// Composer sends on bare Enter; when off, Enter inserts a newline and
     /// only Ctrl+Enter sends.
@@ -576,11 +635,13 @@ impl std::fmt::Debug for Settings {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("temperature", &self.temperature)
             .field("provider_mode", &self.provider_mode)
+            .field("local_enabled", &self.local_enabled)
             .field("local_runtime", &self.local_runtime)
             .field("local_model", &self.local_model)
             .field("chatgpt_auth", &self.chatgpt_auth)
             .field("api_key", &redact_secret(&self.api_key))
             .field("api_base_url", &self.api_base_url)
+            .field("api_profiles", &self.api_profiles)
             .field("composer", &self.composer)
             .field("motion", &self.motion)
             .field("language", &self.language)
@@ -615,14 +676,19 @@ impl Default for Settings {
             project_roots: Default::default(),
             recent_workspace_chats: Vec::new(),
             provider_mode: None,
+            local_enabled: false,
             local_runtime: Default::default(),
             local_model: String::new(),
+            chatgpt_model: String::new(),
             chatgpt_host_id: String::new(),
             chatgpt_auth: crate::providers::auth::chatgpt::ChatGptAuth::default(),
             api_origin: None,
             secrets_unavailable: false,
             api_key: String::new(),
             api_base_url: String::new(),
+            api_profile_id: new_api_profile_id(),
+            api_model: String::new(),
+            api_profiles: Vec::new(),
             send_on_enter: true,
             composer: ComposerSettings::default(),
             motion: MotionMode::Full,
@@ -1143,11 +1209,25 @@ impl EnvConfig {
         )
     }
 
+    pub fn effective_profile_key<'a>(&'a self, profile: &'a ApiProfile) -> &'a str {
+        bound_key(
+            self.api_base_or_default(&profile.base_url),
+            &profile.api_key,
+            profile.api_origin.as_deref(),
+            &self.api_key,
+            &self.api_base_url,
+        )
+    }
+
     pub fn effective_api_base_url<'a>(&'a self, settings: &'a Settings) -> &'a str {
-        if !settings.api_base_url.trim().is_empty() {
-            settings.api_base_url.trim()
-        } else {
+        self.api_base_or_default(&settings.api_base_url)
+    }
+
+    fn api_base_or_default<'a>(&'a self, base: &'a str) -> &'a str {
+        if base.trim().is_empty() {
             self.api_base_url.trim()
+        } else {
+            base.trim()
         }
     }
 
@@ -1215,7 +1295,7 @@ impl Default for PersistedState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportBundle {
     pub version: u32,
@@ -1292,6 +1372,7 @@ mod tests {
             folder: None,
             tags: Vec::new(),
             forked_from: None,
+            model_pick: None,
             unloaded_meta: None,
         }
     }

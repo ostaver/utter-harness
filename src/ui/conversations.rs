@@ -120,6 +120,7 @@ pub(crate) fn fork_conversation_at(
         pinned: false,
         folder: source.folder.clone(),
         tags: source.tags.clone(),
+        model_pick: source.model_pick.clone(),
         forked_from: Some(ForkOrigin {
             parent_chat_id: source.id.clone(),
             parent_title: source.title.clone(),

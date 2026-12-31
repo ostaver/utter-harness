@@ -27,14 +27,11 @@ impl UtterApp {
             (Some(name), None) => name.to_owned(),
             (None, title) => title.unwrap_or_default().to_owned(),
         };
-        let model_badge = if self.effective_provider_mode() == crate::models::ProviderMode::Local {
-            let model = self.effective_model();
-            let label = if model.is_empty() {
-                self.settings.local_runtime.label()
-            } else {
-                model
-            };
-            let runtime = self.settings.local_runtime.label();
+        let selection = self.model_selection();
+        let model_badge = if selection.mode == crate::models::ProviderMode::Local {
+            let model = selection.model;
+            let runtime = selection.local_runtime.label();
+            let label = if model.is_empty() { runtime } else { model };
             match self.effective_context_window() {
                 Some(n) => format!(
                     "{runtime} · {label} · {}",
@@ -43,8 +40,18 @@ impl UtterApp {
                 None if model.is_empty() => self.settings.language.local_mode().to_owned(),
                 None => format!("{runtime} · {label}"),
             }
+        } else if selection.base_url.is_empty() {
+            self.settings.language.chat_provider_missing().to_owned()
+        } else if selection.subq {
+            format!("SubQ · {}", selection.model)
+        } else if selection.mode == crate::models::ProviderMode::ApiKey {
+            format!(
+                "{} · {}",
+                self.api_label(selection.base_url),
+                selection.model
+            )
         } else {
-            self.effective_model().to_owned()
+            selection.model.to_owned()
         };
         let forked_origin = self
             .active_chat()
@@ -610,9 +617,9 @@ impl UtterApp {
             None => {
                 let model = self.effective_model();
                 if model.is_empty()
-                    && self.effective_provider_mode() == crate::models::ProviderMode::Local
+                    && self.model_selection().mode == crate::models::ProviderMode::Local
                 {
-                    self.settings.local_runtime.label().to_owned()
+                    self.model_selection().local_runtime.label().to_owned()
                 } else {
                     model.to_owned()
                 }
@@ -889,7 +896,7 @@ impl UtterApp {
         let theme = self.theme();
         let (p, rise) = self.popover_reveal_exit(PopoverExit::Details);
         let travel = self.settings.motion.travel(10.0, 3.0);
-        let model = if self.session_model_override.is_some() {
+        let model = if self.chat_pick().is_some() {
             format!(
                 "{} ({})",
                 self.effective_model(),
@@ -897,9 +904,8 @@ impl UtterApp {
             )
         } else {
             let m = self.effective_model();
-            if m.is_empty() && self.effective_provider_mode() == crate::models::ProviderMode::Local
-            {
-                self.settings.local_runtime.label().to_owned()
+            if m.is_empty() && self.model_selection().mode == crate::models::ProviderMode::Local {
+                self.model_selection().local_runtime.label().to_owned()
             } else {
                 m.to_owned()
             }

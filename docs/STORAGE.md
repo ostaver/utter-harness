@@ -26,6 +26,10 @@ On Quit, `save_state_now` performs the final synchronous state write. [Shutdown]
 
 ## Migrations and imports
 
+Chat files save a model, reasoning effort and reference to a global connection, not credentials. Chats without a saved selection use the global default until a selection or first new prompt. JSON exports omit routing preferences, and imports discard them so a file cannot select a local credential.
+
+Existing single-provider settings become the current API connection. The next successful save associates keys and origin bindings in `secrets.json` with stable connection IDs in `state.json`. Switching or reordering connections does not change those identities. Back up the whole profile before downgrading: older builds cannot read the multi-connection key map and can discard it on save.
+
 - **Legacy profiles:** inline conversations in `state.json` must load even when `conversations/` does not exist. Exercise both first launch and a second launch after saving. A record read from a legacy source must not be marked as already saved to a canonical file.
 - **Credentials:** keep secrets separate from ordinary state. Preserve `secrets.json` and `secrets.pending.json` on read errors. Do not treat an unreadable store as an empty one. Legacy copies may contain plaintext credentials.
 - **Chat bundles:** imports are untrusted data, not a way to restore executable permissions. [Import rules](SECURITY.md#sharing-and-importing-chats) cover size limits, backups, conflict resolution and discarded fields. To retain profile settings, preserve the full profile separately.

@@ -8,6 +8,7 @@ Run `cargo test --locked FILTER` with one filter below. Confirm the output inclu
 
 | Change | Filter | Manual regression and pass condition |
 |---|---|---|
+| Multiple providers | `provider_profiles`, `chat_pick`, `usage::` | Configure two gateways with independent keys. Set Astra Low as default, select Grok in chat A, then start B while A streams. Verify the model, key and effort at each gateway, reopen A after restart, and check Settings → Usage for both. Remove A’s connection and confirm it cannot silently use B. |
 | Stream routing | `generation::tests` | Stream distinct markers into two chats. Switch tabs and close one. Reopen it from history. Each transcript contains only its own marker. |
 | Stop and retry | `completion_http` | Stop after a partial response. Fail a retry, then succeed. The failed retry preserves the old answer; only the success replaces it. |
 | Drafts | `draft_tests` | Stage files in one tab and type in another. Cancel loading in the first. Neither draft moves or sends itself. |

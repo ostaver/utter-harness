@@ -2200,7 +2200,12 @@ impl UtterApp {
                                 meta_parts.push(ts);
                             }
                             if let Some(m) = &msg.model {
-                                meta_parts.push(m.clone());
+                                meta_parts.push(match msg.reasoning_effort.as_deref() {
+                                    Some(effort) => {
+                                        format!("{m} ({})", text.reasoning_effort_label(effort))
+                                    }
+                                    None => m.clone(),
+                                });
                             }
                             if let Some(u) = &msg.usage
                                 && let Some(ct) = u.completion_tokens.or(u.total_tokens)

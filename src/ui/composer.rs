@@ -15,7 +15,6 @@ use crate::ui::animations::{
 };
 use crate::ui::app::UtterApp;
 use crate::ui::icons::Icon;
-use crate::ui::settings::SettingsTab;
 use crate::ui::tooltip::ControlHint;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -2270,8 +2269,7 @@ impl UtterApp {
             }))
             .on_mouse_down(MouseButton::Left, keep_composer_focus)
             .on_click(cx.listener(|this, _, _, cx| {
-                this.open_settings(Some(SettingsTab::Model), cx);
-                this.model_dropdown_open = true;
+                this.open_chat_models(cx);
             }))
             .text_size(typography::SM)
             .font_weight(FontWeight::MEDIUM)

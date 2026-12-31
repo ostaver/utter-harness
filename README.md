@@ -39,15 +39,21 @@ Local builds show a `DEVELOPMENT` badge. See [CI](.github/workflows/check.yml) a
 
 ## First chat
 
-Open **Providers** during setup or **Settings → Providers** later. Pick one route:
+Open **Providers** during setup or **Settings → Providers** later. You can keep several connections and choose which one to use:
 
 | I have… | Choose | Next step |
 |---|---|---|
-| An eligible ChatGPT subscription | **ChatGPT plan** | Sign in with your account. No API key needed. |
+| A subscription | **Provider subscriptions** in Settings | Sign in with ChatGPT or enter a GitHub Copilot user token or OpenCode Go subscription key. |
 | A model running on my computer | **Local** | Choose [Ollama or llama.cpp](#chat-with-a-local-model) and select a loaded model. |
 | A provider key | **API Key** | Choose a preset or set a custom base URL **before** entering the key. Re-enter it if you change origin. |
 
 Select a model and send a message. You don't need to trust a folder to chat.
+
+Under **API Key**, choose a preset or **Add custom** for another connection. Each remembers its own key and model. Selecting a saved preset brings it back. To remove a connection, switch to another API connection first, then choose **Remove** under **Other connections** and confirm.
+
+**Connections are shared. Model choices belong to chats.** Set a provider, model and reasoning effort in **Settings → Models → New chats**. Click the model in the composer to change **This chat**, or press **Ctrl+Shift+P** (**⌘⇧P** on Mac) and search for a model. For example, keep Astra on Low as your default, switch one conversation to Grok, then start a new Astra chat while Grok is still working. Returning to the first chat restores Grok, even after restarting.
+
+Checkmarks under **Settings → Providers** show which connection types are configured. **Settings → Usage** shows all connected providers together. Some only report rate limits after a request.
 
 > [!IMPORTANT]
 > **Local history doesn't mean offline.** The selected provider can receive chat history, document content and tool results. Web search and page fetching are available even with Agent Harness off. **Settings → General → Predictive Typing** is on by default and can make another billable request after a reply. [See what leaves your device](docs/SECURITY.md#what-leaves-the-device).
@@ -96,7 +102,7 @@ Utter plans checks, works through them and asks a reviewer to compare the answer
 | Branch a conversation | Fork a thread from any message to try a different prompt or model without losing the original branch. |
 | Study a document | Enter `/book` **before** attaching a PDF, EPUB, DOCX, PPTX or text file (`/book off` leaves book mode). **Book Index** shows whether your documents are indexing, ready or need a retry. You can send an ordinary question while indexing; Study and Quiz require a ready index. |
 | Run a [verified goal](docs/HARNESS.md#goals) | `/goal <objective>` plans checks, works and reviews the evidence. Use `/goal` to inspect, `/goal pause`, `/goal resume`, `/goal edit`, `/goal verify`, `/goal budget 200k` or `/goal off`. |
-| Switch model or effort | `/switch [model\|reset]` switches the model for the current session only without changing Settings (or opens the model picker with no args). `/effort [auto\|low\|medium\|high\|max]` sets or cycles reasoning effort. |
+| Switch model or effort | `/switch` opens the chat picker. `/switch model` selects a model on this chat’s provider; `/switch reset` returns to the default. `/effort [auto\|low\|medium\|high\|max]` sets or cycles this chat’s reasoning effort. |
 | Recover an answer | Continue a partial response or Retry. A failed retry keeps the original answer. |
 | Start a chat | **Settings → General → Chat Starters** shows editable ideas from the [local library](docs/FRONTEND.md#lists-search-and-rendering). **Personalized starters** favors recurring tasks without a model request. |
 | Predict the next message | **Settings → General → Predictive Typing** is on by default. After a reply, an empty composer can trigger another **billable** request to the same provider. Press **Tab** or **Right** to insert the dim suggestion without sending. Enable alternatives for up to four choices; press **Tab** again to switch. `/stats` opens reported token totals. |
