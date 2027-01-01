@@ -1815,7 +1815,7 @@ pub fn open_external_url(url: &str, _cx: &mut gpui::App) {
     });
 }
 
-fn scrub_child_env(cmd: &mut std::process::Command) {
+pub(crate) fn scrub_child_env(cmd: &mut std::process::Command) {
     for key in crate::harness::shell::STRIPPED_CHILD_ENV_VARS {
         cmd.env_remove(key);
     }

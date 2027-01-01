@@ -785,6 +785,8 @@ pub struct UtterApp {
     pub(super) pinned_session_prefixes: HashMap<String, PinnedSessionPrefix>,
     pub(super) tool_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) pending_restore: Option<super::harness::PendingRestore>,
+    pub(super) changes: Option<super::changes::Dashboard>,
+    pub(super) change_editor: Option<std::path::PathBuf>,
     pub persist_dirty_at: Option<Instant>,
     pub(super) books_cache: Option<super::book_cache::BookCache>,
 
@@ -1730,6 +1732,8 @@ impl UtterApp {
             pinned_session_prefixes: HashMap::new(),
             tool_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_restore: None,
+            changes: None,
+            change_editor: None,
             persist_dirty_at: None,
             books_cache: None,
             composer_input,
@@ -6384,6 +6388,7 @@ impl UtterApp {
         !self.generations.is_empty()
             || self.pending_approval.is_some()
             || self.pending_restore.is_some()
+            || self.changes.is_some()
             || self.pending_import.is_some()
     }
 
@@ -6534,6 +6539,9 @@ impl UtterApp {
             self.resolve_approval(ApprovalOutcome::Deny, cx);
         } else if self.pending_import.is_some() {
             self.close_import_modal(cx);
+        } else if self.changes.is_some() {
+            self.dismiss_changes(cx);
+            return;
         } else if self.command_palette.open {
             self.close_command_palette(true, cx);
             return;
@@ -6615,6 +6623,7 @@ impl UtterApp {
 
     fn has_blocking_modal_except_settings(&self) -> bool {
         self.pending_restore.is_some()
+            || self.changes.is_some()
             || self.pending_approval.is_some()
             || self.pending_import.is_some()
             || self.command_palette.open
@@ -6729,6 +6738,9 @@ impl UtterApp {
                     _ => {}
                 }
             }
+            return;
+        }
+        if self.changes.is_some() {
             return;
         }
         if matches!(
@@ -7013,6 +7025,7 @@ impl Render for UtterApp {
         let book_visible = self.is_modal_anim_visible(ModalKind::BookIndex);
         let import_visible = self.is_modal_anim_visible(ModalKind::Import);
         let toast_above_modal = palette_visible
+            || self.changes.is_some()
             || self.sidebar_org_prompt.is_some()
             || settings_visible
             || usage_visible
@@ -7169,6 +7182,9 @@ impl Render for UtterApp {
                     })
                     .when(book_visible, |el| {
                         el.child(self.render_book_index_modal(window, cx))
+                    })
+                    .when(self.changes.is_some(), |el| {
+                        el.child(self.render_changes(cx))
                     })
                     .when(import_visible, |el| el.child(self.render_import_modal(cx)))
                     // Lift toast above Settings & workspace modals so actions triggered

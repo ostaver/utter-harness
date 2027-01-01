@@ -185,11 +185,13 @@ struct RestoreCard {
     msg_id: String,
     target: String,
     backup: String,
+    pre_write_hash: Option<[u8; 32]>,
     post_write_hash: Option<[u8; 32]>,
 }
 
 pub(super) struct PendingRestore {
     card: RestoreCard,
+    require_preview: bool,
     // None while the worker holds the tool lock. Only a review can be cancelled.
     review: Option<RestoreReview>,
 }
@@ -220,16 +222,29 @@ impl UtterApp {
             msg_id: msg_id.to_owned(),
             target: info.target_path.clone()?,
             backup: info.backup_path.clone()?,
+            pre_write_hash: info.pre_write_hash,
             post_write_hash: info.post_write_hash,
         })
     }
 
     pub fn restore_tool_backup(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        self.start_restore(msg_id, false, cx);
+    }
+
+    pub(super) fn review_tool_backup(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        self.start_restore(msg_id, true, cx);
+    }
+
+    fn start_restore(&mut self, msg_id: &str, require_preview: bool, cx: &mut Context<Self>) {
         if self.pending_restore.is_some() {
             return;
         }
         if let Some(card) = self.restore_card(msg_id) {
-            self.pending_restore = Some(PendingRestore { card, review: None });
+            self.pending_restore = Some(PendingRestore {
+                card,
+                require_preview,
+                review: None,
+            });
             self.restore_opened_at = Instant::now();
             self.run_restore(cx);
         }
@@ -266,7 +281,9 @@ impl UtterApp {
         let consent = pending.review.take().map(|r| r.confirmation);
         let target = std::path::PathBuf::from(&pending.card.target);
         let backup = std::path::PathBuf::from(&pending.card.backup);
+        let before = pending.card.pre_write_hash;
         let expected = pending.card.post_write_hash;
+        let require_preview = pending.require_preview;
         // Never queue a destructive action behind a possibly long-running tool.
         let Ok(guard) = self.tool_lock.clone().try_lock_owned() else {
             self.pending_restore = None;
@@ -277,7 +294,15 @@ impl UtterApp {
         let engine = self.chat_permissions(Some(chat_id)).into_owned();
         let worker = self.rt.spawn_blocking(move || {
             let _guard = guard;
-            restore_backup_file(&engine, &target, &backup, expected, consent)
+            restore_backup_file(
+                &engine,
+                &target,
+                &backup,
+                before,
+                expected,
+                require_preview,
+                consent,
+            )
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -306,6 +331,7 @@ impl UtterApp {
                             && info.post_write_hash == card.post_write_hash
                         {
                             info.restored = true;
+                            info.accepted = false;
                             chat.updated_at = chrono::Utc::now().timestamp_millis();
                             this.persist();
                         }
@@ -459,8 +485,8 @@ impl UtterApp {
             .child(
                 div()
                     .id("restore-path")
-                    .overflow_x_scroll()
-                    .whitespace_nowrap()
+                    .max_h(px(80.))
+                    .overflow_y_scroll()
                     .font_family(FONT_MONO)
                     .text_size(typography::SM)
                     .child(pending.card.target.clone()),
@@ -735,14 +761,7 @@ impl UtterApp {
                                             name: tool_name.clone(),
                                             args: card_summary,
                                             running: true,
-                                            is_error: false,
-                                            summary: None,
-                                            diff: None,
-                                            duration_ms: None,
-                                            target_path: None,
-                                            backup_path: None,
-                                            post_write_hash: None,
-                                            restored: false,
+                                            ..Default::default()
                                         }),
                                     });
                                     jobs.push((msg_id, tool_name, canonical));
@@ -828,6 +847,8 @@ impl UtterApp {
                                                             result.target_path.clone();
                                                         info.backup_path =
                                                             result.backup_path.clone();
+                                                        info.pre_write_hash = result.pre_write_hash;
+                                                        info.created_file = result.post_write_hash.is_some() && result.pre_write_hash.is_none();
                                                         info.post_write_hash =
                                                             result.post_write_hash;
                                                         info.restored = false;
@@ -962,14 +983,7 @@ impl UtterApp {
                                 name: call.name.clone(),
                                 args: card_summary,
                                 running: true,
-                                is_error: false,
-                                summary: None,
-                                diff: None,
-                                duration_ms: None,
-                                target_path: None,
-                                backup_path: None,
-                                post_write_hash: None,
-                                restored: false,
+                                ..Default::default()
                             }),
                         });
                         chat.updated_at = chrono::Utc::now().timestamp_millis();
@@ -1229,7 +1243,9 @@ impl UtterApp {
                                     info.duration_ms = Some(duration_ms);
                                     info.target_path = result.target_path.clone();
                                     info.backup_path = result.backup_path.clone();
+                                    info.pre_write_hash = result.pre_write_hash;
                                     info.post_write_hash = result.post_write_hash;
+                                    info.created_file = result.post_write_hash.is_some() && result.pre_write_hash.is_none();
                                     info.restored = false;
                                 }
                             }
@@ -3005,12 +3021,8 @@ pub(super) fn append_cancelled_tool_results(
                 running: false,
                 is_error: true,
                 summary: Some(Language::English.harness_cancelled().to_string()),
-                diff: None,
                 duration_ms: Some(0),
-                target_path: None,
-                backup_path: None,
-                post_write_hash: None,
-                restored: false,
+                ..Default::default()
             }),
         });
     }

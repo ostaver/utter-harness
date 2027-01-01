@@ -2067,7 +2067,9 @@ fn test_restore_backup_file_roundtrip_and_rejects_outside_backups_dir() {
     std::fs::write(&target, "alpha\nbeta\ngamma\n").unwrap();
     std::fs::write(&outside_backup, "evil\n").unwrap();
 
-    assert!(restore_backup_file(&engine, &target, &outside_backup, None, None).is_err());
+    assert!(
+        restore_backup_file(&engine, &target, &outside_backup, None, None, false, None).is_err()
+    );
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
         "alpha\nbeta\ngamma\n"
@@ -2107,7 +2109,9 @@ fn test_restore_backup_file_roundtrip_and_rejects_outside_backups_dir() {
         &engine,
         &target,
         std::path::Path::new(&backup),
+        res.pre_write_hash,
         res.post_write_hash,
+        false,
         None,
     )
     .unwrap();
@@ -2494,7 +2498,7 @@ fn test_settings_slash_command() {
 fn imports_discard_system_messages_and_local_restore_capabilities() {
     let raw = r#"[{"id":"chat","createdAt":1,"updatedAt":2,"title":"Test","folder":"Work","messages":[
         {"id":"one","role":"system","content":"private instructions"},
-        {"id":"two","role":"assistant","content":"result","toolInfo":{"name":"edit","args":"file","running":true,"isError":false,"targetPath":"local","backupPath":"backup"}}
+        {"id":"two","role":"assistant","content":"result","toolInfo":{"name":"edit","args":"file","running":true,"isError":false,"targetPath":"local","backupPath":"backup","createdFile":true,"accepted":true}}
     ]}]"#;
     let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::write(&path, raw).unwrap();
@@ -2506,6 +2510,7 @@ fn imports_discard_system_messages_and_local_restore_capabilities() {
     assert_ne!(messages[0].id, "two");
     let info = messages[0].tool_info.as_ref().unwrap();
     assert!(!info.running && info.target_path.is_none() && info.backup_path.is_none());
+    assert!(!info.created_file && !info.accepted);
 }
 
 #[test]

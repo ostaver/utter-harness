@@ -16,6 +16,7 @@ Run `cargo test --locked FILTER` with one filter below. Confirm the output inclu
 | Context inspector | `context_inspector`, `book_readiness` | Exclude a synthetic attachment and a tool exchange. Check the next loopback request omits their markers but retains the question, then use Include all. Compare Last request and Next message and verify another chat is unaffected. |
 | Approvals | `harness::` | Disable YOLO and request an unmatched file edit in the disposable folder. Deny it. File contents must remain unchanged. |
 | Restore | `test_restore_backup` | Edit a fixture, review the restore and cancel. Confirm no change. Review again and confirm; compare bytes with the original. |
+| Agent changes | `fs_write`, `change_diff`, `ui::changes`, `imports_discard_system_messages` | In a disposable trusted folder create a file and edit another twice. Inspect both sides, accept, reopen, and cancel restore. Change a file outside Utter and check the turn is blocked. Restore the expected bytes, then restore the turn; verify the addition disappears and original bytes return. |
 | Profile | `storage::tests` | Rename a closed chat, quit fully, restart and export. Verify title, messages and attachments, not just the sidebar entry. |
 | Search | `sidebar_search` | Search for unique text in a closed chat. Open the result and verify the match. Check book-body search separately with the option off and on. |
 

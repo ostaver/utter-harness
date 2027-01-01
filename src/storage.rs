@@ -1943,6 +1943,10 @@ fn parse_import_json(input: impl Read, limit: usize) -> Result<Vec<Conversation>
             if let Some(info) = &mut msg.tool_info {
                 info.target_path = None;
                 info.backup_path = None;
+                info.pre_write_hash = None;
+                info.post_write_hash = None;
+                info.created_file = false;
+                info.accepted = false;
                 info.running = false;
                 info.restored = false;
             }

@@ -81,9 +81,17 @@ Readers, recursive walkers, grep files, and shell `cwd` re-resolve the target an
 
 ## Writes and restore
 
-[Writers](../src/harness/fs_write.rs) verify canonical identity and captured `ctx.roots` before initial reads, and recheck canonical identity and the exact approved content hash before backup and atomic rename; new-file writes also reject a target that appears meanwhile. Parent chains are verified before temp-file creation. Edits and overwrites attempt raw backups under `data_dir()/backups` (five per target, 128 files/64 MiB globally); record the post-write SHA-256 with the backup. The final check-to-rename interval remains a small OS-level race, so approval still requires reviewing the target and diff.
+**Changes** groups successful built-in `edit` and `write_file` operations by prompt and folder. Each row shows the diff recorded at write time, not a comparison with the current working tree. Shell and MCP operations aren’t attributed to the agent here. **Deleted on disk** means a recorded target is missing. Older chats may lack receipts for additions. Imported transcripts can’t authorize local actions.
 
-Restore requires a target-bound backup, trusted target and no `write_file` denial. Review changed, missing or unverified targets and failed or oversized (>8 MiB) safety copies. Protect the selected backup from rotation. Bind consent to both paths and hashes; revalidate before every rename attempt.
+**Check files** compares the latest write to the file on disk. **Accept** saves a review mark, not a filesystem action. To undo repeated writes individually, start with the latest. If a modified file changed or disappeared, use **Review restore** to compare it with its backup. A changed addition can’t be removed automatically.
+
+**Restore turn** includes accepted writes, skips restored writes and checks each file, its backup chain and the active workspace before making changes. A later write from another turn must be undone first. Restoring removes verified additions and returns modified files to their first saved version. Missing backups or intervening edits block the operation. Each file is checked again before replacement or removal. This isn’t a filesystem transaction: a late failure can leave some files restored. Check the **Restored** labels before retrying.
+
+**Open in editor** uses an absolute executable path from `VISUAL` or `EDITOR` (no arguments), otherwise Notepad on Windows, the default text editor on macOS, or a file picker. The adjacent arrow selects a trusted editor executable for this app session.
+
+[Writers](../src/harness/fs_write.rs) verify canonical identity and captured `ctx.roots` before initial reads, and recheck canonical identity and the exact approved content hash before backup and atomic rename; new-file writes also reject a target that appears meanwhile. Parent chains are verified before temp-file creation. Edits and overwrites attempt raw backups under `data_dir()/backups` (five per target, 128 files/64 MiB globally). Record the target, pre-write SHA-256 or explicit creation flag, and post-write SHA-256 even if no backup is available. The final check-to-rename or check-to-remove interval remains a small OS-level race, so approval still requires reviewing the target and diff.
+
+Restoring an earlier version requires a target-bound backup, trusted target and no `read_file` or `write_file` denial. Review changed, missing or unverified targets and failed or oversized (>8 MiB) safety copies. Protect the selected backup from rotation. Bind consent to both paths and hashes; revalidate before every rename attempt.
 
 ## MCP servers (stdio)
 

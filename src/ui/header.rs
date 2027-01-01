@@ -340,6 +340,7 @@ impl UtterApp {
                                 .child(text.dev_build_badge()),
                         )
                     })
+                    .when(can_export, |el| el.child(self.changes_button(cx)))
                     .child(
                         div()
                             .id("export-chat-btn")

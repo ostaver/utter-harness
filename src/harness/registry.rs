@@ -95,6 +95,8 @@ pub struct ToolResult {
     pub target_path: Option<String>,
     /// Backup path saved under `backups_dir()` (for one-click revert).
     pub backup_path: Option<String>,
+    /// A successful write with no pre-image created a new file.
+    pub pre_write_hash: Option<[u8; 32]>,
     /// SHA-256 of the exact bytes the tool wrote.
     pub post_write_hash: Option<[u8; 32]>,
 }
@@ -108,6 +110,7 @@ impl ToolResult {
             diff: None,
             target_path: None,
             backup_path: None,
+            pre_write_hash: None,
             post_write_hash: None,
         }
     }
@@ -120,6 +123,7 @@ impl ToolResult {
             diff: None,
             target_path: None,
             backup_path: None,
+            pre_write_hash: None,
             post_write_hash: None,
         }
     }
@@ -134,14 +138,16 @@ impl ToolResult {
         self
     }
 
-    pub fn with_backup(
+    pub(super) fn with_write(
         mut self,
-        target: impl Into<String>,
-        backup: impl Into<String>,
+        target: &std::path::Path,
+        backup: Option<std::path::PathBuf>,
+        before: Option<[u8; 32]>,
         post_write_hash: [u8; 32],
     ) -> Self {
-        self.target_path = Some(target.into());
-        self.backup_path = Some(backup.into());
+        self.target_path = Some(target.to_string_lossy().into_owned());
+        self.backup_path = backup.map(|p| p.to_string_lossy().into_owned());
+        self.pre_write_hash = before;
         self.post_write_hash = Some(post_write_hash);
         self
     }

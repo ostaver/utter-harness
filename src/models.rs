@@ -224,6 +224,13 @@ pub struct ToolInfo {
     /// App-data backup path stored before modifying `target_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_write_hash: Option<[u8; 32]>,
+    /// Never infer creation from a missing or expired backup on a saved card.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub created_file: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub accepted: bool,
     /// Absent on older cards: require confirmation instead of assuming a match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_write_hash: Option<[u8; 32]>,

@@ -92,6 +92,8 @@ Sidebar, header and tab actions show delayed tooltips, including the destination
 
 A four-tile light chases clockwise beside the running chat in the sidebar and on its open tab, even while you read another chat. None keeps the tiles still. They disappear when the turn stops or finishes.
 
+Open **Changes** in the chat header after a response finishes. The arrows move between prompts with recorded writes. Select a file to inspect old and new line numbers, open it in an editor, or mark it reviewed. Escape cancels a pending confirmation before closing the dashboard. See [writes and restore](HARNESS.md#writes-and-restore) for scope and safety checks.
+
 The three diagonal bars in the composer fill from left to right as context usage rises. Each represents a third of the window. Click for context and provider usage; click outside or press Escape to close. Without a known limit the bars stay muted and the popover shows token counts instead of a percentage.
 
 Choose **Inspect context** for a [breakdown of the prompt](BACKEND.md#what-enters-the-prompt). **Next message** estimates the current draft and history. **Last request** shows the latest prepared reply request for this chat in this session, including any retrieved book text. These estimates are not billing totals.

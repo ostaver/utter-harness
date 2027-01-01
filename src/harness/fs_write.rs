@@ -3,6 +3,8 @@
 //! Safety: both tools write via tmp+rename and keep a timestamped backup of
 //! the previous content under the app-data backups directory (bounded).
 
+pub(crate) mod change_set;
+
 use crate::harness::executor::read_bounded_strict_utf8;
 use crate::harness::permission::{
     PathResolution, PermissionEngine, is_reparse_or_symlink, path_within_root, soft_canonicalize,
@@ -152,7 +154,7 @@ fn prune_global_backups(dir: &Path, protected: &[&Path], max_count: usize, max_b
 
 /// Save the exact bytes we inspected. Never overwrite an older backup, even
 /// for two operations on the same file in one clock tick.
-fn store_backup_file_retain(path: &Path, bytes: &[u8], retain: Option<&Path>) -> Option<PathBuf> {
+fn store_backup_file_retain(path: &Path, bytes: &[u8], retain: &[&Path]) -> Option<PathBuf> {
     let dir = backups_dir();
     std::fs::create_dir_all(&dir).ok()?;
     if is_reparse_or_symlink(&dir) {
@@ -192,15 +194,13 @@ fn store_backup_file_retain(path: &Path, bytes: &[u8], retain: Option<&Path>) ->
     let excess = siblings.len().saturating_sub(MAX_BACKUPS_PER_FILE);
     for oldest in siblings
         .iter()
-        .filter(|p| *p != &bak && Some(p.as_path()) != retain)
+        .filter(|p| *p != &bak && !retain.contains(&p.as_path()))
         .take(excess)
     {
         let _ = std::fs::remove_file(oldest);
     }
     let mut protected = vec![bak.as_path()];
-    if let Some(retain) = retain {
-        protected.push(retain);
-    }
+    protected.extend_from_slice(retain);
     prune_global_backups(&dir, &protected, MAX_BACKUPS_TOTAL, MAX_BACKUP_BYTES_TOTAL);
     Some(bak)
 }
@@ -324,6 +324,11 @@ fn validate_restore_paths(
             && dunce::canonicalize(backup)? == base.join(name),
         "invalid backup path"
     );
+    validate_restore_target(engine, target)
+}
+
+fn validate_restore_target(engine: &PermissionEngine, target: &Path) -> anyhow::Result<()> {
+    let base = soft_canonicalize(&backups_dir()).ok_or_else(|| err("invalid backups directory"))?;
     let raw = target
         .to_str()
         .ok_or_else(|| err("invalid restore target"))?;
@@ -335,8 +340,10 @@ fn validate_restore_paths(
                 .roots()
                 .iter()
                 .any(|root| path_within_root(target, root))
-            && engine.decide("write_file", &serde_json::json!({ "path": raw }))
-                != crate::harness::Decision::Deny
+            && ["read_file", "write_file"].iter().all(|tool| {
+                engine.decide(tool, &serde_json::json!({ "path": raw }))
+                    != crate::harness::Decision::Deny
+            })
             && !is_reparse_or_symlink(target)
             && target
                 .parent()
@@ -385,11 +392,17 @@ pub fn restore_backup_file(
     engine: &PermissionEngine,
     target: &Path,
     backup: &Path,
+    pre_write_hash: Option<[u8; 32]>,
     post_write_hash: Option<[u8; 32]>,
+    require_preview: bool,
     confirmed: Option<RestoreConfirmation>,
 ) -> anyhow::Result<RestoreOutcome> {
     validate_restore_paths(engine, target, backup)?;
     let saved = snapshot(backup, true, true)?.expect("backup is required");
+    anyhow::ensure!(
+        pre_write_hash.is_none_or(|hash| hash == saved.hash),
+        "backup changed"
+    );
     let current = snapshot(target, false, true)?;
     let current_hash = current.as_ref().map(|s| s.hash);
     if let Some(consent) = &confirmed {
@@ -408,12 +421,12 @@ pub fn restore_backup_file(
         _ => RestoreChange::Unchanged,
     };
     let mut safety = None;
-    let mut needs_review = confirmed.is_none() && change != RestoreChange::Unchanged;
+    let mut needs_review =
+        confirmed.is_none() && (require_preview || change != RestoreChange::Unchanged);
     if let Some(now) = &current {
         if now.len > MAX_SAFETY_BACKUP_BYTES {
             safety = Some(SafetyIssue::Oversized);
-        } else if !needs_review
-            && store_backup_file_retain(target, &now.bytes, Some(backup)).is_none()
+        } else if !needs_review && store_backup_file_retain(target, &now.bytes, &[backup]).is_none()
         {
             safety = Some(SafetyIssue::Failed);
         }
@@ -786,7 +799,7 @@ impl Tool for EditTool {
         verify_target_identity(&path)?;
         verify_content_unchanged(&path, expected_hash)?;
         ctx.ensure_active("edit")?;
-        let backup_opt = store_backup_file_retain(&path, text.as_bytes(), None);
+        let backup_opt = store_backup_file_retain(&path, text.as_bytes(), &[]);
         atomic_write(&path, updated.as_bytes(), || {
             ctx.ensure_active("edit")?;
             verify_target_identity(&path)?;
@@ -797,7 +810,7 @@ impl Tool for EditTool {
         } else {
             ""
         };
-        let mut res = ToolResult::ok(format!(
+        let res = ToolResult::ok(format!(
             "edited {} ({} replacement{}){suffix}",
             path.display(),
             replacements,
@@ -809,14 +822,12 @@ impl Tool for EditTool {
             if replacements > 1 { "s" } else { "" }
         ))
         .with_diff(diff);
-        if let Some(bak) = backup_opt {
-            res = res.with_backup(
-                path.to_string_lossy().into_owned(),
-                bak.to_string_lossy().into_owned(),
-                Sha256::digest(updated.as_bytes()).into(),
-            );
-        }
-        Ok(res)
+        Ok(res.with_write(
+            &path,
+            backup_opt,
+            Some(expected_hash),
+            Sha256::digest(updated.as_bytes()).into(),
+        ))
     }
 }
 
@@ -932,7 +943,7 @@ impl Tool for WriteFileTool {
             verify_target_identity(&path)?;
             verify_content_unchanged(&path, expected_hash)?;
             ctx.ensure_active("write_file")?;
-            let backup_opt = store_backup_file_retain(&path, old.as_bytes(), None);
+            let backup_opt = store_backup_file_retain(&path, old.as_bytes(), &[]);
             let diff = match compute_unified_diff(&path.display().to_string(), &old, content) {
                 DiffResult::Diff(d) => d,
                 DiffResult::NoLineDiff => "(line-ending or trailing-newline change only)".into(),
@@ -949,21 +960,19 @@ impl Tool for WriteFileTool {
             } else {
                 ""
             };
-            let mut res = ToolResult::ok(format!(
+            let res = ToolResult::ok(format!(
                 "wrote {} ({} lines{suffix})",
                 path.display(),
                 content.lines().count()
             ))
             .with_summary(summary)
             .with_diff(diff);
-            if let Some(bak) = backup_opt {
-                res = res.with_backup(
-                    path.to_string_lossy().into_owned(),
-                    bak.to_string_lossy().into_owned(),
-                    Sha256::digest(content.as_bytes()).into(),
-                );
-            }
-            Ok(res)
+            Ok(res.with_write(
+                &path,
+                backup_opt,
+                Some(expected_hash),
+                Sha256::digest(content.as_bytes()).into(),
+            ))
         } else {
             // New file: verify the whole parent chain stays inside trusted roots
             // and do not overwrite a file that appeared after approval.
@@ -997,7 +1006,12 @@ impl Tool for WriteFileTool {
             {
                 res = res.with_diff(diff);
             }
-            Ok(res)
+            Ok(res.with_write(
+                &resolved,
+                None,
+                None,
+                Sha256::digest(content.as_bytes()).into(),
+            ))
         }
     }
 }
@@ -1020,7 +1034,7 @@ mod tests {
     }
 
     fn store_backup_file(path: &Path) -> Option<PathBuf> {
-        store_backup_file_retain(path, &std::fs::read(path).unwrap(), None)
+        store_backup_file_retain(path, &std::fs::read(path).unwrap(), &[])
     }
 
     fn trusted(dir: &Path) -> PermissionEngine {
@@ -1041,7 +1055,15 @@ mod tests {
         let backup = PathBuf::from(result.backup_path.unwrap());
         let engine = trusted(&dir);
         let attempt = |consent| {
-            restore_backup_file(&engine, &target, &backup, result.post_write_hash, consent)
+            restore_backup_file(
+                &engine,
+                &target,
+                &backup,
+                result.pre_write_hash,
+                result.post_write_hash,
+                false,
+                consent,
+            )
         };
         let review = || {
             let RestoreOutcome::Review(review) = attempt(None).unwrap() else {
@@ -1092,7 +1114,7 @@ mod tests {
         std::fs::write(&target, b"after").unwrap();
         let engine = trusted(&dir);
         let attempt = |engine: &PermissionEngine, consent| {
-            restore_backup_file(engine, &target, &backup, None, consent)
+            restore_backup_file(engine, &target, &backup, None, None, false, consent)
         };
         let RestoreOutcome::Review(legacy) = attempt(&engine, None).unwrap() else {
             panic!("legacy restore must prompt")
@@ -1130,18 +1152,22 @@ mod tests {
         std::fs::write(&other, b"other").unwrap();
         let backup = store_backup_file(&target).unwrap();
         let engine = trusted(&dir);
-        assert!(restore_backup_file(&engine, &other, &backup, None, None).is_err());
+        assert!(restore_backup_file(&engine, &other, &backup, None, None, false, None).is_err());
         std::fs::remove_file(&target).unwrap();
         std::fs::create_dir(&target).unwrap();
-        assert!(restore_backup_file(&engine, &target, &backup, None, None).is_err());
+        assert!(restore_backup_file(&engine, &target, &backup, None, None, false, None).is_err());
         #[cfg(unix)]
         {
             std::fs::remove_dir(&target).unwrap();
             std::os::unix::fs::symlink(&other, &target).unwrap();
-            assert!(restore_backup_file(&engine, &target, &backup, None, None).is_err());
+            assert!(
+                restore_backup_file(&engine, &target, &backup, None, None, false, None).is_err()
+            );
             std::fs::remove_file(&target).unwrap();
             std::os::unix::fs::symlink(dir.join("missing"), &target).unwrap();
-            assert!(restore_backup_file(&engine, &target, &backup, None, None).is_err());
+            assert!(
+                restore_backup_file(&engine, &target, &backup, None, None, false, None).is_err()
+            );
         }
         assert_eq!(std::fs::read(&other).unwrap(), b"other");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1167,7 +1193,9 @@ mod tests {
         // naive prune evicted exactly this file, killing the undo history).
         std::fs::write(&f, "dirty-current\n").unwrap();
         let hash = Sha256::digest(b"dirty-current\n").into();
-        let outcome = restore_backup_file(&trusted(&dir), &f, &oldest, Some(hash), None).unwrap();
+        let outcome =
+            restore_backup_file(&trusted(&dir), &f, &oldest, None, Some(hash), false, None)
+                .unwrap();
         assert!(matches!(outcome, RestoreOutcome::Restored(None)));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1\n");
         assert!(
@@ -1251,6 +1279,19 @@ mod tests {
             .unwrap();
         assert!(!res.is_error);
         assert!(res.diff.as_deref().is_some_and(|d| d.contains("+one")));
+        assert_eq!(res.target_path.as_deref().map(Path::new), Some(f.as_path()));
+        assert!(res.pre_write_hash.is_none() && res.backup_path.is_none());
+        assert_eq!(
+            res.post_write_hash,
+            Some(Sha256::digest(b"one\ntwo\n").into())
+        );
+        let noop = WriteFileTool
+            .execute(
+                &json!({"path": f, "content": "one\ntwo\n"}),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(noop.target_path.is_none() && noop.post_write_hash.is_none());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\ntwo\n");
         let res2 = WriteFileTool
             .execute(
@@ -1264,6 +1305,7 @@ mod tests {
             Some(Sha256::digest(b"one\nthree\n").into())
         );
         assert!(res2.diff.as_deref().unwrap().contains("-two"));
+        assert_eq!(res2.pre_write_hash, res.post_write_hash);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1402,7 +1444,8 @@ mod tests {
         big.push(b'\n');
         std::fs::write(&target, &big).unwrap();
         let engine = trusted(&dir);
-        let attempt = |consent| restore_backup_file(&engine, &target, &bak, None, consent);
+        let attempt =
+            |consent| restore_backup_file(&engine, &target, &bak, None, None, false, consent);
         let RestoreOutcome::Review(first) = attempt(None).unwrap() else {
             panic!("unsafe overwrite")
         };
@@ -1435,7 +1478,9 @@ mod tests {
         let bak = store_backup_file(&target).expect("backup stored");
         std::fs::write(&target, "current\n").unwrap();
         let hash = Sha256::digest(b"current\n").into();
-        let outcome = restore_backup_file(&trusted(&dir), &target, &bak, Some(hash), None).unwrap();
+        let outcome =
+            restore_backup_file(&trusted(&dir), &target, &bak, None, Some(hash), false, None)
+                .unwrap();
         assert!(matches!(outcome, RestoreOutcome::Restored(None)));
         // Restore succeeded and a safety backup of "current" was kept.
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old\n");

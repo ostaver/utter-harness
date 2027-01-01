@@ -89,6 +89,8 @@ Utter plans checks, works through them and asks a reviewer to compare the answer
 
 ## Working with chats
 
+After a response finishes, open **Changes** in the chat header to inspect the agent’s recorded edits by turn. **Accept** marks a write reviewed; it’s already on disk. **Revert** undoes one write. **Restore turn** includes accepted writes and removes files the agent created. Review the paths before confirming. See [what’s tracked and how restore works](docs/HARNESS.md#writes-and-restore).
+
 <details>
 <summary>Keyboard shortcuts, slash commands and settings</summary>
 

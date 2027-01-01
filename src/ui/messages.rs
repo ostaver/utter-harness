@@ -2737,13 +2737,7 @@ fn render_tool_card(
             args: String::new(),
             running: false,
             is_error: msg.error.unwrap_or(false),
-            summary: None,
-            diff: None,
-            duration_ms: None,
-            target_path: None,
-            backup_path: None,
-            post_write_hash: None,
-            restored: false,
+            ..Default::default()
         };
         &fallback
     };
