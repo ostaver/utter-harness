@@ -2061,6 +2061,7 @@ impl UtterApp {
                                             .child(self.render_chat_permissions(&theme, cx))
                                             .when(used > 0 || limit.is_some(), |el| {
                                                 let open = self.context_popover_opened.is_some();
+                                                let filtered = self.active_id.as_ref().is_some_and(|id| self.inspector.filtered(id));
                                                 let hp_ctx = self.hover_p("cmp:context", HOVER_ICON, cx);
                                                 let visual_p = if open { 1.0 } else { hp_ctx };
                                                 let ratio = limit.filter(|&max| max > 0).map(|max| used as f32 / max as f32);
@@ -2076,7 +2077,7 @@ impl UtterApp {
                                                     div()
                                                         .id("context-usage")
                                                         .role(Role::Button)
-                                                        .aria_label(text.context_window())
+                                                        .aria_label(if filtered { text.context_filtered() } else { text.context_window() })
                                                         .when(keyboard_enabled, |el| el.tab_index(0))
                                                         .cursor_pointer()
                                                         .relative()
@@ -2119,13 +2120,15 @@ impl UtterApp {
                                                                 this.prediction_ui.close();
                                                                 this.details_open = false;
                                                                 this.approvals.opened = None;
+                                                                this.inspector.overview();
                                                                 this.context_popover_opened =
                                                                     Some(Instant::now());
                                                                 this.maybe_refresh_usage_quota(cx);
                                                             }
                                                             cx.notify();
                                                         }))
-                                                        .child(context_bars(ratio, track_color, fill_color)),
+                                                        .child(context_bars(ratio, track_color, fill_color))
+                                                        .when(filtered, |el| el.child(div().absolute().top_0p5().right_0p5().size(px(5.)).rounded_full().bg(theme.accent))),
                                                 )
                                             })
                                             .child(self.render_toolbar_pill(ToolbarPill::Slash, theme, keyboard_enabled, now, cx))

@@ -16,6 +16,11 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub(super) const TOOL_GUIDANCE: &str = concat!(
+    "\n\nFor multi-step tool work, include a short user-facing progress update in the assistant content alongside the first tool calls and when a finding changes the next step. State the goal or a verified finding, not private reasoning. Avoid narrating each call. Keep the final answer self-contained.",
+    "\n\nFor web research, use web search (supports `domains`, `exclude_domains`, `recency`, `provider`) for discovery and `web_fetch` to read pages, APIs, RSS feeds, `llms.txt`, or developer/community links (GitHub, Reddit, Wikipedia, arXiv, Crates.io, npm, PyPI, Hacker News, Stack Exchange, YouTube) directly — never shell out to `curl` for web pages. Batch independent `web_search` or `web_fetch` calls in the same turn so they run in parallel, use `web_fetch`'s `query`/`offset`/`extract_links` parameters on large pages, and cite clickable `[Title](URL)` sources."
+);
+
 impl UtterApp {
     pub(super) fn advance_reply(&mut self, now: Instant) -> bool {
         let Some(mut reveal) = self.reply_reveal.take() else {
@@ -60,6 +65,24 @@ impl UtterApp {
             return;
         };
         let replace_id = overrides.replace_id;
+        let filter = self
+            .inspector
+            .filters
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default();
+        if !filter.is_empty()
+            && let Some(user) = self
+                .chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .and_then(|chat| chat.messages.iter().rev().find(|m| m.role == Role::User))
+            && (filter.messages.contains(&user.id)
+                || (user.content.trim().is_empty() && filter.files(user).next().is_none()))
+        {
+            self.show_toast(self.settings.language.context_prompt_blocked(), None, cx);
+            return;
+        }
 
         let mut route = overrides
             .route
@@ -170,10 +193,10 @@ impl UtterApp {
         if book_mode
             && turn_books.is_some()
             && chat_snapshot.messages.iter().any(|message| {
-                message
-                    .attachments
-                    .iter()
-                    .any(|attachment| attachment.kind == "IMAGE")
+                !filter.messages.contains(&message.id)
+                    && filter
+                        .files(message)
+                        .any(|attachment| attachment.kind == "IMAGE")
             })
         {
             let msg = self.settings.language.book_images_omitted();
@@ -252,19 +275,19 @@ impl UtterApp {
                 (live_today, live_session_context, None)
             };
 
+        let skill = chat_snapshot
+            .skill
+            .filter(|s| *s != SkillId::Goal || goal_active);
         let mut system_prompt = compose_system_prompt(
             &self.settings.system_prompt,
             &self.env.default_system_prompt,
-            chat_snapshot
-                .skill
-                .filter(|s| *s != SkillId::Goal || goal_active),
+            skill,
             &pinned_date,
         );
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&pinned_session_context);
         if harness_tools.is_some() {
-            system_prompt.push_str("\n\nFor multi-step tool work, include a short user-facing progress update in the assistant content alongside the first tool calls and when a finding changes the next step. State the goal or a verified finding, not private reasoning. Avoid narrating each call. Keep the final answer self-contained.");
-            system_prompt.push_str("\n\nFor web research, use web search (supports `domains`, `exclude_domains`, `recency`, `provider`) for discovery and `web_fetch` to read pages, APIs, RSS feeds, `llms.txt`, or developer/community links (GitHub, Reddit, Wikipedia, arXiv, Crates.io, npm, PyPI, Hacker News, Stack Exchange, YouTube) directly — never shell out to `curl` for web pages. Batch independent `web_search` or `web_fetch` calls in the same turn so they run in parallel, use `web_fetch`'s `query`/`offset`/`extract_links` parameters on large pages, and cite clickable `[Title](URL)` sources.");
+            system_prompt.push_str(TOOL_GUIDANCE);
         }
         let tool_choice = harness_tools.as_ref().map(|_| "auto".to_string());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(128);
@@ -298,6 +321,7 @@ impl UtterApp {
             std::collections::HashMap::new();
         for m in &chat_snapshot.messages {
             if m.role == Role::User
+                && filter.includes(m, replace_id.as_deref())
                 && let Some(cached) = self.turn_on_demand_contexts.get(&m.id)
             {
                 turn_contexts_snapshot.insert(m.id.clone(), cached.clone());
@@ -394,11 +418,17 @@ impl UtterApp {
                 let _ = turn_ctx_tx.send((uid, merged));
             }
 
-            let format_user_parts = |m: &Message, is_book: bool| -> (String, Vec<String>) {
-                let (mut content, images) = crate::attachments::message_parts_for_model(m, is_book);
+            let mut report = super::context_inspector::Report::default();
+            let mut format_user_parts = |m: &Message, is_book: bool| -> (String, Vec<String>) {
+                let (mut content, images) =
+                    crate::attachments::message_parts_for_model(m, is_book, filter.files(m));
+                if !m.attachments.is_empty() {
+                    report.attachments += content[m.content.trim().len()..].chars().count();
+                }
                 if m.role == Role::User
                     && let Some(Some(ctx)) = turn_contexts_snapshot.get(&m.id)
                 {
+                    report.injected += ctx.chars().count();
                     if content.trim().is_empty() {
                         content = ctx.clone();
                     } else {
@@ -466,24 +496,15 @@ impl UtterApp {
                         );
                     }
                     // Count only the active post-compaction history in chars (not UTF-8 bytes).
-                    let active_slice = match crate::compaction::compaction_split_index(
-                        &chat_snapshot.messages,
-                        chat_snapshot.compaction.as_ref(),
-                    ) {
-                        Some(idx) => &chat_snapshot.messages[idx + 1..],
-                        None => &chat_snapshot.messages[..],
-                    };
                     let comp_chars = chat_snapshot
                         .compaction
                         .as_ref()
+                        .filter(|_| !filter.omit_summary)
                         .map_or(0, |c| c.summary.chars().count());
                     let hist_chars: usize = comp_chars
                         + active_slice
                             .iter()
-                            .filter(|m| {
-                                replace_id.as_deref().is_none_or(|ex| m.id != ex)
-                                    && (m.role == Role::Tool || !m.error.unwrap_or(false))
-                            })
+                            .filter(|m| filter.includes(m, replace_id.as_deref()))
                             .map(|m| m.content.chars().count())
                             .sum::<usize>();
                     let budget = compute_book_context_budget(
@@ -497,12 +518,17 @@ impl UtterApp {
                         chat_snapshot.compaction.as_ref(),
                         &selection,
                         replace_id.as_deref(),
+                        &filter,
                     );
+                    report.retrieved = selection.included_chars;
+                    report.coverage = Some(selection.coverage);
+                    report.pages = selection.matched_pages;
                     if let Some(uid) = last_user_id.as_deref()
                         && let Some(Some(ctx)) = turn_contexts_snapshot.get(uid)
                         && let Some(last_user) =
                             msgs.iter_mut().rev().find(|m| m.role == Role::User)
                     {
+                        report.injected += ctx.chars().count();
                         if last_user.content.trim().is_empty() {
                             last_user.content = ctx.clone();
                         } else {
@@ -518,6 +544,7 @@ impl UtterApp {
                         |m| format_user_parts(m, true),
                         |m| reasoning_snapshot.get(&m.id).cloned(),
                         replace_id.as_deref(),
+                        &filter,
                     )
                 }
             } else {
@@ -527,6 +554,7 @@ impl UtterApp {
                     |m| format_user_parts(m, book_mode),
                     |m| reasoning_snapshot.get(&m.id).cloned(),
                     replace_id.as_deref(),
+                    &filter,
                 )
             };
             if !book_mode {
@@ -553,7 +581,21 @@ impl UtterApp {
                         .map_or(0, |tools| serde_json::to_vec(tools).map_or(0, |v| v.len()));
                 estimated_input = crate::compaction::estimate_tokens(bytes) as u64;
             }
-            let _ = request_tx.send((estimated_input, effective_reasoning.clone()));
+            report.measure(
+                &outgoing,
+                super::context_inspector::Baseline::new(
+                    system_prompt.chars().count(),
+                    skill,
+                    harness_tools.as_deref(),
+                ),
+                !filter.omit_summary
+                    && chat_snapshot
+                        .compaction
+                        .as_ref()
+                        .is_some_and(|c| !c.summary.trim().is_empty()),
+                ctx_window,
+            );
+            let _ = request_tx.send((estimated_input, effective_reasoning.clone(), report));
             // Release the pinned chat before the stream so later saves and deltas
             // are the only owners of the live conversation.
             drop(chat_snapshot);
@@ -604,7 +646,8 @@ impl UtterApp {
                         if !this.is_current(&chat_id, &stream_gen) {
                             return false;
                         }
-                        if let Ok((input, effort)) = request_rx.try_recv() {
+                        if let Ok((input, effort, report)) = request_rx.try_recv() {
+                            this.inspector.last.insert(chat_id.clone(), report);
                             estimated_input = input;
                             if !effort.is_empty()
                                 && let Some(msg) = this.assistant_mut(&chat_id, &assistant_id)
@@ -694,6 +737,9 @@ impl UtterApp {
                                     }
                                 }
                                 StreamEvent::Usage(mut u) => {
+                                    if !this.inspector.filtered(&chat_id) {
+                                        this.inspector.filters.remove(&chat_id);
+                                    }
                                     u.pricing = Some(route.pricing.into());
                                     if let Some(msg) = this.assistant_mut(&chat_id, &assistant_id) {
                                         msg.usage = Some(u);
@@ -871,6 +917,7 @@ impl UtterApp {
                                             this.refresh_local_context(&route, cx);
                                         }
                                         let auto_compact = if success
+                                            && !this.inspector.filtered(&chat_id)
                                             && !goal_active
                                             && !book_mode
                                             && calls.is_empty()

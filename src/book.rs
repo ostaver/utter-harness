@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use crate::attachments::BOOK_PAGE_MARKER_PREFIX;
-use crate::compaction::{ModelMessage, compaction_context_messages, compaction_split_index};
+use crate::compaction::{
+    ContextFilter, ModelMessage, build_model_messages_with_reasoning, compaction_split_index,
+};
 use crate::models::{AttachmentFile, CompactionState, Message, Role};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -1371,11 +1373,12 @@ pub fn select_book_context(
     )
 }
 
-pub fn build_book_model_messages(
+pub(crate) fn build_book_model_messages(
     messages: &[Message],
     compaction: Option<&CompactionState>,
     selection: &BookContextSelection,
     exclude_id: Option<&str>,
+    filter: &ContextFilter,
 ) -> Vec<ModelMessage> {
     let split_index = compaction_split_index(messages, compaction);
     let active_slice = match split_index {
@@ -1383,89 +1386,54 @@ pub fn build_book_model_messages(
         None => messages,
     };
 
-    let mut out = compaction_context_messages(compaction, split_index.is_some());
-
-    let filtered: Vec<&Message> = active_slice
+    let last_user = active_slice
         .iter()
-        .filter(|m| {
-            exclude_id.is_none_or(|ex| m.id != ex)
-                && (m.role == Role::Tool || !m.error.unwrap_or(false))
-        })
-        .collect();
-
-    let last_user_pos = filtered.iter().rposition(|m| m.role == Role::User);
-    let mut recent = Vec::new();
-
-    for (i, msg) in filtered.iter().enumerate() {
-        let mut content = msg.content.trim().to_string();
-        if !msg.attachments.is_empty() {
-            let documents: Vec<&str> = msg
-                .attachments
-                .iter()
-                .filter(|a| a.kind != "IMAGE")
-                .map(|a| a.name.as_str())
-                .collect();
-            let images: Vec<&str> = msg
-                .attachments
-                .iter()
-                .filter(|a| a.kind == "IMAGE")
-                .map(|a| a.name.as_str())
-                .collect();
-            let mut notes = Vec::new();
-            if !documents.is_empty() {
-                notes.push(format!("[Book documents: {}]", documents.join(", ")));
+        .rev()
+        .find(|m| m.role == Role::User && filter.includes(m, exclude_id));
+    build_model_messages_with_reasoning(
+        messages,
+        compaction,
+        |msg| {
+            let mut content = msg.content.trim().to_string();
+            if !msg.attachments.is_empty() {
+                let documents: Vec<&str> = filter
+                    .files(msg)
+                    .filter(|a| a.kind != "IMAGE")
+                    .map(|a| a.name.as_str())
+                    .collect();
+                let images: Vec<&str> = filter
+                    .files(msg)
+                    .filter(|a| a.kind == "IMAGE")
+                    .map(|a| a.name.as_str())
+                    .collect();
+                let mut notes = Vec::new();
+                if !documents.is_empty() {
+                    notes.push(format!("[Book documents: {}]", documents.join(", ")));
+                }
+                if !images.is_empty() {
+                    notes.push(format!(
+                        "[Image payloads omitted from Book Study context: {}]",
+                        images.join(", ")
+                    ));
+                }
+                if !notes.is_empty() {
+                    let note = notes.join("\n");
+                    if content.is_empty() {
+                        content = note;
+                    } else {
+                        content = format!("{note}\n\n{content}");
+                    }
+                }
             }
-            if !images.is_empty() {
-                notes.push(format!(
-                    "[Image payloads omitted from Book Study context: {}]",
-                    images.join(", ")
-                ));
+            if last_user.is_some_and(|user| std::ptr::eq(user, msg)) {
+                content = format!("{}\n\n{}", selection.context_block, content);
             }
-            let note = notes.join("\n");
-            if content.is_empty() {
-                content = note;
-            } else {
-                content = format!("{note}\n\n{content}");
-            }
-        }
-        if Some(i) == last_user_pos {
-            content = format!("{}\n\n{}", selection.context_block, content);
-        }
-        let tool_calls = msg
-            .tool_calls
-            .as_ref()
-            .filter(|c| !c.is_empty())
-            .map(|calls| {
-                calls
-                    .iter()
-                    .map(|c| crate::compaction::ModelToolCall {
-                        id: c.id.clone(),
-                        call_type: if c.call_type.trim().is_empty() {
-                            "function".to_string()
-                        } else {
-                            c.call_type.clone()
-                        },
-                        function: crate::compaction::ModelToolFunction {
-                            name: c.name.clone(),
-                            arguments: c.arguments.clone(),
-                        },
-                    })
-                    .collect()
-            });
-        if !content.trim().is_empty() || msg.role == Role::Tool || tool_calls.is_some() {
-            recent.push(ModelMessage {
-                role: msg.role,
-                content,
-                images: Vec::new(),
-                tool_call_id: msg.tool_call_id.clone(),
-                tool_calls,
-                responses_reasoning: None,
-            });
-        }
-    }
-
-    out.extend(crate::compaction::sanitize_tool_pairing(recent));
-    out
+            (content, Vec::new())
+        },
+        |_| None,
+        exclude_id,
+        filter,
+    )
 }
 
 #[cfg(test)]
@@ -1556,7 +1524,8 @@ mod regression_tests {
             }]
         }))
         .unwrap();
-        let out = build_book_model_messages(&[msg], None, &selection, None);
+        let out =
+            build_book_model_messages(&[msg], None, &selection, None, &ContextFilter::default());
         assert!(out[0].content.contains("Image payloads omitted"));
         assert!(out[0].content.contains("secret.png"));
         assert!(!out[0].content.contains("AAAA"));

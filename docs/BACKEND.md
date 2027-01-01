@@ -72,6 +72,10 @@ Predictions stay in the originating conversation. [Chat Starters](FRONTEND.md#li
 
 [Book indexing](../src/ui/book_cache.rs) shares jobs by attachment ID and text length; `clear_current()` preserves background chat book jobs. The preview can include staged files; a generation pins only the submitted set. Index failures stay visible until explicit retry or a change to the file set. [Retrieval](../src/book.rs) tolerates skipped cover/blank page markers and chooses full text, targeted chapters or ranked passages. Book Scout can ask the provider to select chapters.
 
+**Context inspector.** The [composer meter](FRONTEND.md#frames-and-tasks) uses reported usage when available. The inspector estimates text at four characters per token and images at 1,024 tokens each. The preview cannot predict retrieval, new skill bodies or live project instructions. Last request counts the prepared input after pruning and book selection, before protocol-specific formatting, not separate scout, goal review, prediction or compaction requests. Remaining capacity does not reserve output tokens.
+
+Exclusions filter history before request assembly and book indexing, including during tool continuations. Omitting the summary preserves the compaction boundary. This is not redaction: other replies, tool results or summaries can still quote excluded content, and local history, exports and previously sent requests are unchanged.
+
 ## Saving a change
 
 See [Storage](STORAGE.md) for migration and failure checks.

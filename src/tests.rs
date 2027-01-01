@@ -1191,7 +1191,7 @@ fn test_book_indexing_and_retrieval() {
         tool_call_id: None,
         tool_info: None,
     };
-    let built = build_book_model_messages(&[msg], None, &targeted, None);
+    let built = build_book_model_messages(&[msg], None, &targeted, None, &Default::default());
     assert_eq!(built.len(), 1);
     assert!(built[0].content.contains("<book_study_context"));
 }

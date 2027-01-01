@@ -131,10 +131,13 @@ impl BookCache {
 fn documents<'a>(
     chat: Option<&'a Conversation>,
     pending: &'a [AttachmentFile],
+    filter: Option<&'a crate::compaction::ContextFilter>,
 ) -> impl Iterator<Item = &'a AttachmentFile> + Clone {
     chat.into_iter()
         .flat_map(|c| &c.messages)
+        .filter(move |m| filter.is_none_or(|f| !f.messages.contains(&m.id)))
         .flat_map(|m| &m.attachments)
+        .filter(move |a| filter.is_none_or(|f| !f.files.contains(&a.id)))
         .chain(pending)
         .filter(|file| file.kind != "IMAGE" && !file.text.trim().is_empty())
 }
@@ -153,6 +156,7 @@ impl UtterApp {
             } else {
                 &[]
             },
+            chat.and_then(|c| self.inspector.filters.get(&c.id)),
         );
         let runtime = &self.rt;
         let cache = self.books_cache.get_or_insert_with(BookCache::default);
@@ -191,6 +195,9 @@ impl UtterApp {
                                     && current.matches(documents(
                                         this.active_chat(),
                                         &this.pending_attachments,
+                                        this.active_id
+                                            .as_ref()
+                                            .and_then(|id| this.inspector.filters.get(id)),
                                     ))
                             })
                     {
@@ -270,7 +277,7 @@ mod tests {
         let mut cache = BookCache::default();
         let request = |cache: &mut BookCache, files: &[AttachmentFile]| {
             cache
-                .get_or_start(documents(None, files), |files| {
+                .get_or_start(documents(None, files, None), |files| {
                     ready(Some(Arc::new(files.iter().map(index_book).collect())))
                         .boxed()
                         .shared()
@@ -294,13 +301,13 @@ mod tests {
         let files = [file()];
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (job, new) = cache
-            .get_or_start(documents(None, &files), |_| {
+            .get_or_start(documents(None, &files, None), |_| {
                 rx.map(|result| result.ok()).boxed().shared()
             })
             .unwrap();
         assert!(new);
         let (same, new) = cache
-            .get_or_start(documents(None, &files), |_| {
+            .get_or_start(documents(None, &files, None), |_| {
                 panic!("duplicate indexing job")
             })
             .unwrap();
@@ -327,6 +334,23 @@ mod tests {
         let mut draft = file();
         draft.id = "next".into();
         let pending = [draft];
+        let mut excluded = crate::compaction::ContextFilter::default();
+        excluded
+            .files
+            .insert(chat.messages[0].attachments[0].id.clone());
+        assert!(
+            documents(Some(&chat), &[], Some(&excluded))
+                .next()
+                .is_none()
+        );
+        excluded.files.clear();
+        excluded.messages.insert("message".into());
+        assert_eq!(
+            documents(Some(&chat), &pending, Some(&excluded))
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["next"]
+        );
         let start = |files: Vec<AttachmentFile>| {
             ready(Some(Arc::new(files.iter().map(index_book).collect())))
                 .boxed()
@@ -334,14 +358,14 @@ mod tests {
         };
 
         let (turn, _) = cache
-            .get_or_start(documents(Some(&chat), &[]), start)
+            .get_or_start(documents(Some(&chat), &[], None), start)
             .unwrap();
         let (preview, _) = cache
-            .get_or_start(documents(Some(&chat), &pending), start)
+            .get_or_start(documents(Some(&chat), &pending, None), start)
             .unwrap();
         assert!(matches!(poll(&preview), Poll::Ready(Some(books)) if books.len() == 2));
         let (same_turn, new) = cache
-            .get_or_start(documents(Some(&chat), &[]), start)
+            .get_or_start(documents(Some(&chat), &[], None), start)
             .unwrap();
         assert!(!new);
         assert!(Arc::ptr_eq(&turn, &same_turn));
@@ -355,7 +379,7 @@ mod tests {
         let mut starts = 0;
         let mut request = |cache: &mut BookCache| {
             cache
-                .get_or_start(documents(None, &files), |files| {
+                .get_or_start(documents(None, &files, None), |files| {
                     starts += 1;
                     ready((starts > 1).then(|| Arc::new(files.iter().map(index_book).collect())))
                         .boxed()

@@ -13,6 +13,7 @@ Run `cargo test --locked FILTER` with one filter below. Confirm the output inclu
 | Stop and retry | `completion_http` | Stop after a partial response. Fail a retry, then succeed. The failed retry preserves the old answer; only the success replaces it. |
 | Drafts | `draft_tests` | Stage files in one tab and type in another. Cancel loading in the first. Neither draft moves or sends itself. |
 | Document index | `test_book` | Enable `/book` before attaching synthetic text. Check that ordinary questions work during indexing and Study and Quiz wait for readiness. |
+| Context inspector | `context_inspector`, `book_readiness` | Exclude a synthetic attachment and a tool exchange. Check the next loopback request omits their markers but retains the question, then use Include all. Compare Last request and Next message and verify another chat is unaffected. |
 | Approvals | `harness::` | Disable YOLO and request an unmatched file edit in the disposable folder. Deny it. File contents must remain unchanged. |
 | Restore | `test_restore_backup` | Edit a fixture, review the restore and cancel. Confirm no change. Review again and confirm; compare bytes with the original. |
 | Profile | `storage::tests` | Rename a closed chat, quit fully, restart and export. Verify title, messages and attachments, not just the sidebar entry. |

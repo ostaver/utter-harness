@@ -1,6 +1,7 @@
-use crate::models::{CompactionState, Message, Role};
+use crate::models::{AttachmentFile, CompactionState, Message, Role};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Opaque OpenAI Responses `reasoning` output items (with `encrypted_content`)
@@ -395,6 +396,36 @@ pub fn invalidate_compaction_at(
     }
 }
 
+/// Session-only request selection. The original compaction boundary still applies
+/// when the summary is hidden; excluding it must never resurrect earlier turns.
+#[derive(Clone, Default)]
+pub(crate) struct ContextFilter {
+    pub messages: HashSet<String>,
+    pub files: HashSet<String>,
+    pub omit_summary: bool,
+}
+
+impl ContextFilter {
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty() && self.files.is_empty() && !self.omit_summary
+    }
+
+    pub fn files<'a>(
+        &'a self,
+        msg: &'a Message,
+    ) -> impl Iterator<Item = &'a AttachmentFile> + Clone {
+        msg.attachments
+            .iter()
+            .filter(|f| !self.files.contains(&f.id))
+    }
+
+    pub fn includes(&self, m: &Message, replace: Option<&str>) -> bool {
+        replace != Some(&m.id)
+            && !self.messages.contains(&m.id)
+            && (m.role == Role::Tool || !m.error.unwrap_or(false))
+    }
+}
+
 #[cfg(test)]
 pub fn build_model_messages<F>(
     messages: &[Message],
@@ -422,18 +453,26 @@ pub fn build_model_messages_with_parts<F>(
 where
     F: Fn(&Message) -> (String, Vec<String>),
 {
-    build_model_messages_with_reasoning(messages, compaction, format_parts, |_| None, exclude_id)
+    build_model_messages_with_reasoning(
+        messages,
+        compaction,
+        format_parts,
+        |_| None,
+        exclude_id,
+        &ContextFilter::default(),
+    )
 }
 
-pub fn build_model_messages_with_reasoning<F, R>(
+pub(crate) fn build_model_messages_with_reasoning<F, R>(
     messages: &[Message],
     compaction: Option<&CompactionState>,
-    format_parts: F,
+    mut format_parts: F,
     reasoning_for: R,
     exclude_id: Option<&str>,
+    filter: &ContextFilter,
 ) -> Vec<ModelMessage>
 where
-    F: Fn(&Message) -> (String, Vec<String>),
+    F: FnMut(&Message) -> (String, Vec<String>),
     R: Fn(&Message) -> Option<ReasoningItems>,
 {
     let split_index = compaction_split_index(messages, compaction);
@@ -448,10 +487,7 @@ where
 
     let recent_raw: Vec<ModelMessage> = active_slice
         .iter()
-        .filter(|m| {
-            exclude_id.is_none_or(|ex| m.id != ex)
-                && (m.role == Role::Tool || !m.error.unwrap_or(false))
-        })
+        .filter(|m| filter.includes(m, exclude_id))
         .map(|m| {
             let tool_calls = m
                 .tool_calls
@@ -497,7 +533,10 @@ where
         .collect();
     let mut recent = sanitize_tool_pairing(recent_raw);
 
-    let mut out = compaction_context_messages(compaction, split_index.is_some());
+    let mut out = compaction_context_messages(
+        compaction.filter(|_| !filter.omit_summary),
+        split_index.is_some(),
+    );
     out.append(&mut recent);
     out
 }

@@ -463,7 +463,10 @@ impl UtterApp {
         TITLEBAR_HEIGHT + self.tab_strip_height() + 56.0 + 8.0
     }
 
-    pub(super) fn context_hint_body(&mut self) -> Div {
+    fn context_hint_body(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.inspector.is_open() {
+            return self.render_inspector(cx);
+        }
         let theme = self.theme();
         let text = self.settings.language;
         let breakdown = self.context_breakdown();
@@ -645,6 +648,7 @@ impl UtterApp {
             .flex()
             .flex_col()
             .child(context_section)
+            .child(div().px_3().pb_2().child(self.inspect_button(cx)))
             .child(div().w_full().h(px(1.0)).bg(theme.hairline()))
             .child(self.render_usage_report(theme, None, true).px_4().py_3())
     }
@@ -658,8 +662,10 @@ impl UtterApp {
         let motion = self.settings.motion;
         let (alpha, rise) = motion.reveal(MotionCue::PopoverIn, self.motion_age(at));
         let card = self
-            .context_hint_body()
+            .context_hint_body(cx)
             .id("context-popover")
+            .max_h(px(510.0))
+            .overflow_y_scroll()
             .occlude()
             .rounded(radius::MD)
             .border(px(theme.border_width()))

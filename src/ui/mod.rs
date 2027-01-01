@@ -6,6 +6,7 @@ mod chat_start_suggestions;
 pub mod command_palette;
 mod completion;
 pub mod composer;
+mod context_inspector;
 mod conversations;
 mod generation;
 mod goals;

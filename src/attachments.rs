@@ -1122,12 +1122,13 @@ pub(crate) fn is_valid_image_data_url(raw: &str) -> bool {
 /// Structured text + validated image data URLs for model wire serialization.
 /// Keeping images out of `content` prevents in-band `<image_data_url>` tag
 /// injection or silent text deletion when user text or documents mention that tag.
-pub fn message_parts_for_model(msg: &Message, book_mode: bool) -> (String, Vec<String>) {
+pub fn message_parts_for_model<'a>(
+    msg: &Message,
+    book_mode: bool,
+    files: impl Iterator<Item = &'a AttachmentFile>,
+) -> (String, Vec<String>) {
     let mut out = msg.content.trim().to_string();
     let mut images = Vec::new();
-    if msg.attachments.is_empty() {
-        return (out, images);
-    }
 
     let per_file_limit = if book_mode {
         MAX_CHARS_PER_FILE_BOOK
@@ -1135,7 +1136,7 @@ pub fn message_parts_for_model(msg: &Message, book_mode: bool) -> (String, Vec<S
         MAX_CHARS_PER_FILE_NORMAL
     };
 
-    for att in &msg.attachments {
+    for att in files {
         if att.text.trim().is_empty() {
             continue;
         }

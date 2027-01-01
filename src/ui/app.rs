@@ -643,8 +643,8 @@ pub struct UtterApp {
     pub chats: Vec<Arc<Conversation>>,
     /// Bumped on every change to `chats`; keys the sidebar search cache.
     pub chats_rev: u64,
-    context_estimate: Option<(u64, usize, usize, usize)>,
-    baseline_context_estimate: Option<(u64, usize)>,
+    pub(super) context_estimate: Option<(u64, usize, usize, usize)>,
+    baseline_context_estimate: Option<(u64, super::context_inspector::Baseline)>,
     pub sidebar_search: crate::ui::sidebar::SidebarSearch,
     pub active_id: Option<String>,
     pub settings: Settings,
@@ -819,6 +819,7 @@ pub struct UtterApp {
     pub model_dropdown_open: bool,
     pub theme_dropdown_open: bool,
     pub details_open: bool,
+    pub(super) inspector: super::context_inspector::Inspector,
     pub(super) context_popover_opened: Option<Instant>,
     pub(super) context_popover_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub book_index_open: bool,
@@ -1141,6 +1142,7 @@ impl UtterApp {
         cx.subscribe(&composer_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Change(_) | TextInputEvent::Submit(_)) {
                 this.starter_flight = None;
+                this.inspector.invalidate_preview();
             }
             if this.prediction_input_event(event, cx) {
                 return;
@@ -1756,6 +1758,7 @@ impl UtterApp {
             model_dropdown_open: false,
             theme_dropdown_open: false,
             details_open: false,
+            inspector: Default::default(),
             context_popover_opened: None,
             context_popover_anchor: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             book_index_open: false,
@@ -3359,7 +3362,10 @@ impl UtterApp {
     /// Estimates the baseline system prompt + `<session_context>` + exposed wire
     /// tool schema tokens that will be sent on turn 1. Cached by a lightweight
     /// fingerprint so normal GPUI frames do zero formatting or JSON serialization.
-    fn estimate_baseline_system_tokens(&mut self, skill: Option<SkillId>) -> usize {
+    pub(super) fn estimate_baseline_system_tokens(
+        &mut self,
+        skill: Option<SkillId>,
+    ) -> super::context_inspector::Baseline {
         use std::hash::{Hash, Hasher};
 
         let protocol = self.model_selection().protocol;
@@ -3424,15 +3430,11 @@ impl UtterApp {
             mcp_snapshot,
         );
         system_chars += manifest.render_prompt_block().chars().count();
-        if let Some(schemas) = harness_tools.as_deref() {
-            // Account for the tool-use guidance suffix + serialized wire tool schemas.
-            system_chars += 700;
-            if let Ok(json) = serde_json::to_string(schemas) {
-                system_chars += json.chars().count();
-            }
+        if harness_tools.is_some() {
+            system_chars += super::completion::TOOL_GUIDANCE.chars().count();
         }
-
-        let tokens = estimate_tokens(system_chars);
+        let tokens =
+            super::context_inspector::Baseline::new(system_chars, skill, harness_tools.as_deref());
         self.baseline_context_estimate = Some((fingerprint, tokens));
         tokens
     }
@@ -3444,7 +3446,7 @@ impl UtterApp {
             .and_then(|id| self.chats.iter().find(|c| c.id == id))
             .and_then(|c| c.skill)
             .or(self.pending_skill);
-        let baseline = self.estimate_baseline_system_tokens(active_skill);
+        let baseline = self.estimate_baseline_system_tokens(active_skill).total();
 
         let Some(id) = self.active_id.as_ref() else {
             return baseline;
@@ -3453,20 +3455,32 @@ impl UtterApp {
             return baseline;
         };
         let chat = &self.chats[slot];
+        let estimate = |skip: Option<&str>, replace: Option<&str>| {
+            if let Some(filter) = self.inspector.filters.get(id) {
+                return baseline
+                    + super::context_inspector::history_tokens(
+                        chat,
+                        filter,
+                        skip,
+                        replace,
+                        &self.turn_on_demand_contexts,
+                    );
+            }
+            let (tokens, measured) = context_tokens(chat, skip, replace);
+            if measured {
+                tokens
+            } else {
+                tokens.saturating_add(baseline)
+            }
+        };
         // Stream deltas change the revision every batch but not the request prefix.
         if let Some(run) = self.active_generation()
             && !run.in_tools
             && let Some(assistant) = run.assistant_id.as_deref()
         {
-            let base = run.context_base.get_or_init(|| {
-                let (tokens, measured) =
-                    context_tokens(chat, Some(assistant), run.replace_id.as_deref());
-                if measured {
-                    tokens
-                } else {
-                    tokens.saturating_add(baseline)
-                }
-            });
+            let base = run
+                .context_base
+                .get_or_init(|| estimate(Some(assistant), run.replace_id.as_deref()));
             return base.saturating_add(estimate_tokens(run.chars));
         }
         if let Some((rev, index, cached_baseline, tokens)) = self.context_estimate
@@ -3476,12 +3490,7 @@ impl UtterApp {
         {
             return tokens;
         }
-        let (raw_tokens, measured) = context_tokens(chat, None, None);
-        let tokens = if measured {
-            raw_tokens
-        } else {
-            raw_tokens.saturating_add(baseline)
-        };
+        let tokens = estimate(None, None);
         self.context_estimate = Some((self.chats_rev, slot, baseline, tokens));
         tokens
     }
@@ -3493,7 +3502,7 @@ impl UtterApp {
             .and_then(|id| self.chats.iter().find(|c| c.id == id))
             .and_then(|c| c.skill)
             .or(self.pending_skill);
-        let baseline = self.estimate_baseline_system_tokens(active_skill);
+        let baseline = self.estimate_baseline_system_tokens(active_skill).total();
         let total = self.estimate_chat_tokens();
         let limit = self.effective_context_window();
         let (instructions_and_tools, conversation) = split_context_tokens(total, baseline);
@@ -4470,14 +4479,16 @@ impl UtterApp {
         self.stop_all_generations(cx);
         // A replacement must not inherit a session-only grant from its old ID.
         for chat in &list {
-            if self.approvals.by_chat.get(&chat.id) == Some(&true)
-                && (policy != ImportConflictPolicy::KeepNewer
-                    || !self
-                        .chats
-                        .iter()
-                        .any(|c| c.id == chat.id && c.updated_at >= chat.updated_at))
+            if policy != ImportConflictPolicy::KeepNewer
+                || !self
+                    .chats
+                    .iter()
+                    .any(|c| c.id == chat.id && c.updated_at >= chat.updated_at)
             {
-                self.approvals.by_chat.remove(&chat.id);
+                self.inspector.forget(&chat.id);
+                if self.approvals.by_chat.get(&chat.id) == Some(&true) {
+                    self.approvals.by_chat.remove(&chat.id);
+                }
             }
         }
         let outcome = merge_imported_conversations_with_policy(&mut self.chats, list, policy);
@@ -5109,6 +5120,12 @@ impl UtterApp {
         route_override: Option<Route>,
         cx: &mut Context<Self>,
     ) {
+        if self.inspector.filtered(&chat_id) {
+            if !auto {
+                self.show_toast(self.settings.language.context_compact_blocked(), None, cx);
+            }
+            return;
+        }
         let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id).cloned() else {
             if !auto {
                 let msg = self.settings.language.toast_compact_empty();
@@ -5185,7 +5202,7 @@ impl UtterApp {
                 let outgoing = crate::compaction::build_model_messages_with_parts(
                     &chat.messages,
                     chat.compaction.as_ref(),
-                    |m| crate::attachments::message_parts_for_model(m, false),
+                    |m| crate::attachments::message_parts_for_model(m, false, m.attachments.iter()),
                     None,
                 );
                 if outgoing.is_empty() {
@@ -5497,6 +5514,14 @@ impl UtterApp {
                 .active_chat()
                 .map(|chat| chat.messages[pos..].iter().map(|m| m.id.clone()).collect())
                 .unwrap_or_default();
+            if let Some(chat) = self.active_id.as_ref()
+                && let Some(filter) = self.inspector.filters.get_mut(chat)
+            {
+                for id in &evicted_ids {
+                    filter.messages.remove(id);
+                }
+                self.context_estimate = None;
+            }
             for id in &evicted_ids {
                 self.turn_on_demand_contexts.remove(id);
                 self.responses_reasoning.remove(id);
