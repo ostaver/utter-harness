@@ -52,7 +52,7 @@ pub struct SidebarChatMenu {
     pub opened_at: Instant,
 }
 
-/// Compact organizer modal for creating a folder or editing a chat's tags.
+/// Compact organizer modal for creating or removing a project or editing chat tags.
 #[derive(Debug, Clone)]
 pub enum SidebarOrgPrompt {
     NewFolder {
@@ -64,12 +64,18 @@ pub enum SidebarOrgPrompt {
         chat_id: String,
         opened_at: Instant,
     },
+    RemoveFolder {
+        name: String,
+        opened_at: Instant,
+    },
 }
 
 impl SidebarOrgPrompt {
     pub fn opened_at(&self) -> Instant {
         match self {
-            Self::NewFolder { opened_at, .. } | Self::EditTags { opened_at, .. } => *opened_at,
+            Self::NewFolder { opened_at, .. }
+            | Self::EditTags { opened_at, .. }
+            | Self::RemoveFolder { opened_at, .. } => *opened_at,
         }
     }
 }
@@ -1478,7 +1484,13 @@ impl UtterApp {
                                                 this.set_hover(&del_key, *h, cx);
                                             }))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_sidebar_folder(&f_del, cx);
+                                                this.open_sidebar_org_prompt(
+                                                    SidebarOrgPrompt::RemoveFolder {
+                                                        name: f_del.clone(),
+                                                        opened_at: Instant::now(),
+                                                    },
+                                                    cx,
+                                                );
                                             }))
                                             .child(Icon::Close.render(
                                                 px(13.0),
@@ -1947,7 +1959,7 @@ impl UtterApp {
     }
 
     /// Removes a sidebar project and returns its chats to Recent without deleting them.
-    pub fn delete_sidebar_folder(&mut self, name: &str, cx: &mut Context<Self>) {
+    fn delete_sidebar_folder(&mut self, name: &str, cx: &mut Context<Self>) {
         let belongs = |chat: &Conversation| {
             chat.folder
                 .as_deref()
@@ -2016,13 +2028,13 @@ impl UtterApp {
         self.sidebar_chat_menu = None;
         self.tab_context_menu = None;
         let text = self.settings.language;
-        let (placeholder, initial) = match &prompt {
+        let input = match &prompt {
             SidebarOrgPrompt::NewFolder { root, .. } => {
                 let name = std::path::Path::new(root)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(root);
-                (text.sidebar_new_folder_placeholder(), name.to_owned())
+                Some((text.sidebar_new_folder_placeholder(), name.to_owned()))
             }
             SidebarOrgPrompt::EditTags { chat_id, .. } => {
                 let existing = self
@@ -2031,14 +2043,17 @@ impl UtterApp {
                     .find(|c| &c.id == chat_id)
                     .map(|c| c.tags.join(", "))
                     .unwrap_or_default();
-                (text.sidebar_tags_placeholder(), existing)
+                Some((text.sidebar_tags_placeholder(), existing))
             }
+            SidebarOrgPrompt::RemoveFolder { .. } => None,
         };
-        self.sidebar_org_input.update(cx, |ti, cx| {
-            ti.placeholder = placeholder.to_owned();
-            ti.set_value(initial, cx);
-            ti.select_all();
-        });
+        if let Some((placeholder, initial)) = input {
+            self.sidebar_org_input.update(cx, |ti, cx| {
+                ti.placeholder = placeholder.to_owned();
+                ti.set_value(initial, cx);
+                ti.select_all();
+            });
+        }
         self.sidebar_org_prompt = Some(prompt);
         self.pending_sidebar_org_focus = true;
         cx.notify();
@@ -2092,6 +2107,9 @@ impl UtterApp {
             SidebarOrgPrompt::EditTags { chat_id, .. } => {
                 let tags = normalize_tags(&value);
                 self.set_chat_tags(&chat_id, tags, cx);
+            }
+            SidebarOrgPrompt::RemoveFolder { name, .. } => {
+                self.delete_sidebar_folder(&name, cx);
             }
         }
     }
@@ -2507,11 +2525,12 @@ impl UtterApp {
         let rise = 1.0 - ease_glide(p);
         let travel = mode.travel(10.0, 4.0);
 
-        let (title, hint, existing_tags) = match &prompt {
+        let (title, hint, existing_tags, confirm_label) = match &prompt {
             SidebarOrgPrompt::NewFolder { .. } => (
                 text.sidebar_new_folder().to_owned(),
-                Some(text.sidebar_project_access()),
+                text.sidebar_project_access(),
                 Vec::new(),
+                text.sidebar_project_trust(),
             ),
             SidebarOrgPrompt::EditTags { chat_id, .. } => {
                 let chat_title = self
@@ -2522,18 +2541,24 @@ impl UtterApp {
                     .unwrap_or_default();
                 (
                     text.sidebar_tags_title(&chat_title),
-                    Some(text.sidebar_tags_hint()),
+                    text.sidebar_tags_hint(),
                     all_sidebar_tags(&self.chats),
+                    text.save(),
                 )
             }
+            SidebarOrgPrompt::RemoveFolder { name, .. } => (
+                text.sidebar_remove_project_title(name),
+                text.sidebar_remove_project_hint(),
+                Vec::new(),
+                text.sidebar_remove_project_confirm(),
+            ),
         };
-
-        let input_el = self.sidebar_org_input.update(cx, |ti, cx| {
-            ti.render_styled(theme, window, cx, px(32.0), px(13.0), caret)
-                .into_any_element()
-        });
-        let current_val = self.sidebar_org_input.read(cx).value.clone();
-        let current_tags = normalize_tags(&current_val);
+        let removing = matches!(prompt, SidebarOrgPrompt::RemoveFolder { .. });
+        let current_tags = if existing_tags.is_empty() {
+            Vec::new()
+        } else {
+            normalize_tags(&self.sidebar_org_input.read(cx).value)
+        };
         let hp_save = self.hover_p("sborg:save", HOVER_CONTROL, cx);
         let hp_cancel = self.hover_p("sborg:cancel", HOVER_CONTROL, cx);
 
@@ -2605,23 +2630,27 @@ impl UtterApp {
                             }),
                         _ => el,
                     })
-                    .when_some(hint, |el, h| {
-                        el.child(
-                            div()
-                                .text_size(typography::SM)
-                                .text_color(theme.muted)
-                                .child(h),
-                        )
-                    })
                     .child(
                         div()
-                            .px_2p5()
-                            .rounded(radius::MD)
-                            .border(px(theme.border_width()))
-                            .border_color(theme.accent)
-                            .bg(theme.bg)
-                            .child(input_el),
+                            .text_size(typography::SM)
+                            .text_color(theme.muted)
+                            .child(hint),
                     )
+                    .when(!removing, |el| {
+                        let input = self.sidebar_org_input.update(cx, |ti, cx| {
+                            ti.render_styled(theme, window, cx, px(32.0), px(13.0), caret)
+                                .into_any_element()
+                        });
+                        el.child(
+                            div()
+                                .px_2p5()
+                                .rounded(radius::MD)
+                                .border(px(theme.border_width()))
+                                .border_color(theme.accent)
+                                .bg(theme.bg)
+                                .child(input),
+                        )
+                    })
                     .when(!existing_tags.is_empty(), |el| {
                         let mut wrap = div().flex().flex_wrap().gap_1p5();
                         for tag in existing_tags {
@@ -2694,6 +2723,9 @@ impl UtterApp {
                             .child(
                                 div()
                                     .id("sborg-cancel")
+                                    .role(Role::Button)
+                                    .tab_index(0)
+                                    .aria_label(text.cancel())
                                     .cursor_pointer()
                                     .px_3()
                                     .py_1p5()
@@ -2707,20 +2739,19 @@ impl UtterApp {
                                     .on_hover(cx.listener(|this, h: &bool, _, cx| {
                                         this.set_hover("sborg:cancel", *h, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.sidebar_org_prompt = None;
-                                            this.pending_composer_focus = true;
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar_org_prompt = None;
+                                        this.pending_composer_focus = true;
+                                        cx.notify();
+                                    }))
                                     .child(text.cancel()),
                             )
                             .child(
                                 div()
                                     .id("sborg-save")
+                                    .role(Role::Button)
+                                    .tab_index(0)
+                                    .aria_label(confirm_label)
                                     .cursor_pointer()
                                     .px_3()
                                     .py_1p5()
@@ -2732,21 +2763,15 @@ impl UtterApp {
                                     .on_hover(cx.listener(|this, h: &bool, _, cx| {
                                         this.set_hover("sborg:save", *h, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let val = this.sidebar_org_input.read(cx).value.clone();
-                                            this.commit_sidebar_org_prompt(val, cx);
-                                        }),
-                                    )
-                                    .child(
-                                        if matches!(prompt, SidebarOrgPrompt::NewFolder { .. }) {
-                                            text.sidebar_project_trust()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let val = if removing {
+                                            String::new()
                                         } else {
-                                            text.save()
-                                        },
-                                    ),
+                                            this.sidebar_org_input.read(cx).value.clone()
+                                        };
+                                        this.commit_sidebar_org_prompt(val, cx);
+                                    }))
+                                    .child(confirm_label),
                             ),
                     ),
             )

@@ -6947,7 +6947,14 @@ impl Render for UtterApp {
             && self.intro.is_none()
         {
             self.pending_sidebar_org_focus = false;
-            let fh = self.sidebar_org_input.read(cx).focus_handle.clone();
+            let fh = if matches!(
+                self.sidebar_org_prompt,
+                Some(super::sidebar::SidebarOrgPrompt::RemoveFolder { .. })
+            ) {
+                self.root_focus.clone()
+            } else {
+                self.sidebar_org_input.read(cx).focus_handle.clone()
+            };
             window.focus(&fh, cx);
         } else if self.pending_command_palette_focus
             && self.command_palette.open

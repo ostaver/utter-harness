@@ -700,6 +700,8 @@ labels! {
     sidebar_new_folder_placeholder => "sidebar.new_project.placeholder", "Project name…";
     sidebar_remove_from_folder => "sidebar.remove_from_project", "Remove from project";
     sidebar_delete_folder => "sidebar.remove_project", "Remove project and keep chats";
+    sidebar_remove_project_hint => "sidebar.remove_project.hint", "This removes the project from the sidebar. Its chats and files will be kept.";
+    sidebar_remove_project_confirm => "sidebar.remove_project.confirm", "Remove project";
     sidebar_project_hint => "sidebar.project_hint", "Choose a folder for project chats";
     sidebar_project_access => "sidebar.project_access", "With Agent Harness enabled, chats in this project can read and change files, run commands and send project instructions to the provider. Your approval rules apply.";
     sidebar_project_disabled => "sidebar.project_disabled", "Agent Harness is off. Enable it in Settings to use project files and instructions.";
@@ -784,6 +786,15 @@ impl Language {
             self,
             "toast.folder_created",
             "Created project “{name}”.",
+            name
+        )
+    }
+
+    pub fn sidebar_remove_project_title(self, name: &str) -> String {
+        phrase!(
+            self,
+            "sidebar.remove_project.title",
+            "Remove “{name}”?",
             name
         )
     }
