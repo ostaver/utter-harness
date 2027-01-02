@@ -26,7 +26,7 @@ On Quit, `save_state_now` performs the final synchronous state write. [Shutdown]
 
 ## Migrations and imports
 
-Chat files save a model, reasoning effort and reference to a global connection, not credentials. Chats without a saved selection use the global default until a selection or first new prompt. JSON exports omit routing preferences, and imports discard them so a file cannot select a local credential.
+Chat files save a model, reasoning effort, reference to a global connection, and optional per-chat tool approval override (`autoApprove`), not credentials. Chats without a saved selection use the global default until a selection or first new prompt. JSON exports omit routing preferences and per-chat approval overrides, and imports discard them so a file cannot select a local credential or grant executable permissions.
 
 Existing single-provider settings become the current API connection. The next successful save associates keys and origin bindings in `secrets.json` with stable connection IDs in `state.json`. Switching or reordering connections does not change those identities. Back up the whole profile before downgrading: older builds cannot read the multi-connection key map and can discard it on save.
 

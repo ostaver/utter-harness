@@ -121,6 +121,7 @@ pub(crate) fn fork_conversation_at(
         folder: source.folder.clone(),
         tags: source.tags.clone(),
         model_pick: source.model_pick.clone(),
+        auto_approve: None,
         forked_from: Some(ForkOrigin {
             parent_chat_id: source.id.clone(),
             parent_title: source.title.clone(),
@@ -690,7 +691,6 @@ impl UtterApp {
                 self.renaming_chat_id = None;
             }
             let removed = self.chats.remove(pos);
-            self.approvals.by_chat.remove(id);
             self.terminal_cwds.remove(id);
             self.inspector.forget(id);
             self.chats_rev += 1;

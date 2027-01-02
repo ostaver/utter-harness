@@ -337,7 +337,7 @@ labels! {
     empty_subtitle => "empty.subtitle", "Order in the midst of chaos — ask anything.";
     message_placeholder => "composer.placeholder", "Ask anything, / for actions";
     chat_permissions => "chat.permissions", "This Conversation";
-    chat_permissions_hint => "chat.permissions.hint", "Tool approvals for this chat until you quit Utter";
+    chat_permissions_hint => "chat.permissions.hint", "Saved tool approval mode for this chat";
     chat_review => "chat.review", "Request Review";
     chat_review_hint => "chat.review.hint", "Ask before unmatched calls and guarded commands.";
     chat_auto => "chat.auto", "Auto";

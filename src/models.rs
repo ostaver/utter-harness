@@ -349,6 +349,8 @@ pub struct Conversation {
     pub forked_from: Option<ForkOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_pick: Option<crate::provider::ModelPick>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve: Option<bool>,
     #[serde(skip)]
     pub unloaded_meta: Option<Arc<UnloadedConversationMeta>>,
 }
@@ -375,6 +377,7 @@ impl Conversation {
             tags: self.tags.clone(),
             forked_from: self.forked_from.clone(),
             model_pick: self.model_pick.clone(),
+            auto_approve: self.auto_approve,
             unloaded_meta: Some(Arc::new(meta)),
         }
     }
@@ -1380,6 +1383,7 @@ mod tests {
             tags: Vec::new(),
             forked_from: None,
             model_pick: None,
+            auto_approve: None,
             unloaded_meta: None,
         }
     }

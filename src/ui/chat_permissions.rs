@@ -9,43 +9,16 @@ use crate::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use std::{cell::Cell, collections::HashMap, rc::Rc, time::Instant};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
-// Overrides belong to the local session, never to imported or exported messages.
+// Overrides are persisted on each Conversation (never imported or exported);
+// `pending` holds the selection for an unsent draft before it has a chat ID.
 #[derive(Default)]
 pub(super) struct ChatApprovals {
-    pub(super) by_chat: HashMap<String, bool>,
     pub(super) pending: Option<bool>,
     pub(super) opened: Option<Instant>,
     anchor: Rc<Cell<Bounds<Pixels>>>,
     cursor: Option<usize>,
-}
-
-impl ChatApprovals {
-    fn mode(&self, id: Option<&str>) -> Option<bool> {
-        match id {
-            Some(id) => self.by_chat.get(id).copied(),
-            None => self.pending,
-        }
-    }
-
-    fn select(&mut self, id: Option<&str>, mode: Option<bool>) {
-        match (id, mode) {
-            (Some(id), Some(value)) => {
-                self.by_chat.insert(id.to_owned(), value);
-            }
-            (Some(id), None) => {
-                self.by_chat.remove(id);
-            }
-            (None, mode) => self.pending = mode,
-        }
-    }
-
-    pub(super) fn start_chat(&mut self, id: &str) {
-        if let Some(value) = self.pending.take() {
-            self.by_chat.insert(id.to_owned(), value);
-        }
-    }
 }
 
 const MODES: [Option<bool>; 3] = [Some(false), None, Some(true)];
@@ -68,16 +41,33 @@ fn mark(path: &'static str, size: f32, ink: Rgba) -> impl IntoElement {
 }
 
 impl UtterApp {
+    pub(super) fn chat_approval_mode(&self, id: Option<&str>) -> Option<bool> {
+        match id {
+            Some(id) => self
+                .chats
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.auto_approve),
+            None => self.approvals.pending,
+        }
+    }
+
     pub(super) fn chat_auto_approve(&self, id: Option<&str>) -> bool {
-        self.approvals
-            .mode(id)
+        self.chat_approval_mode(id)
             .unwrap_or(self.settings.harness_auto_approve)
     }
 
     fn choose_approval(&mut self, mode: Option<bool>, cx: &mut Context<Self>) {
         if self.approvals.opened.take().is_some() && !self.streaming() && !self.has_blocking_modal()
         {
-            self.approvals.select(self.active_id.as_deref(), mode);
+            if let Some(chat) = self.active_chat_mut() {
+                if chat.auto_approve != mode {
+                    chat.auto_approve = mode;
+                    self.persist();
+                }
+            } else {
+                self.approvals.pending = mode;
+            }
             self.pending_composer_focus = true;
             cx.notify();
         }
@@ -85,7 +75,7 @@ impl UtterApp {
 
     pub(super) fn approval_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let index = self.approvals.cursor.unwrap_or_else(|| {
-            let current = self.approvals.mode(self.active_id.as_deref());
+            let current = self.chat_approval_mode(self.active_id.as_deref());
             MODES.iter().position(|m| *m == current).unwrap()
         });
         match key {
@@ -104,7 +94,7 @@ impl UtterApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text = self.settings.language;
-        let (_, icon, title) = label(self.approvals.mode(self.active_id.as_deref()), text);
+        let (_, icon, title) = label(self.chat_approval_mode(self.active_id.as_deref()), text);
         let enabled = !self.streaming() && !self.has_blocking_modal();
         let open = self.approvals.opened.is_some();
         let anchor = self.approvals.anchor.clone();
@@ -172,7 +162,7 @@ impl UtterApp {
     pub(super) fn render_approval_menu(&self, at: Instant, cx: &mut Context<Self>) -> AnyElement {
         let th = self.theme();
         let text = self.settings.language;
-        let selected = self.approvals.mode(self.active_id.as_deref());
+        let selected = self.chat_approval_mode(self.active_id.as_deref());
         let motion = self.settings.motion;
         let (alpha, rise) = motion.reveal(MotionCue::PopoverIn, self.motion_age(at));
         let mut menu = div()
@@ -323,16 +313,11 @@ mod tests {
     use super::ChatApprovals;
 
     #[test]
-    fn pending_approval_follows_first_send_without_changing_background_chats() {
-        let mut modes = ChatApprovals::default();
-        modes.select(Some("background"), Some(false));
-        modes.select(None, Some(true));
-        assert_eq!(modes.mode(Some("unrelated")), None);
-        modes.start_chat("new");
-        assert_eq!(modes.mode(None), None);
-        assert_eq!(modes.mode(Some("new")), Some(true));
-        assert_eq!(modes.mode(Some("background")), Some(false));
-        modes.select(Some("new"), None);
-        assert_eq!(modes.mode(Some("new")), None);
+    fn pending_approval_defaults_to_none_until_selected() {
+        let mut approvals = ChatApprovals::default();
+        assert_eq!(approvals.pending, None);
+        approvals.pending = Some(true);
+        assert_eq!(approvals.pending.take(), Some(true));
+        assert_eq!(approvals.pending, None);
     }
 }

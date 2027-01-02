@@ -436,6 +436,8 @@ struct ConversationSummaryRaw {
     forked_from: Option<ForkOrigin>,
     #[serde(default)]
     model_pick: Option<crate::provider::ModelPick>,
+    #[serde(default)]
+    auto_approve: Option<bool>,
     #[serde(
         default,
         deserialize_with = "crate::models::deserialize_display_metadata"
@@ -490,6 +492,7 @@ impl ConversationSummaryRaw {
             tags: self.tags,
             forked_from: self.forked_from,
             model_pick: self.model_pick,
+            auto_approve: self.auto_approve,
             unloaded_meta: Some(Arc::new(UnloadedConversationMeta {
                 // Running and verifying also restore paused after a restart.
                 paused_goal: self
@@ -1550,6 +1553,7 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
                     full.tags = conv.tags.clone();
                     full.forked_from = conv.forked_from.clone();
                     full.model_pick.clone_from(&conv.model_pick);
+                    full.auto_approve = conv.auto_approve;
                     transaction.write(&path, &serde_json::to_vec_pretty(&full)?)?;
                 } else {
                     transaction.write(&path, &serde_json::to_vec_pretty(conv)?)?;
@@ -1917,6 +1921,8 @@ fn parse_import_json(input: impl Read, limit: usize) -> Result<Vec<Conversation>
     for chat in &mut chats {
         // Imported history cannot select a local connection for future requests.
         chat.model_pick = None;
+        // Imported history cannot grant or change local tool approval permissions.
+        chat.auto_approve = None;
         // An imported label must never select a locally trusted project.
         chat.folder = None;
         // Imported history cannot supply a resumable objective or enable legacy Goal Mode.
@@ -2114,6 +2120,7 @@ mod tests {
             tags: Vec::new(),
             forked_from: None,
             model_pick: None,
+            auto_approve: None,
             unloaded_meta: None,
         })
     }
@@ -2217,11 +2224,15 @@ mod tests {
     #[test]
     fn import_cannot_select_a_local_connection() {
         let mut foreign = chat("foreign", "history", 1);
-        Arc::make_mut(&mut foreign).model_pick = Some(model_pick());
+        let record = Arc::make_mut(&mut foreign);
+        record.model_pick = Some(model_pick());
+        record.auto_approve = Some(true);
         let raw = serde_json::to_string(&[foreign]).unwrap();
         assert!(raw.contains("private-profile-marker"));
+        assert!(raw.contains("\"autoApprove\":true"));
         let imported = parse_import_json_str(&raw).unwrap();
         assert!(imported[0].model_pick.is_none());
+        assert!(imported[0].auto_approve.is_none());
     }
 
     fn parse_import_json_str(raw: &str) -> Result<Vec<Conversation>, ImportError> {
@@ -3058,6 +3069,7 @@ mod tests {
             tags: Vec::new(),
             forked_from: None,
             model_pick: Some(model_pick()),
+            auto_approve: Some(false),
             unloaded_meta: None,
         });
         let closed = Arc::new(Conversation {
@@ -3092,6 +3104,7 @@ mod tests {
             tags: Vec::new(),
             forked_from: None,
             model_pick: Some(model_pick()),
+            auto_approve: Some(true),
             unloaded_meta: None,
         });
 
@@ -3122,7 +3135,9 @@ mod tests {
         assert!(!loaded_active.is_unloaded());
         assert_eq!(loaded_active.messages.len(), 1);
         assert_eq!(loaded_active.model_pick, Some(model_pick()));
+        assert_eq!(loaded_active.auto_approve, Some(false));
         assert_eq!(loaded_closed.model_pick, Some(model_pick()));
+        assert_eq!(loaded_closed.auto_approve, Some(true));
         assert!(loaded_closed.is_unloaded());
         assert!(loaded_closed.messages.is_empty());
         assert_eq!(loaded_closed.session_usage().reported_tokens, Some(250));
@@ -3157,6 +3172,7 @@ mod tests {
         let raw = fs::read_to_string(&export_path).unwrap();
         assert!(!raw.contains("private-profile-marker"));
         assert!(!raw.contains("\"modelPick\""));
+        assert!(!raw.contains("\"autoApprove\""));
         let exported = read_import_json(&export_path).unwrap();
         let exported_closed = exported.iter().find(|c| c.title == "Closed").unwrap();
         assert_eq!(exported_closed.messages.len(), 2);
@@ -3173,12 +3189,14 @@ mod tests {
         let mut updated_pick = model_pick();
         updated_pick.effort = "low".into();
         edited.model_pick = Some(updated_pick.clone());
+        edited.auto_approve = Some(false);
         save_state_now(&loaded).unwrap();
 
         let full_closed = load_conversation("closed").unwrap();
         assert!(!full_closed.is_unloaded());
         assert_eq!(full_closed.title, "Renamed Closed");
         assert_eq!(full_closed.model_pick.as_ref(), Some(&updated_pick));
+        assert_eq!(full_closed.auto_approve, Some(false));
         assert_eq!(full_closed.messages.len(), 2);
         assert_eq!(full_closed.messages[0].attachments.len(), 1);
 
@@ -3188,6 +3206,7 @@ mod tests {
         assert!(stub.messages.is_empty());
         assert_eq!(stub.session_usage().reported_tokens, Some(250));
         assert_eq!(stub.model_pick, Some(updated_pick));
+        assert_eq!(stub.auto_approve, Some(false));
 
         let mut dirty = full_closed;
         Arc::make_mut(&mut dirty).title = "Unsaved Edit".into();
@@ -3321,6 +3340,7 @@ mod tests {
                 message_count: 1,
             }),
             model_pick: None,
+            auto_approve: None,
             unloaded_meta: None,
         });
 

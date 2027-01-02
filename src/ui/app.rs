@@ -4559,7 +4559,8 @@ impl UtterApp {
     ) {
         self.cancel_prediction();
         self.stop_all_generations(cx);
-        // A replacement must not inherit a session-only grant from its old ID.
+        // Imported chats arrive with `auto_approve: None`, so a replacement never
+        // inherits a prior permission override from its old ID.
         for chat in &list {
             if policy != ImportConflictPolicy::KeepNewer
                 || !self
@@ -4568,9 +4569,6 @@ impl UtterApp {
                     .any(|c| c.id == chat.id && c.updated_at >= chat.updated_at)
             {
                 self.inspector.forget(&chat.id);
-                if self.approvals.by_chat.get(&chat.id) == Some(&true) {
-                    self.approvals.by_chat.remove(&chat.id);
-                }
             }
         }
         let outcome = merge_imported_conversations_with_policy(&mut self.chats, list, policy);
@@ -5920,9 +5918,9 @@ impl UtterApp {
                 tags: Vec::new(),
                 forked_from: None,
                 model_pick: None,
+                auto_approve: self.approvals.pending.take(),
                 unloaded_meta: None,
             };
-            self.approvals.start_chat(&new_id);
             self.chats.insert(0, Arc::new(conv));
             self.chats_rev += 1;
             self.active_id = Some(new_id.clone());

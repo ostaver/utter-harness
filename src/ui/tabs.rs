@@ -2020,6 +2020,7 @@ mod tests {
             tags: Vec::new(),
             forked_from: None,
             model_pick: None,
+            auto_approve: None,
             unloaded_meta: None,
         })
     }
