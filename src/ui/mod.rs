@@ -20,6 +20,7 @@ pub mod intro;
 pub mod markdown;
 pub mod messages;
 pub mod modals;
+mod model_modal;
 mod performance_metrics;
 mod predictive_typing_suggestions;
 pub mod quick_overlay;

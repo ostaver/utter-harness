@@ -409,6 +409,7 @@ impl UtterApp {
         self.sidebar_chat_menu = None;
         self.sidebar_org_prompt = None;
         self.close_settings_silent(cx);
+        self.close_model_modal_silent(cx);
         self.close_usage_modal_silent();
         self.close_book_index_modal_silent(cx);
         self.details_open = false;

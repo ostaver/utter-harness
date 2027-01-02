@@ -704,6 +704,7 @@ pub struct UtterApp {
     pub(super) composer_focus_anim: f32,
     pub(super) sidebar_search_focus_anim: f32,
     pub(super) book_search_focus_anim: f32,
+    pub(super) model_modal_search_focus_anim: f32,
     pub(super) composer_motion: super::composer::ComposerMotion,
     pub(super) slash_palette: super::composer::SlashPalette,
     pub(super) predictive_typing_suggestions: super::predictive_typing_suggestions::Controller,
@@ -799,7 +800,7 @@ pub struct UtterApp {
     pub(super) discovered_skills: Vec<crate::harness::skills_discovery::DiscoveredSkill>,
     discovered_skills_gen: u64,
     pub(super) editing_chat_model: bool,
-    catalog_requests: HashMap<Connection, Arc<()>>,
+    pub(super) catalog_requests: HashMap<Connection, Arc<()>>,
     pub editing_message_id: Option<String>,
 
     // Sidebar search & rename
@@ -815,6 +816,8 @@ pub struct UtterApp {
     // Popovers & Modals
     pub command_palette: super::command_palette::CommandPaletteState,
     pub command_palette_input: Entity<TextInput>,
+    pub(super) model_modal: super::model_modal::ModelModalState,
+    pub model_modal_input: Entity<TextInput>,
     pub settings_open: bool,
     pub settings_ui: SettingsUiState,
     pub model_dropdown_open: bool,
@@ -825,7 +828,7 @@ pub struct UtterApp {
     pub(super) context_popover_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub book_index_open: bool,
     pub usage_open: bool,
-    usage_cache: crate::usage::QuotaCache,
+    pub(super) usage_cache: crate::usage::QuotaCache,
     usage_writer: Option<tokio::task::JoinHandle<()>>,
     pub usage_hovered_day: Option<usize>,
     pub usage_activity_cache: Option<(u64, chrono::NaiveDate, Arc<crate::usage::ActivitySummary>)>,
@@ -878,6 +881,7 @@ pub struct UtterApp {
     pub pending_settings_focus: bool,
     pub pending_settings_search_focus: bool,
     pub pending_command_palette_focus: bool,
+    pub pending_model_modal_focus: bool,
     pub pending_sidebar_search_focus: bool,
     pub pending_thread_find_focus: bool,
     pub root_focus: FocusHandle,
@@ -1082,6 +1086,8 @@ impl UtterApp {
             cx.new(|cx| TextInput::new(language.settings_search_placeholder(), false, cx));
         let command_palette_input =
             cx.new(|cx| TextInput::new(language.palette_placeholder(), false, cx));
+        let model_modal_input =
+            cx.new(|cx| TextInput::new(language.model_modal_search_placeholder(), false, cx));
         let sidebar_org_input =
             cx.new(|cx| TextInput::new(language.sidebar_new_folder_placeholder(), false, cx));
 
@@ -1127,6 +1133,7 @@ impl UtterApp {
             &book_search_input,
             &settings_search_input,
             &command_palette_input,
+            &model_modal_input,
             &sidebar_org_input,
             &greeting_input,
             &system_prompt_input,
@@ -1318,6 +1325,49 @@ impl UtterApp {
                         .or_else(|| items.first())
                     {
                         this.execute_palette_action(item.action.clone(), cx);
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.close_top_overlay(cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &model_modal_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.model_modal.query = val.clone();
+                    this.model_modal.selected = 0;
+                    this.model_modal.reveal_selection = true;
+                    cx.notify();
+                }
+                TextInputEvent::ArrowUp if this.model_modal.open => {
+                    let providers = this.connected_providers_for_modal();
+                    let count = this.filtered_model_modal_entries(&providers).len();
+                    this.model_modal.move_selection(true, count);
+                    cx.notify();
+                }
+                TextInputEvent::ArrowDown if this.model_modal.open => {
+                    let providers = this.connected_providers_for_modal();
+                    let count = this.filtered_model_modal_entries(&providers).len();
+                    this.model_modal.move_selection(false, count);
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) if this.model_modal.open => {
+                    let providers = this.connected_providers_for_modal();
+                    let entries = this.filtered_model_modal_entries(&providers);
+                    if let Some(entry) = entries
+                        .get(this.model_modal.selected)
+                        .or_else(|| entries.first())
+                    {
+                        this.select_model_from_modal(
+                            entry.connection.clone(),
+                            entry.model_id.clone(),
+                            cx,
+                        );
                     }
                 }
                 TextInputEvent::Escape => {
@@ -1749,6 +1799,8 @@ impl UtterApp {
             rename_input,
             command_palette: Default::default(),
             command_palette_input,
+            model_modal: Default::default(),
+            model_modal_input,
             settings_open: false,
             settings_ui: SettingsUiState::default(),
             model_dropdown_open: false,
@@ -1791,6 +1843,7 @@ impl UtterApp {
             thread_find_anim: 0.0,
             sidebar_search_focus_anim: 0.0,
             book_search_focus_anim: 0.0,
+            model_modal_search_focus_anim: 0.0,
             usage_anim: None,
             book_index_anim: None,
             import_anim: None,
@@ -1805,6 +1858,7 @@ impl UtterApp {
             pending_settings_focus: false,
             pending_settings_search_focus: false,
             pending_command_palette_focus: false,
+            pending_model_modal_focus: false,
             pending_sidebar_search_focus: false,
             pending_thread_find_focus: false,
             root_focus: cx.focus_handle(),
@@ -1920,6 +1974,12 @@ impl UtterApp {
                 .read(cx)
                 .focus_handle
                 .is_focused(window);
+        let model_modal_search_focused = self.model_modal.open
+            && self
+                .model_modal_input
+                .read(cx)
+                .focus_handle
+                .is_focused(window);
         let sticky_target = self.has_sticky_prompt_now();
         let timeline_tip_target = self.timeline_hovered.is_some() && !self.has_blocking_modal();
         let sidebar_target = if self.sidebar_collapsed { 0.0 } else { 1.0 };
@@ -1978,6 +2038,11 @@ impl UtterApp {
             (
                 &mut self.book_search_focus_anim,
                 book_search_focused,
+                ComposerFocus,
+            ),
+            (
+                &mut self.model_modal_search_focus_anim,
+                model_modal_search_focused,
                 ComposerFocus,
             ),
         ] {
@@ -2096,8 +2161,10 @@ impl UtterApp {
             self.usage_bars_opened_at = None;
         }
         let palette_animating = self.command_palette.advance(now, motion);
+        let model_modal_animating = self.model_modal.advance(now, motion);
         let popover_animating =
             palette_animating
+                || model_modal_animating
                 || self.usage_anim.is_some()
                 || self.book_index_anim.is_some()
                 || self.import_anim.is_some()
@@ -2602,6 +2669,7 @@ impl UtterApp {
             &self.book_search_input,
             &self.settings_search_input,
             &self.command_palette_input,
+            &self.model_modal_input,
             &self.sidebar_org_input,
             &self.greeting_input,
             &self.system_prompt_input,
@@ -3301,10 +3369,7 @@ impl UtterApp {
     }
 
     pub(super) fn open_chat_models(&mut self, cx: &mut Context<Self>) {
-        self.open_settings(Some(SettingsTab::Model), cx);
-        self.model_dropdown_open = true;
-        self.ensure_chat_catalog(cx);
-        cx.notify();
+        self.open_model_modal(cx);
     }
 
     pub fn workspace_reported_tokens(&self) -> Option<u64> {
@@ -3869,14 +3934,19 @@ impl UtterApp {
             self.persist_usage_cache();
         }
         self.on_usage_scope_changed();
-        if previous_mode != self.effective_provider_mode() {
+        if previous_mode == crate::models::ProviderMode::ChatGpt {
+            self.reset_model_selection();
+            self.fallback_default_provider_mode(cx);
+        } else if previous_mode != self.effective_provider_mode() {
             self.reset_model_selection();
         }
         self.cancel_prediction();
         self.persist();
         let msg = self.settings.language.chatgpt_toast_signed_out();
         self.show_toast(msg, None, cx);
-        self.refresh_models(cx);
+        if self.effective_provider_mode() != crate::models::ProviderMode::ChatGpt {
+            self.refresh_models(cx);
+        }
         cx.notify();
     }
 
@@ -4213,6 +4283,10 @@ impl UtterApp {
                 language.settings_search_placeholder(),
             ),
             (&self.command_palette_input, language.palette_placeholder()),
+            (
+                &self.model_modal_input,
+                language.model_modal_search_placeholder(),
+            ),
             (
                 &self.system_prompt_input,
                 language.system_prompt_placeholder(),
@@ -6121,6 +6195,7 @@ impl UtterApp {
 
     /// Opens the centered Settings modal, optionally jumping to a specific section.
     pub fn open_settings(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
+        self.close_model_modal_silent(cx);
         self.editing_chat_model = true;
         self.tab_context_menu = None;
         if let Some(target) = tab {
@@ -6355,7 +6430,7 @@ impl UtterApp {
         }
     }
 
-    fn persist_usage_cache(&mut self) {
+    pub(super) fn persist_usage_cache(&mut self) {
         let dir = crate::storage::data_dir();
         let entries = self.usage_cache.save_snapshot_map();
         // Parallel probes can finish together. Never let an older snapshot win on disk.
@@ -6772,6 +6847,20 @@ impl UtterApp {
         } else if self.command_palette.open {
             self.close_command_palette(true, cx);
             return;
+        } else if self.model_modal.open {
+            if self.model_modal.confirm_disconnect.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if !self.model_modal.query.trim().is_empty() {
+                self.model_modal.query.clear();
+                self.model_modal.selected = 0;
+                self.model_modal_input.update(cx, |ti, cx| ti.clear(cx));
+                cx.notify();
+                return;
+            }
+            self.close_model_modal(true, cx);
+            return;
         } else if self.sidebar_org_prompt.take().is_some() {
             self.pending_sidebar_org_focus = false;
             self.pending_composer_focus = true;
@@ -6793,7 +6882,8 @@ impl UtterApp {
             match dismiss_step_with_search(
                 self.model_dropdown_open || self.theme_dropdown_open,
                 self.settings_ui.confirm_reset
-                    || self.settings_ui.confirm_profile_removal.is_some(),
+                    || self.settings_ui.confirm_profile_removal.is_some()
+                    || self.settings_ui.confirm_active_api_disconnect,
                 !self.settings_search_query.trim().is_empty(),
                 self.settings_open,
             ) {
@@ -6854,6 +6944,7 @@ impl UtterApp {
             || self.pending_approval.is_some()
             || self.pending_import.is_some()
             || self.command_palette.open
+            || self.model_modal.open
             || self.sidebar_org_prompt.is_some()
             || self.usage_open
             || self.book_index_open
@@ -6988,6 +7079,7 @@ impl UtterApp {
             && self.pending_approval.is_none()
             && self.pending_import.is_none()
             && !self.command_palette.open
+            && !self.model_modal.open
             && !self.usage_open
             && !self.book_index_open
         {
@@ -7027,6 +7119,45 @@ impl UtterApp {
                 "down" => {
                     let next = self.settings_ui.active_tab.step(1);
                     self.select_settings_tab(next, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.model_modal.open
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !self.any_text_input_focused(window, cx)
+        {
+            match ks.key.as_str() {
+                "up" => {
+                    let providers = self.connected_providers_for_modal();
+                    let count = self.filtered_model_modal_entries(&providers).len();
+                    self.model_modal.move_selection(true, count);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    let providers = self.connected_providers_for_modal();
+                    let count = self.filtered_model_modal_entries(&providers).len();
+                    self.model_modal.move_selection(false, count);
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    let providers = self.connected_providers_for_modal();
+                    let entries = self.filtered_model_modal_entries(&providers);
+                    if let Some(entry) = entries
+                        .get(self.model_modal.selected)
+                        .or_else(|| entries.first())
+                    {
+                        self.select_model_from_modal(
+                            entry.connection.clone(),
+                            entry.model_id.clone(),
+                            cx,
+                        );
+                    }
                     return;
                 }
                 _ => {}
@@ -7202,6 +7333,10 @@ impl Render for UtterApp {
             self.pending_command_palette_focus = false;
             let fh = self.command_palette_input.read(cx).focus_handle.clone();
             window.focus(&fh, cx);
+        } else if self.pending_model_modal_focus && self.model_modal.open && self.intro.is_none() {
+            self.pending_model_modal_focus = false;
+            let fh = self.model_modal_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
         } else if self.pending_sidebar_search_focus && self.search_open && self.intro.is_none() {
             self.pending_sidebar_search_focus = false;
             let fh = self.search_input.read(cx).focus_handle.clone();
@@ -7214,6 +7349,7 @@ impl Render for UtterApp {
             && self.intro.is_none()
             && !self.settings_open
             && !self.command_palette.open
+            && !self.model_modal.open
             && self.sidebar_org_prompt.is_none()
         {
             self.pending_composer_focus = false;
@@ -7245,6 +7381,9 @@ impl Render for UtterApp {
         let palette_visible = self
             .command_palette
             .is_visible(Instant::now(), self.settings.motion);
+        let model_modal_visible = self
+            .model_modal
+            .is_visible(Instant::now(), self.settings.motion);
         let settings_visible =
             self.settings_ui
                 .is_visible(self.settings_open, Instant::now(), self.settings.motion);
@@ -7252,6 +7391,7 @@ impl Render for UtterApp {
         let book_visible = self.is_modal_anim_visible(ModalKind::BookIndex);
         let import_visible = self.is_modal_anim_visible(ModalKind::Import);
         let toast_above_modal = palette_visible
+            || model_modal_visible
             || self.changes.is_some()
             || self.sidebar_org_prompt.is_some()
             || settings_visible
@@ -7402,6 +7542,10 @@ impl Render for UtterApp {
                     // Unified keyboard command palette (Ctrl+Shift+P).
                     .when(palette_visible, |el| {
                         el.child(self.render_command_palette(window, cx))
+                    })
+                    // Centered glass model & connected-provider modal.
+                    .when(model_modal_visible, |el| {
+                        el.child(self.render_model_modal(window, cx))
                     })
                     // Usage, Book Index and Import modals
                     .when(usage_visible, |el| {

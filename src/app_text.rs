@@ -136,6 +136,23 @@ labels! {
     model_rates => "model.rates", "USD per 1M tokens (input / output)";
     model_catalog_date => "model.catalog_date", "Offline catalog";
     model_no_selection => "model.no_selection", "No model selected";
+    model_modal_title => "model.modal.title", "Models";
+    model_modal_search_placeholder => "model.modal.search_placeholder", "Search models or providers…";
+    model_modal_all_providers => "model.modal.all_providers", "All";
+    model_modal_manage_providers => "model.modal.manage_providers", "Providers";
+    model_modal_no_providers => "model.modal.no_providers", "No providers connected yet.";
+    model_modal_no_providers_hint => "model.modal.no_providers_hint", "Sign in with ChatGPT, connect an OpenAI-compatible API key, or enable a local runtime.";
+    model_modal_connect_provider => "model.modal.connect_provider", "Connect provider";
+    model_modal_no_matches => "model.modal.no_matches", "No matching models.";
+    model_modal_clear_search => "model.modal.clear_search", "Clear search";
+    model_modal_no_listed => "model.modal.no_listed", "No models listed yet.";
+    model_modal_loading => "model.modal.loading", "Loading…";
+    model_modal_custom_badge => "model.modal.custom_badge", "Custom";
+    model_modal_reasoning_badge => "model.modal.reasoning_badge", "Reasoning";
+    provider_disconnect => "provider.disconnect", "Disconnect";
+    provider_env_only_badge => "provider.env_only_badge", "From .env";
+    provider_env_only_notice => "provider.env_only_notice", "This API key comes from .env or environment variables and can’t be removed here.";
+    provider_disconnect_active_prompt => "provider.disconnect_active_prompt", "Disconnect this connection and remove its saved key from this device?";
     chatgpt_sign_in_required => "chatgpt.sign_in_required", "Sign in with ChatGPT or switch to an API key in Settings → Providers.";
     chatgpt_plan_limit => "chatgpt.plan_limit", "ChatGPT usage limit reached. Try again later, manage usage in ChatGPT settings, or switch to an API key.";
     chatgpt_not_eligible => "chatgpt.not_eligible", "Your ChatGPT account is not eligible for the Codex subscription, or access was revoked. Re-sign in or switch to an API key in Settings → Providers.";
@@ -674,7 +691,7 @@ labels! {
     settings_temperature_desc => "settings.temperature.desc", "Higher values increase variety. Double-click the slider to reset to 0.7.";
     settings_session_override_reset => "settings.session_override.reset", "Use default";
     provider_subscriptions_desc => "provider.subscriptions.desc", "Connect providers, coding plans, or token subscriptions.";
-    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Anthropic, Gemini, OpenRouter, or compatible endpoints.";
+    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI-compatible endpoints, Anthropic, Gemini, OpenRouter, or custom hosts.";
     provider_connected => "provider.connected", "Connected";
     provider_not_configured => "provider.not_configured", "Not connected";
     settings_max_iterations_desc => "settings.max_iterations.desc", "Maximum consecutive tool rounds per assistant turn (1–50).";
@@ -982,6 +999,67 @@ impl Language {
             "provider.plan_key_hint",
             "Use an API key from your {plan} subscription.",
             plan
+        )
+    }
+
+    pub fn model_modal_subtitle(self, models: usize, providers: usize) -> String {
+        match (models, providers) {
+            (1, 1) => phrase!(
+                self,
+                "model.modal.subtitle.one_one",
+                "{models} model · {providers} connected provider",
+                models,
+                providers
+            ),
+            (1, _) => phrase!(
+                self,
+                "model.modal.subtitle.one_many",
+                "{models} model · {providers} connected providers",
+                models,
+                providers
+            ),
+            (_, 1) => phrase!(
+                self,
+                "model.modal.subtitle.many_one",
+                "{models} models · {providers} connected provider",
+                models,
+                providers
+            ),
+            _ => phrase!(
+                self,
+                "model.modal.subtitle.many_many",
+                "{models} models · {providers} connected providers",
+                models,
+                providers
+            ),
+        }
+    }
+
+    pub fn model_modal_use_custom(self, model: &str, provider: &str) -> String {
+        phrase!(
+            self,
+            "model.modal.use_custom",
+            "Use “{model}” on {provider}",
+            model,
+            provider
+        )
+    }
+
+    pub fn provider_disconnect_confirm(self, provider: &str) -> String {
+        phrase!(
+            self,
+            "provider.disconnect_confirm",
+            "Disconnect {provider}?",
+            provider
+        )
+    }
+
+    pub fn provider_toast_disconnected(self, provider: &str) -> String {
+        phrase!(
+            self,
+            "provider.toast.disconnected",
+            "Disconnected from {provider}.",
+            provider
         )
     }
 

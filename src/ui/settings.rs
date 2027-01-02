@@ -147,6 +147,7 @@ pub struct SettingsUiState {
     pub active_tab: SettingsTab,
     pub confirm_reset: bool,
     pub confirm_profile_removal: Option<usize>,
+    pub confirm_active_api_disconnect: bool,
     modal_anim: Option<(MotionTrack, MotionCue)>,
     pub(super) pane_opened_at: Option<Instant>,
     pub(super) pane_dir: f32,
@@ -205,6 +206,7 @@ impl Default for SettingsUiState {
             active_tab: SettingsTab::default(),
             confirm_reset: false,
             confirm_profile_removal: None,
+            confirm_active_api_disconnect: false,
             modal_anim: None,
             pane_opened_at: None,
             pane_dir: 0.0,
@@ -611,7 +613,8 @@ impl SettingsUiState {
     /// Dismiss the pending destructive action on Escape, search or navigation.
     pub fn cancel_reset(&mut self) -> bool {
         let removing = self.confirm_profile_removal.take().is_some();
-        std::mem::take(&mut self.confirm_reset) || removing
+        let disconnecting = std::mem::take(&mut self.confirm_active_api_disconnect);
+        std::mem::take(&mut self.confirm_reset) || removing || disconnecting
     }
 
     pub(super) fn sync_performance(&mut self, style: Option<(UtterTheme, Language)>, cx: &mut App) {
@@ -5877,6 +5880,36 @@ impl UtterApp {
                     focus.focus(window, cx);
                 },
             );
+            let mut plan_actions = div().flex().items_center().gap_1p5();
+            if plan.configured
+                && let Some(profile_ref) = plan.profile
+            {
+                let disconnect_conn = match profile_ref {
+                    PlanProfile::Current => {
+                        crate::provider::Connection::Api(self.settings.api_profile_id.clone())
+                    }
+                    PlanProfile::Saved(idx) => self
+                        .settings
+                        .api_profiles
+                        .get(idx)
+                        .map(|p| crate::provider::Connection::Api(p.id.clone()))
+                        .unwrap_or_else(|| {
+                            crate::provider::Connection::Api(self.settings.api_profile_id.clone())
+                        }),
+                };
+                plan_actions = plan_actions.child(self.provider_button(
+                    format!("set:plan-disconnect:{}", provider.id),
+                    text.provider_disconnect().into(),
+                    false,
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        this.pending_settings_focus = true;
+                        this.disconnect_provider(&disconnect_conn, cx);
+                    },
+                ));
+            }
+            plan_actions = plan_actions.child(action);
             rows = rows.child(
                 div()
                     .border_t(px(theme.border_width()))
@@ -5915,7 +5948,7 @@ impl UtterApp {
                             )
                             .child(hint),
                     )
-                    .child(action),
+                    .child(plan_actions),
             );
         }
         rows
@@ -6478,6 +6511,10 @@ impl UtterApp {
                 window,
                 cx,
             );
+            let active_can_disconnect = !self.settings.api_key.trim().is_empty()
+                || !self.settings.api_base_url.trim().is_empty();
+            let confirming_active_disconnect =
+                active_can_disconnect && self.settings_ui.confirm_active_api_disconnect;
             let add_editor = editor.clone();
             div()
                 .id("api-profile-editor")
@@ -6516,8 +6553,53 @@ impl UtterApp {
                                 let msg = this.settings.language.toast_refreshing_models();
                                 this.show_toast(msg, None, cx);
                             },
-                        )),
+                        ))
+                        .when(confirming_active_disconnect, |el| {
+                            el.child(self.provider_button(
+                                "set:confirm-disconnect-active".into(),
+                                text.provider_disconnect().into(),
+                                true,
+                                theme,
+                                cx,
+                                |this, _, cx| {
+                                    if std::mem::take(
+                                        &mut this.settings_ui.confirm_active_api_disconnect,
+                                    ) {
+                                        this.pending_settings_focus = true;
+                                        this.disconnect_active_api_profile(cx);
+                                    }
+                                },
+                            ))
+                        })
+                        .when(active_can_disconnect, |el| {
+                            el.child(
+                                self.provider_button(
+                                    "set:disconnect-active".into(),
+                                    if confirming_active_disconnect {
+                                        text.cancel()
+                                    } else {
+                                        text.provider_disconnect()
+                                    }
+                                    .into(),
+                                    false,
+                                    theme,
+                                    cx,
+                                    move |this, _, _| {
+                                        this.settings_ui.confirm_active_api_disconnect =
+                                            !confirming_active_disconnect;
+                                    },
+                                ),
+                            )
+                        }),
                 )
+                .when(confirming_active_disconnect, |el| {
+                    el.child(
+                        div()
+                            .text_size(typography::SM)
+                            .text_color(theme.danger)
+                            .child(text.provider_disconnect_active_prompt()),
+                    )
+                })
                 .child(f_api_url)
                 .child(f_api_key)
                 .when(primary_key_reenter, |el| {

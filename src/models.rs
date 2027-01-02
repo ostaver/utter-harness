@@ -5,7 +5,7 @@ use crate::theme::ThemeMode;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
-pub const DEFAULT_API_BASE_URL: &str = crate::providers::registry::MISTRAL.base_url;
+pub const DEFAULT_API_BASE_URL: &str = crate::providers::registry::OPENAI.base_url;
 pub const DEFAULT_REASONING_EFFORT: &str = "high";
 pub const DEFAULT_SUBQ_API_BASE_URL: &str = crate::providers::registry::SUBQ.base_url;
 pub const DEFAULT_SUBQ_MODEL: &str = crate::providers::registry::SUBQ.default_model;
@@ -412,7 +412,7 @@ where
     Ok(ms.max(MIN_PREDICTION_TIMEOUT_MS))
 }
 
-fn new_api_profile_id() -> String {
+pub(crate) fn new_api_profile_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
