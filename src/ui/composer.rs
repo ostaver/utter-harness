@@ -1111,9 +1111,6 @@ impl UtterApp {
                                                     SlashCommandId::Settings => (Icon::Settings, text.command_settings_desc()),
                                                 };
                                                 let (kind_lbl, is_skill) = match cmd.kind {
-                                                    SlashCommandKind::Skill => {
-                                                        (text.slash_kind_skill(), true)
-                                                    }
                                                     SlashCommandKind::Action => {
                                                         (text.slash_kind_action(), false)
                                                     }

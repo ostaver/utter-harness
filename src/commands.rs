@@ -20,7 +20,6 @@ pub enum SlashCommandId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashCommandKind {
-    Skill,
     Action,
 }
 
@@ -39,14 +38,14 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         slug: "book",
         name: "Book",
         trigger: "/book",
-        kind: SlashCommandKind::Skill,
+        kind: SlashCommandKind::Action,
     },
     SlashCommandDef {
         id: SlashCommandId::Goal,
         slug: "goal",
         name: "Goal",
         trigger: "/goal",
-        kind: SlashCommandKind::Skill,
+        kind: SlashCommandKind::Action,
     },
     SlashCommandDef {
         id: SlashCommandId::Switch,
