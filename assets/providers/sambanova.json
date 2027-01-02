@@ -1,0 +1,75 @@
+{
+  "id": "sambanova",
+  "name": "SambaNova",
+  "order": 40,
+  "baseUrl": "https://api.sambanova.ai/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "GLM-5.3"
+  },
+  "source": "sambanova",
+  "models": {
+    "GLM-5.3": {
+      "name": "GLM-5.3",
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.8,
+        "output": 8.8,
+        "cacheRead": 0.14
+      }
+    },
+    "MiniMax-M3.1-Flash": {
+      "name": "MiniMax-M3.1-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.3,
+        "output": 1.2,
+        "cacheRead": 0.03
+      }
+    },
+    "gemma-4-31B-it": {
+      "name": "Gemma 4 31B IT",
+      "contextWindow": 131072,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.38,
+        "output": 1.15
+      }
+    },
+    "gpt-oss-120b": {
+      "name": "GPT OSS 120B",
+      "contextWindow": 131072,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.22,
+        "output": 0.59
+      }
+    }
+  }
+}

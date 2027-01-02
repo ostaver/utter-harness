@@ -105,6 +105,9 @@ impl UtterApp {
             return None;
         }
         let input = self.composer_input.read(cx);
+        if input.value.trim_start().starts_with("!!") {
+            return None;
+        }
         if let Some(sel) = self.slash_palette.selected_item() {
             let trigger: std::borrow::Cow<'_, str> = match sel {
                 super::SlashSelection::Command(cmd) => cmd.trigger.into(),
@@ -253,6 +256,7 @@ impl UtterApp {
     ) -> Option<impl IntoElement> {
         let picker = self.prediction_ui.popup.as_ref()?;
         let theme = self.theme();
+        let bw = theme.border_width();
         let marker = self.prediction_paint_marker();
         Some(
             div()
@@ -268,12 +272,12 @@ impl UtterApp {
                         .max(px(120.0))
                         .min(px(360.0)),
                 )
-                .rounded(radius::MD)
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(theme.line_strong)
-                })
+                .rounded(radius::LG)
+                .border(px(bw))
+                .border_color(theme.glass_border_color(0.2))
                 .bg(theme.surface)
                 .shadow(theme.shadow_lg())
+                .overflow_hidden()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.prediction_ui.close();
                     cx.notify();

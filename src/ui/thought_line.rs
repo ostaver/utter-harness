@@ -77,6 +77,7 @@ impl ActivityRows {
 pub(super) fn action_icon(tool: &str) -> &'static str {
     match tool {
         "bash" => "icons/code.svg",
+        "terminal" => "icons/terminal.svg",
         "edit" | "write_file" => "icons/edit.svg",
         "grep" | "glob" | "web_search" => "icons/search.svg",
         "web_fetch" => "icons/globe.svg",

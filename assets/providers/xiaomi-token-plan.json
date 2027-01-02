@@ -1,0 +1,57 @@
+{
+  "id": "xiaomi-token-plan",
+  "name": "Xiaomi Token Plan",
+  "order": 28,
+  "baseUrl": "https://token-plan-sgp.xiaomimimo.com/v1",
+  "aliases": [
+    "https://token-plan-ams.xiaomimimo.com/v1",
+    "https://token-plan-cn.xiaomimimo.com/v1"
+  ],
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "mimo-v2.6-flash"
+  },
+  "source": "xiaomi-token-plan-sgp",
+  "models": {
+    "mimo-v2.6-flash": {
+      "name": "MiMo-V2.6-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "mimo-v2.6-pro": {
+      "name": "MiMo-V2.6-Pro",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+      "name": "MiMo-V2.6-Pro-UltraSpeed",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true
+    }
+  }
+}

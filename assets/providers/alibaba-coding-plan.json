@@ -1,0 +1,41 @@
+{
+  "id": "alibaba-coding-plan",
+  "name": "Alibaba Coding Plan",
+  "order": 24,
+  "baseUrl": "https://coding-intl.dashscope.aliyuncs.com/v1",
+  "aliases": [
+    "https://coding.dashscope.aliyuncs.com/v1"
+  ],
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "qwen3.6-plus"
+  },
+  "source": "alibaba-coding-plan",
+  "models": {
+    "qwen3.6-plus": {
+      "name": "Qwen3.6 Plus",
+      "contextWindow": 1000000,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "qwen3.7-plus": {
+      "name": "Qwen3.7 Plus",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true
+    }
+  }
+}

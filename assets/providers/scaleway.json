@@ -1,0 +1,236 @@
+{
+  "id": "scaleway",
+  "name": "Scaleway",
+  "order": 56,
+  "baseUrl": "https://api.scaleway.ai/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "qwen3.8-27b"
+  },
+  "source": "scaleway",
+  "models": {
+    "bge-multilingual-gemma2": {
+      "name": "BGE Multilingual Gemma2",
+      "contextWindow": 8191,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": false,
+      "pricing": {
+        "input": 0.11215,
+        "output": 0
+      }
+    },
+    "deepseek-v4-flash-0731": {
+      "name": "DeepSeek V4 Flash 0731",
+      "contextWindow": 256000,
+      "maxTokens": 32768,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.468,
+        "output": 0.936,
+        "cacheRead": 0.0936
+      }
+    },
+    "deepseek-v4.1-flash-1214": {
+      "name": "DeepSeek V4.1 Flash 1214",
+      "contextWindow": 256000,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.64242,
+        "output": 1.92726,
+        "cacheRead": 0.128484
+      }
+    },
+    "gemma-4-26b-a4b-it": {
+      "name": "Gemma 4 26B A4B IT",
+      "contextWindow": 256000,
+      "maxTokens": 16384,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.280375,
+        "output": 0.56075
+      }
+    },
+    "glm-5.2": {
+      "name": "GLM-5.2",
+      "contextWindow": 256000,
+      "maxTokens": 16384,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.0187,
+        "output": 6.16825
+      }
+    },
+    "glm-5.3": {
+      "name": "GLM-5.3",
+      "contextWindow": 256000,
+      "maxTokens": 16384,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.01,
+        "output": 6.15
+      }
+    },
+    "gpt-oss-120b": {
+      "name": "GPT-OSS 120B",
+      "contextWindow": 128000,
+      "maxTokens": 128000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.168225,
+        "output": 0.6729
+      }
+    },
+    "lightonocr-3-0.8b": {
+      "name": "LightOnOCR-3 0.8B",
+      "contextWindow": 262144,
+      "maxTokens": 16384,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": false,
+      "pricing": {
+        "input": 2.464,
+        "output": 0
+      }
+    },
+    "llama-3.3-70b-instruct": {
+      "name": "Llama-3.3-70B-Instruct",
+      "contextWindow": 100000,
+      "maxTokens": 16384,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 1.00935,
+        "output": 1.00935
+      }
+    },
+    "mistral-medium-3.5-128b": {
+      "name": "Mistral Medium 3.5 128B",
+      "contextWindow": 256000,
+      "maxTokens": 16384,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.68225,
+        "output": 8.41125
+      }
+    },
+    "mistral-small-3.2-24b-instruct-2506": {
+      "name": "Mistral Small 3.2 24B Instruct (2506)",
+      "contextWindow": 128000,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.168225,
+        "output": 0.392525
+      }
+    },
+    "qwen3-235b-a22b-instruct-2507": {
+      "name": "Qwen3 235B A22B Instruct 2507",
+      "contextWindow": 260000,
+      "maxTokens": 16384,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.841125,
+        "output": 2.523375
+      }
+    },
+    "qwen3.5-397b-a17b": {
+      "name": "Qwen3.5 397B A17B",
+      "contextWindow": 256000,
+      "maxTokens": 16384,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.6729,
+        "output": 4.0374
+      }
+    },
+    "qwen3.6-35b-a3b": {
+      "name": "Qwen3.6 35B A3B",
+      "contextWindow": 128000,
+      "maxTokens": 16384,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.280375,
+        "output": 1.68225
+      }
+    },
+    "qwen3.8-27b": {
+      "name": "Qwen3.8 27B",
+      "contextWindow": 262144,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.684,
+        "output": 3.762,
+        "cacheRead": 0.137
+      }
+    }
+  }
+}

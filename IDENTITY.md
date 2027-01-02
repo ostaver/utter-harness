@@ -97,12 +97,13 @@ Use the shared `theme::radius` tokens from [theme.rs](src/theme.rs) for squircle
 | `XS` | 4 px | Chips, keycaps and tiny badges |
 | `SM` | 6 px | Compact icon buttons, inset selection and hover fills, switch tracks |
 | `MD` | 8 px | New chat, standard buttons, inputs, segmented tracks, pickers, popovers and provider choices |
-| `LG` | 10 px | Grouped cards, previews and user messages |
-| `XL` | 12 px | Main composer, modal dialogs and conversation options |
+| `LG` | 10 px | Grouped cards, active/hovered sidebar chat pills, previews, popovers and toasts |
+| `XL` | 12 px | User messages, modal dialogs and conversation options |
+| `COMPOSER_OUTER` / `COMPOSER_INNER` | 22 px / 18 px | Concentric double-bezel glass composer outer shell and inner card |
 
 The 28 px brand tile uses `LOGO` (7 px). Send and Stop use `MD`, including the animated outline. Chat activity uses four small squircle tiles. The context meter uses three parallel diagonal bars inside a squircle control. Progress bars, chart marks, carets and inset accent strokes follow their own thickness. The window stage and its joining tab fillets use coordinated geometry in [tabs.rs](src/ui/tabs.rs), not button radii.
 
-Separate surfaces by fill (`bg`, `surface`, `surface_2`, `card_bg`, `code_bg`), structural hairlines (`hairline()`), and elevation (`shadow_sm`, `shadow_md`, `shadow_lg`). Use the dedicated CTA and pill variants for their states. Show hover, selection and open state through fill and border weight, and focus with `focus_fill`, which tints the resting fill toward `accent_soft` in Default contrast.
+Separate surfaces by fill (`bg`, `surface`, `surface_2`, `card_bg`, `code_bg`), structural hairlines (`hairline()`), single-pass analytical SDF glass borders paired with curved inset top-edge specular sheen (`glass_border_color`, `composer_*_border`, `shadow_glass_top_sheen`, `shadow_glass_*` on the double-bezel composer, active/hovered sidebar chat rows, user bubbles, popovers and toasts), and elevation (`shadow_sm`, `shadow_md`, `shadow_lg`, `shadow_glass_*`). Use the dedicated CTA and pill variants for their states. Show hover, selection and open state through fill and border weight, and focus with `focus_fill`, which tints the resting fill toward `accent_soft` in Default contrast.
 
 **Settings → Appearance → Contrast** (`Default` vs `Strong`, `UtterTheme::with_contrast`) scales border weight (`1.0 px` → `1.5 px`), strengthens `hairline()` / `line` / `line_strong`, lifts `muted` ink closer to `fg`, increases `surface_2` control separation, and adds `shadow_composer_focus` for a crisp 1 px accent ring on medium elevation. In Strong contrast, `focus_fill` keeps the resting fill and the edge carries focus. Only when Strong contrast is enabled do inactive tabs and the `+` button gain visible `1.5 px` borders, elevated resting fills, and stronger resting text contrast; the main stage border (`stage_border`) and the stroked active folder tab share `stage_stroke` and device-pixel snapping in both Default and Strong modes.
 

@@ -94,6 +94,7 @@ impl UtterApp {
             68.0 + 44.0 * ease_glide(self.thread_find_anim)
         };
         let hp_close = self.hover_p("toast:close", HOVER_ICON, cx);
+        let bw = theme.border_width();
 
         div()
             .absolute()
@@ -115,9 +116,9 @@ impl UtterApp {
                     .pl_4()
                     .pr_2p5()
                     .py_2p5()
-                    .rounded(radius::MD)
-                    .border(px(theme.border_width()))
-                    .border_color(theme.border_strong())
+                    .rounded(radius::LG)
+                    .border(px(bw))
+                    .border_color(theme.glass_border_color(0.25))
                     .bg(theme.surface)
                     .shadow(theme.shadow_lg())
                     .text_size(typography::SM)
@@ -328,7 +329,7 @@ impl UtterApp {
                     )
                     .rounded(radius::XL)
                     .border(px(theme.border_width()))
-                    .border_color(theme.border_strong())
+                    .border_color(theme.glass_border_color(0.0))
                     .bg(theme.surface)
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .flex()
@@ -900,7 +901,7 @@ impl UtterApp {
                     .overflow_y_scroll()
                     .rounded(radius::XL)
                     .border(px(theme.border_width()))
-                    .border_color(theme.border_strong())
+                    .border_color(theme.glass_border_color(0.0))
                     .bg(theme.surface)
                     .p_5()
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
@@ -1217,7 +1218,7 @@ impl UtterApp {
                     )
                     .rounded(radius::XL)
                     .border(px(theme.border_width()))
-                    .border_color(theme.border_strong())
+                    .border_color(theme.glass_border_color(0.0))
                     .bg(theme.surface)
                     .shadow(scale_shadows(&theme.shadow_lg(), p))
                     .p_5()

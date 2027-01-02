@@ -1,0 +1,59 @@
+{
+  "id": "upstage",
+  "name": "Upstage",
+  "order": 59,
+  "baseUrl": "https://api.upstage.ai/v1/solar",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "solar-mini-4-5"
+  },
+  "source": "upstage",
+  "models": {
+    "solar-mini-4-5": {
+      "name": "Solar Mini 4.5",
+      "contextWindow": 524288,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.03,
+        "output": 0.12,
+        "cacheRead": 0.003
+      }
+    },
+    "solar-mini4": {
+      "name": "Solar Mini 4",
+      "contextWindow": 524288,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.4,
+        "cacheRead": 0.01
+      }
+    },
+    "solar-pro4": {
+      "name": "Solar Pro 4",
+      "contextWindow": 524288,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.3,
+        "output": 1.2,
+        "cacheRead": 0.06
+      }
+    }
+  }
+}

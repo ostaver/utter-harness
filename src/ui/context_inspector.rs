@@ -153,6 +153,17 @@ fn file_chars(file: &AttachmentFile, book: bool) -> usize {
 }
 
 fn message_chars(m: &Message) -> (usize, usize) {
+    if crate::compaction::is_user_terminal_message(m) {
+        if m.tool_info.as_ref().is_some_and(|i| i.running) {
+            return (0, 0);
+        }
+        return (
+            crate::compaction::format_user_terminal_for_model(m)
+                .chars()
+                .count(),
+            0,
+        );
+    }
     let n = m.content.trim().chars().count();
     if m.role == Speaker::Tool {
         return (0, n);
@@ -185,7 +196,12 @@ fn history(
         report.summary = c.summary.chars().count() + crate::compaction::COMPACTION_ACK.len();
     }
     for m in &chat.messages[start..] {
-        if Some(m.id.as_str()) == skip || !filter.includes(m, replace) {
+        if Some(m.id.as_str()) == skip
+            || !filter.includes(m, replace)
+            || (m.role == Speaker::Tool
+                && m.tool_call_id.is_none()
+                && !crate::compaction::is_user_terminal_message(m))
+        {
             continue;
         }
         let (body, calls) = message_chars(m);
@@ -270,7 +286,10 @@ fn sources(chat: &Conversation) -> Vec<(Source, usize)> {
                 end += 1;
             }
         }
-        let active = i >= start && !m.error.unwrap_or(false) && m.role != Speaker::Tool;
+        let is_terminal = crate::compaction::is_user_terminal_message(m)
+            && !m.tool_info.as_ref().is_some_and(|info| info.running);
+        let active =
+            i >= start && (is_terminal || (!m.error.unwrap_or(false) && m.role != Speaker::Tool));
         if active {
             let chars = chat.messages[i..end]
                 .iter()
@@ -696,7 +715,10 @@ impl UtterApp {
                 let msg = &chat.messages[i];
                 locked = msg.role == Speaker::System
                     || chat.goal.as_ref().is_some_and(|g| i >= g.start_index);
-                let role = if msg.role == Speaker::User {
+                let is_terminal = crate::compaction::is_user_terminal_message(msg);
+                let role = if is_terminal {
+                    t.terminal_mode_badge()
+                } else if msg.role == Speaker::User {
                     t.context_user()
                 } else if msg.tool_calls.is_some() {
                     t.context_calls()
@@ -705,11 +727,16 @@ impl UtterApp {
                 } else {
                     t.context_assistant()
                 };
-                let snippet = msg
-                    .tool_calls
-                    .as_ref()
-                    .and_then(|c| c.first())
-                    .map_or(msg.content.as_str(), |c| c.name.as_str());
+                let snippet = if is_terminal {
+                    msg.tool_info
+                        .as_ref()
+                        .map_or(msg.content.as_str(), |i| i.args.as_str())
+                } else {
+                    msg.tool_calls
+                        .as_ref()
+                        .and_then(|c| c.first())
+                        .map_or(msg.content.as_str(), |c| c.name.as_str())
+                };
                 let label = format!(
                     "{} · {}  {}",
                     i + 1,

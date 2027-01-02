@@ -1,0 +1,74 @@
+{
+  "id": "inception",
+  "name": "Inception",
+  "order": 44,
+  "baseUrl": "https://api.inceptionlabs.ai/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "mercury-3"
+  },
+  "source": "inception",
+  "models": {
+    "mercury-2": {
+      "name": "Mercury 2",
+      "contextWindow": 128000,
+      "maxTokens": 50000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.25,
+        "output": 0.75,
+        "cacheRead": 0.025
+      }
+    },
+    "mercury-2.5": {
+      "name": "Mercury 2.5",
+      "contextWindow": 260000,
+      "maxTokens": 65536,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.2,
+        "output": 0.75,
+        "cacheRead": 0.02
+      }
+    },
+    "mercury-3": {
+      "name": "Mercury 3",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.35,
+        "cacheRead": 0.01
+      }
+    },
+    "mercury-edit-2": {
+      "name": "Mercury Edit 2",
+      "contextWindow": 32000,
+      "maxTokens": 8192,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": false,
+      "pricing": {
+        "input": 0.25,
+        "output": 0.75,
+        "cacheRead": 0.025
+      }
+    }
+  }
+}

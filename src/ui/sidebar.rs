@@ -277,6 +277,7 @@ impl UtterApp {
         let sr_eased = ease_glide(self.search_anim);
         let search_fp = ease_glide(self.sidebar_search_focus_anim);
         let has_query = !self.search_query.trim().is_empty();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         self.refresh_sidebar_search(cx);
         self.rebuild_sidebar_display_rows();
         self.reveal_renaming_row(cx);
@@ -531,6 +532,8 @@ impl UtterApp {
                         let hp_clear = self.hover_p("sb:search-clear", HOVER_ICON, cx);
                         let hp_books = self.hover_p("sb:search-books", HOVER_ICON, cx);
                         let book_on = self.search_book_bodies;
+                        let bw = theme.border_width();
+                        let sb_border = theme.composer_card_border(search_fp);
                         let search_view = self.search_input.update(cx, |ti, cx| {
                             ti.render_styled(theme, window, cx, px(28.0), typography::SM, caret)
                                 .into_any_element()
@@ -548,14 +551,11 @@ impl UtterApp {
                                         .gap_1()
                                         .pl_2p5()
                                         .pr_1()
-                                        .rounded(radius::MD)
-                                        .border(px(theme.border_width()))
-                                        .border_color(hover_mix(
-                                            theme.hairline(),
-                                            theme.accent,
-                                            search_fp,
-                                        ))
+                                        .rounded(radius::LG)
+                                        .border(px(bw))
+                                        .border_color(sb_border)
                                         .bg(theme.focus_fill(theme.surface, search_fp))
+                                        .shadow(theme.shadow_glass_pill(search_fp))
                                         .child(Icon::Search.render(
                                             px(14.0),
                                             hover_mix(theme.muted, theme.accent_ink, search_fp),
@@ -1111,7 +1111,7 @@ impl UtterApp {
                                                 move |this, rows: Range<usize>, window, cx| {
                                                     rows.map(|row| {
                                                         this.render_chat_row(
-                                                            row, theme, caret, window, cx,
+                                                            row, theme, caret, now_ms, window, cx,
                                                         )
                                                     })
                                                     .collect::<Vec<_>>()
@@ -1319,6 +1319,7 @@ impl UtterApp {
         row: usize,
         theme: UtterTheme,
         caret: bool,
+        now_ms: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1524,6 +1525,7 @@ impl UtterApp {
                 };
                 let id = chat.id.clone();
                 let title = chat.title.clone();
+                let updated_at = chat.updated_at;
                 let is_pinned = chat.pinned;
                 let grouped = chat.folder.is_some()
                     && !is_pinned
@@ -1533,11 +1535,18 @@ impl UtterApp {
                 let first_tag = chat.tags.first().cloned();
                 let extra_tags = chat.tags.len().saturating_sub(1);
                 let is_active = self.active_id.as_deref() == Some(id.as_str());
+                let is_running = self.generations.contains_key(&id);
+                let age_label = (updated_at > 0).then(|| {
+                    self.settings
+                        .language
+                        .sidebar_chat_age((now_ms - updated_at) / 1000)
+                });
                 if self.renaming_chat_id.as_deref() == Some(id.as_str()) {
                     let rename_view = self.rename_input.update(cx, |ti, cx| {
                         ti.render_styled(theme, window, cx, px(32.0), typography::MD, caret)
                             .into_any_element()
                     });
+                    let bw = theme.border_width();
                     return slot
                         .child(
                             div()
@@ -1546,11 +1555,11 @@ impl UtterApp {
                                 .flex_col()
                                 .justify_center()
                                 .flex_1()
-                                .rounded(radius::SM)
-                                .when(theme.contrast, |el| {
-                                    el.border(px(1.5)).border_color(theme.accent)
-                                })
+                                .rounded(radius::LG)
+                                .border(px(bw))
+                                .border_color(theme.composer_card_border(1.0))
                                 .bg(theme.surface)
+                                .shadow(theme.shadow_glass_pill(0.5))
                                 .child(rename_view),
                         )
                         .into_any_element();
@@ -1562,309 +1571,327 @@ impl UtterApp {
                 let row_id = SharedString::from(format!("chat-row-{id}"));
                 let show_actions = row_hp > 0.05;
                 let title_rename = show_actions.then(|| title.clone());
-                slot.child(
-                    div()
-                        .id(row_id)
-                        .cursor_pointer()
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .rounded(radius::MD)
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(if is_active {
-                                theme.border_strong()
+                let bw = theme.border_width();
+                let glass_border = theme.glass_border_color(row_hp * 0.45);
+                let row_content = div()
+                    .id(row_id)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(&row_hover_key, *hovered, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sidebar_chat_menu = None;
+                            this.select_chat(id_select.clone(), cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if this.has_blocking_modal() {
+                                return;
+                            }
+                            this.tab_context_menu = None;
+                            this.details_open = false;
+                            this.close_slash_palette();
+                            this.sidebar_chat_menu = Some(SidebarChatMenu {
+                                chat_id: id_menu.clone(),
+                                anchor: ev.position,
+                                opened_at: Instant::now(),
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .pl(if grouped { spacing::XXL } else { spacing::LG })
+                            .pr(if show_actions || is_running {
+                                spacing::XS
                             } else {
-                                hover_mix(gpui::rgba(0x00000000), theme.hairline(), row_hp)
+                                spacing::MD_PLUS
                             })
-                        })
-                        .bg(if is_active {
-                            let (opacity, _) = self.chrome_selection_reveal();
-                            hover_mix(theme.surface, theme.surface_2, opacity)
-                        } else {
-                            hover_mix(gpui::rgba(0x00000000), theme.surface, row_hp)
-                        })
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.set_hover(&row_hover_key, *hovered, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.sidebar_chat_menu = None;
-                                this.select_chat(id_select.clone(), cx);
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                if this.has_blocking_modal() {
-                                    return;
-                                }
-                                this.tab_context_menu = None;
-                                this.details_open = false;
-                                this.close_slash_palette();
-                                this.sidebar_chat_menu = Some(SidebarChatMenu {
-                                    chat_id: id_menu.clone(),
-                                    anchor: ev.position,
-                                    opened_at: Instant::now(),
-                                });
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2p5()
-                                .pl(if grouped {
-                                    spacing::SECTION
-                                } else {
-                                    spacing::MD_PLUS
-                                })
-                                .pr_1()
-                                .child(if is_forked {
+                            .when(is_forked, |el| {
+                                el.child(
                                     svg()
                                         .path("icons/git-branch.svg")
-                                        .size(px(15.0))
+                                        .size(px(14.0))
                                         .flex_shrink_0()
                                         .text_color(if is_active {
                                             theme.accent_ink
                                         } else {
                                             theme.muted
-                                        })
-                                        .into_any_element()
-                                } else {
-                                    Icon::Chat.render(
-                                        px(16.0),
-                                        if is_active {
-                                            theme.accent_ink
-                                        } else {
-                                            theme.muted
-                                        },
-                                        row_hp,
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(typography::MD)
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_active {
+                                        theme.fg
+                                    } else {
+                                        hover_mix(theme.muted, theme.fg, 0.16 + 0.84 * row_hp)
+                                    })
+                                    .child(title),
+                            )
+                            .when(!show_actions && !is_running, |el| {
+                                el.when_some(first_tag, |b, tag| {
+                                    let label = if extra_tags > 0 {
+                                        format!("#{tag} +{extra_tags}")
+                                    } else {
+                                        format!("#{tag}")
+                                    };
+                                    b.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(58.0))
+                                            .truncate()
+                                            .text_size(typography::CAPTION)
+                                            .text_color(with_alpha(theme.muted, 0.82))
+                                            .child(label),
                                     )
                                 })
+                                .when_some(age_label, |b, age| {
+                                    b.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(typography::CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(with_alpha(
+                                                theme.muted,
+                                                if is_active { 0.92 } else { 0.76 },
+                                            ))
+                                            .child(age),
+                                    )
+                                })
+                            }),
+                    )
+                    .when_some(self.generations.get(&id), |el, run| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .mr_3()
+                                .child(run.sidebar_marker.element(self, theme.fg, cx)),
+                        )
+                    })
+                    .when_some(title_rename, |el, title_rename| {
+                        let lang = self.settings.language;
+                        let id_pin = id.clone();
+                        let id_rename = id.clone();
+                        let pin_hover_key = format!("sb:pin:{id}");
+                        let pin_hp = self.hover_p(&pin_hover_key, HOVER_ICON, cx);
+                        let rename_hover_key = format!("sb:rename:{id}");
+                        let rename_hp = self.hover_p(&rename_hover_key, HOVER_ICON, cx);
+                        let del_hover_key = format!("sb:del:{id}");
+                        let del_hp = self.hover_p(&del_hover_key, HOVER_ICON, cx);
+                        let pin_id = SharedString::from(format!("chat-pin-{id}"));
+                        let rename_id = SharedString::from(format!("chat-rename-{id}"));
+                        let del_id = SharedString::from(format!("chat-del-{id}"));
+                        let id_delete = id;
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .pr_1()
+                                .flex_shrink_0()
+                                .opacity(row_hp)
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(typography::MD)
-                                        .font_weight(if is_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if is_active {
-                                            theme.fg
-                                        } else {
-                                            hover_mix(theme.muted, theme.fg, row_hp)
-                                        })
-                                        .child(title),
-                                )
-                                .when(!show_actions, |el| {
-                                    el.when_some(first_tag, |b, tag| {
-                                        let label = if extra_tags > 0 {
-                                            format!("#{tag} +{extra_tags}")
-                                        } else {
-                                            format!("#{tag}")
-                                        };
-                                        b.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .max_w(px(74.0))
-                                                .truncate()
-                                                .mr_1p5()
-                                                .text_size(typography::CAPTION)
-                                                .text_color(theme.muted)
-                                                .child(label),
+                                        .id(pin_id)
+                                        .hint(
+                                            if is_pinned {
+                                                lang.sidebar_unpin_chat()
+                                            } else {
+                                                lang.sidebar_pin_chat()
+                                            },
+                                            cx,
                                         )
-                                    })
-                                }),
-                        )
-                        .when_some(self.generations.get(&id), |el, run| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .mr_3()
-                                    .child(run.sidebar_marker.element(self, theme.fg, cx)),
-                            )
-                        })
-                        .when_some(title_rename, |el, title_rename| {
-                            let lang = self.settings.language;
-                            let id_pin = id.clone();
-                            let id_rename = id.clone();
-                            let pin_hover_key = format!("sb:pin:{id}");
-                            let pin_hp = self.hover_p(&pin_hover_key, HOVER_ICON, cx);
-                            let rename_hover_key = format!("sb:rename:{id}");
-                            let rename_hp = self.hover_p(&rename_hover_key, HOVER_ICON, cx);
-                            let del_hover_key = format!("sb:del:{id}");
-                            let del_hp = self.hover_p(&del_hover_key, HOVER_ICON, cx);
-                            let pin_id = SharedString::from(format!("chat-pin-{id}"));
-                            let rename_id = SharedString::from(format!("chat-rename-{id}"));
-                            let del_id = SharedString::from(format!("chat-del-{id}"));
-                            let id_delete = id;
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .pr_1()
-                                    .flex_shrink_0()
-                                    .opacity(row_hp)
-                                    .child(
-                                        div()
-                                            .id(pin_id)
-                                            .hint(
-                                                if is_pinned {
-                                                    lang.sidebar_unpin_chat()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .size(px(24.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(radius::SM)
+                                        .bg(hover_mix(
+                                            gpui::rgba(0x00000000),
+                                            theme.surface_2,
+                                            pin_hp,
+                                        ))
+                                        .on_hover(cx.listener(
+                                            move |this, hovered: &bool, _, cx| {
+                                                this.set_hover(&pin_hover_key, *hovered, cx);
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_pin_chat(&id_pin, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path(if is_pinned {
+                                                    "icons/pin-off.svg"
                                                 } else {
-                                                    lang.sidebar_pin_chat()
-                                                },
-                                                cx,
-                                            )
-                                            .cursor_pointer()
-                                            .flex()
-                                            .size(px(24.0))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(radius::SM)
-                                            .bg(hover_mix(
-                                                gpui::rgba(0x00000000),
-                                                theme.surface_2,
-                                                pin_hp,
-                                            ))
-                                            .on_hover(cx.listener(
-                                                move |this, hovered: &bool, _, cx| {
-                                                    this.set_hover(&pin_hover_key, *hovered, cx);
-                                                },
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_pin_chat(&id_pin, cx);
+                                                    "icons/pin.svg"
+                                                })
+                                                .size(px(12.5))
+                                                .text_color(if is_pinned {
+                                                    hover_mix(theme.accent_ink, theme.fg, pin_hp)
+                                                } else {
+                                                    hover_mix(theme.muted, theme.fg, pin_hp)
                                                 }),
-                                            )
-                                            .child(
-                                                svg()
-                                                    .path(if is_pinned {
-                                                        "icons/pin-off.svg"
-                                                    } else {
-                                                        "icons/pin.svg"
-                                                    })
-                                                    .size(px(12.5))
-                                                    .text_color(if is_pinned {
-                                                        hover_mix(
-                                                            theme.accent_ink,
-                                                            theme.fg,
-                                                            pin_hp,
-                                                        )
-                                                    } else {
-                                                        hover_mix(theme.muted, theme.fg, pin_hp)
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(rename_id)
-                                            .hint(lang.rename_chat(), cx)
-                                            .cursor_pointer()
-                                            .flex()
-                                            .size(px(24.0))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(radius::SM)
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.line,
-                                                    rename_hp,
-                                                ))
-                                            })
-                                            .bg(hover_mix(
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(rename_id)
+                                        .hint(lang.rename_chat(), cx)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .size(px(24.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(radius::SM)
+                                        .when(theme.contrast, |el| {
+                                            el.border(px(1.5)).border_color(hover_mix(
                                                 gpui::rgba(0x00000000),
-                                                theme.surface_2,
+                                                theme.line,
                                                 rename_hp,
                                             ))
-                                            .on_hover(cx.listener(
-                                                move |this, hovered: &bool, _, cx| {
-                                                    this.set_hover(&rename_hover_key, *hovered, cx);
-                                                },
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    if this.start_rename(
-                                                        id_rename.clone(),
-                                                        title_rename.clone(),
-                                                        cx,
-                                                    ) {
-                                                        let fh = this
-                                                            .rename_input
-                                                            .read(cx)
-                                                            .focus_handle
-                                                            .clone();
-                                                        fh.focus(window, cx);
-                                                    }
-                                                }),
-                                            )
-                                            .child(Icon::Rename.render(
-                                                px(13.0),
-                                                hover_mix(theme.muted, theme.fg, rename_hp),
-                                                rename_hp,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(del_id)
-                                            .hint(lang.delete_chat(), cx)
-                                            .cursor_pointer()
-                                            .flex()
-                                            .size(px(24.0))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(radius::SM)
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    gpui::rgba(0x00000000),
-                                                    theme.accent,
-                                                    del_hp,
-                                                ))
-                                            })
-                                            .bg(hover_mix(
+                                        })
+                                        .bg(hover_mix(
+                                            gpui::rgba(0x00000000),
+                                            theme.surface_2,
+                                            rename_hp,
+                                        ))
+                                        .on_hover(cx.listener(
+                                            move |this, hovered: &bool, _, cx| {
+                                                this.set_hover(&rename_hover_key, *hovered, cx);
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if this.start_rename(
+                                                    id_rename.clone(),
+                                                    title_rename.clone(),
+                                                    cx,
+                                                ) {
+                                                    let fh = this
+                                                        .rename_input
+                                                        .read(cx)
+                                                        .focus_handle
+                                                        .clone();
+                                                    fh.focus(window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .child(Icon::Rename.render(
+                                            px(13.0),
+                                            hover_mix(theme.muted, theme.fg, rename_hp),
+                                            rename_hp,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(del_id)
+                                        .hint(lang.delete_chat(), cx)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .size(px(24.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(radius::SM)
+                                        .when(theme.contrast, |el| {
+                                            el.border(px(1.5)).border_color(hover_mix(
                                                 gpui::rgba(0x00000000),
-                                                theme.accent_soft,
+                                                theme.accent,
                                                 del_hp,
                                             ))
-                                            .on_hover(cx.listener(
-                                                move |this, hovered: &bool, _, cx| {
-                                                    this.set_hover(&del_hover_key, *hovered, cx);
-                                                },
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.delete_chat(&id_delete, cx);
-                                                }),
-                                            )
-                                            .child(Icon::Trash.render(
-                                                px(13.0),
-                                                hover_mix(theme.muted, theme.accent_ink, del_hp),
-                                                del_hp,
-                                            )),
-                                    ),
-                            )
-                        }),
-                )
-                .into_any_element()
+                                        })
+                                        .bg(hover_mix(
+                                            gpui::rgba(0x00000000),
+                                            theme.accent_soft,
+                                            del_hp,
+                                        ))
+                                        .on_hover(cx.listener(
+                                            move |this, hovered: &bool, _, cx| {
+                                                this.set_hover(&del_hover_key, *hovered, cx);
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.delete_chat(&id_delete, cx);
+                                            }),
+                                        )
+                                        .child(Icon::Trash.render(
+                                            px(13.0),
+                                            hover_mix(theme.muted, theme.accent_ink, del_hp),
+                                            del_hp,
+                                        )),
+                                ),
+                        )
+                    });
+
+                if is_active {
+                    let (opacity, _) = self.chrome_selection_reveal();
+                    let active_bg = hover_mix(theme.surface, theme.control_active_bg(), opacity);
+                    slot.child(
+                        row_content
+                            .flex_1()
+                            .rounded(radius::LG)
+                            .border(px(bw))
+                            .border_color(glass_border)
+                            .bg(active_bg)
+                            .shadow(theme.shadow_glass_pill(row_hp)),
+                    )
+                    .into_any_element()
+                } else {
+                    slot.child(
+                        row_content
+                            .flex_1()
+                            .rounded(radius::LG)
+                            .border(px(bw))
+                            .border_color(with_alpha(glass_border, row_hp * 0.78))
+                            .bg(hover_mix(
+                                gpui::rgba(0x00000000),
+                                theme.surface,
+                                row_hp * 0.88,
+                            ))
+                            .when(row_hp > 0.02, |el| {
+                                el.shadow(scale_shadows(
+                                    &theme.shadow_glass_pill(0.0),
+                                    row_hp * 0.72,
+                                ))
+                            }),
+                    )
+                    .into_any_element()
+                }
             }
         }
     }
@@ -2250,6 +2277,7 @@ impl UtterApp {
         let title_rename = chat.title.clone();
         let cid_del = chat.id.clone();
 
+        let menu_bw = theme.border_width();
         let mut card = div()
             .id("sidebar-chat-menu-card")
             .occlude()
@@ -2259,9 +2287,9 @@ impl UtterApp {
             .opacity(p)
             .w(px(menu_w))
             .p(px(5.0))
-            .rounded(radius::MD)
-            .border(px(theme.border_width()))
-            .border_color(theme.border_strong())
+            .rounded(radius::LG)
+            .border(px(menu_bw))
+            .border_color(theme.glass_border_color(0.25))
             .bg(theme.surface)
             .shadow(scale_shadows(&theme.shadow_lg(), p))
             .flex()

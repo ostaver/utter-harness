@@ -463,6 +463,59 @@ where
     )
 }
 
+/// Returns `true` for standalone user-initiated `!!` terminal runs.
+pub(crate) fn is_user_terminal_message(m: &Message) -> bool {
+    m.role == Role::Tool
+        && m.tool_call_id.is_none()
+        && m.tool_info
+            .as_ref()
+            .is_some_and(|info| info.name == "terminal")
+}
+
+/// Formats a completed user-initiated `!!` terminal run as structured user
+/// context so every provider sees the command, working directory, exit status,
+/// and output without needing an assistant `tool_call_id`.
+pub(crate) fn format_user_terminal_for_model(m: &Message) -> String {
+    let info = m.tool_info.as_ref();
+    let cmd = info.map_or("", |i| i.args.as_str()).trim();
+    let cwd = info
+        .and_then(|i| i.target_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let status = info
+        .and_then(|i| i.summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if m.error.unwrap_or(false) {
+            "error"
+        } else {
+            "ok"
+        });
+    let output = m.content.trim();
+    let mut out = String::from("<user_terminal_command>\n");
+    if !cmd.is_empty() {
+        out.push_str("command: ");
+        out.push_str(cmd);
+        out.push('\n');
+    }
+    if let Some(dir) = cwd {
+        out.push_str("cwd: ");
+        out.push_str(dir);
+        out.push('\n');
+    }
+    out.push_str("status: ");
+    out.push_str(status);
+    out.push_str("\noutput:\n");
+    if output.is_empty() {
+        out.push_str("(no output)\n");
+    } else {
+        out.push_str(output);
+        out.push('\n');
+    }
+    out.push_str("</user_terminal_command>");
+    out
+}
+
 pub(crate) fn build_model_messages_with_reasoning<F, R>(
     messages: &[Message],
     compaction: Option<&CompactionState>,
@@ -488,7 +541,20 @@ where
     let recent_raw: Vec<ModelMessage> = active_slice
         .iter()
         .filter(|m| filter.includes(m, exclude_id))
-        .map(|m| {
+        .filter_map(|m| {
+            if is_user_terminal_message(m) {
+                if m.tool_info.as_ref().is_some_and(|i| i.running) {
+                    return None;
+                }
+                return Some(ModelMessage {
+                    role: Role::User,
+                    content: format_user_terminal_for_model(m),
+                    images: Vec::new(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    responses_reasoning: None,
+                });
+            }
             let tool_calls = m
                 .tool_calls
                 .as_ref()
@@ -515,14 +581,14 @@ where
                 .then(|| reasoning_for(m))
                 .flatten()
                 .filter(|items| !items.0.is_empty());
-            ModelMessage {
+            Some(ModelMessage {
                 role: m.role,
                 content,
                 images,
                 tool_call_id: m.tool_call_id.clone(),
                 tool_calls,
                 responses_reasoning,
-            }
+            })
         })
         .filter(|m| {
             !m.content.trim().is_empty()
@@ -852,5 +918,88 @@ mod regression_tests {
         ));
         assert!(should_auto_compact(245_000, Some(1_000_000), Some(272_000)));
         assert!(!should_auto_compact(0, Some(16_384), None));
+    }
+
+    #[test]
+    fn user_terminal_messages_are_forwarded_to_model_including_errors() {
+        let terminal_err = Message {
+            id: "t1".into(),
+            role: Role::Tool,
+            content: "[stderr]\nhey : not recognized".into(),
+            created_at: None,
+            error: Some(true),
+            interruption: None,
+            notice: None,
+            thinking: None,
+            thought_ms: None,
+            work_ms: None,
+            model: None,
+            reasoning_effort: None,
+            usage: None,
+            tokens_per_second: None,
+            attachments: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_info: Some(crate::models::ToolInfo {
+                name: "terminal".into(),
+                args: "hey".into(),
+                running: false,
+                is_error: true,
+                summary: Some("exit 1".into()),
+                target_path: Some("C:\\Users\\filip".into()),
+                ..Default::default()
+            }),
+        };
+        let mut terminal_running = terminal_err.clone();
+        terminal_running.id = "t2".into();
+        terminal_running.tool_info.as_mut().unwrap().running = true;
+
+        let user_followup = Message {
+            id: "u1".into(),
+            role: Role::User,
+            content: "do you see the error?".into(),
+            created_at: None,
+            error: None,
+            interruption: None,
+            notice: None,
+            thinking: None,
+            thought_ms: None,
+            work_ms: None,
+            model: None,
+            reasoning_effort: None,
+            usage: None,
+            tokens_per_second: None,
+            attachments: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_info: None,
+        };
+
+        let out = build_model_messages(
+            &[terminal_err.clone(), terminal_running, user_followup],
+            None,
+            |m| m.content.clone(),
+            None,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].role, Role::User);
+        assert!(out[0].content.contains("<user_terminal_command>"));
+        assert!(out[0].content.contains("command: hey"));
+        assert!(out[0].content.contains("status: exit 1"));
+        assert!(out[0].content.contains("hey : not recognized"));
+        assert_eq!(out[1].content, "do you see the error?");
+
+        // ContextFilter can exclude a specific terminal command.
+        let mut filter = ContextFilter::default();
+        filter.messages.insert("t1".into());
+        let filtered = build_model_messages_with_reasoning(
+            &[terminal_err],
+            None,
+            |m| (m.content.clone(), Vec::new()),
+            |_| None,
+            None,
+            &filter,
+        );
+        assert!(filtered.is_empty());
     }
 }

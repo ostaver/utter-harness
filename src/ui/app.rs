@@ -140,7 +140,6 @@ pub struct PendingApproval {
     pub can_allow_session: bool,
     pub can_allow_always: bool,
     pub responder: flume::Sender<ApprovalOutcome>,
-    pub requested_at: Instant,
 }
 
 pub struct PendingImport {
@@ -856,6 +855,8 @@ pub struct UtterApp {
     pub mcp_manager: Arc<crate::harness::McpManager>,
     pub pending_approval: Option<PendingApproval>,
     pub last_focused_approval_id: Option<String>,
+    /// Lightweight per-chat working directory for `!!` inline terminal commands (0 idle processes).
+    pub(super) terminal_cwds: HashMap<String, PathBuf>,
 
     // Scroll & toast
     pub messages_scroll: ListState,
@@ -1487,7 +1488,6 @@ impl UtterApp {
             let mut wait = INTERVAL;
             let mut last_caret = false;
             let mut last_status_second = None;
-            let mut last_approval_second = None;
             loop {
                 smol::future::race(
                     async {
@@ -1541,21 +1541,13 @@ impl UtterApp {
                             now.saturating_duration_since(run.started).as_secs(),
                         )
                     });
-                    let approval_second = this.pending_approval.as_ref().map(|approval| {
-                        now.saturating_duration_since(approval.requested_at)
-                            .as_secs()
-                    });
                     let mut should_notify =
                         (mode.animated() && this.input_focused_last_render && caret != last_caret)
                             || (!mode.animated()
                                 && status_second.is_some()
-                                && status_second != last_status_second)
-                            || approval_second.is_some_and(|_| {
-                                mode.animated() || approval_second != last_approval_second
-                            });
+                                && status_second != last_status_second);
                     last_caret = caret;
                     last_status_second = status_second;
-                    last_approval_second = approval_second;
 
                     // Wake at the semantic expiry, not repeatedly during the hold.
                     if let Some((_, started)) = &this.copied_feedback {
@@ -1791,6 +1783,7 @@ impl UtterApp {
             mcp_manager,
             pending_approval: None,
             last_focused_approval_id: None,
+            terminal_cwds: HashMap::new(),
             messages_scroll: ListState::new(0, ListAlignment::Top, px(400.0)),
             message_list_width: Pixels::ZERO,
             message_list_chat: None,
@@ -2411,6 +2404,12 @@ impl UtterApp {
         {
             return Some(text.quick_overlay_draft());
         }
+        if let Some(cmd) = crate::harness::shell::parse_terminal_bang(prompt) {
+            if cmd.is_empty() {
+                return Some(text.terminal_empty_command());
+            }
+            return None;
+        }
         if parse_slash_command(prompt)
             .is_none_or(|p| slash_command_requires_inference(p.id, &p.args))
             && let Some(status) = self.inference_blocker(target)
@@ -2438,6 +2437,11 @@ impl UtterApp {
         self.tab_context_menu = None;
         if let Some(parsed) = parse_slash_command(&prompt) {
             self.submit_slash_command(parsed.id, &parsed.args, cx);
+        } else if let Some(cmd) = crate::harness::shell::parse_terminal_bang(&prompt) {
+            if !self.run_terminal_bang_command(cmd.to_string(), cx) {
+                return false;
+            }
+            self.messages_scroll.set_follow_mode(FollowMode::Tail);
         } else {
             if self.settings.chat_start_suggestions && self.settings.personalized_starters {
                 crate::harness::suggestions::observe(&mut self.settings.starter_topics, &prompt);
@@ -5452,6 +5456,16 @@ impl UtterApp {
             return;
         }
         let trimmed = self.composer_input.read(cx).value.trim().to_string();
+        if self.editing_message_id.is_none()
+            && let Some(cmd) = crate::harness::shell::parse_terminal_bang(&trimmed)
+        {
+            let cmd = cmd.to_string();
+            self.close_slash_palette();
+            if self.run_terminal_bang_command(cmd, cx) {
+                self.composer_input.update(cx, |ti, cx| ti.clear(cx));
+            }
+            return;
+        }
         if let Some(parsed) = parse_slash_command(&trimmed) {
             self.submit_slash_command(parsed.id, &parsed.args, cx);
             return;
@@ -5598,6 +5612,219 @@ impl UtterApp {
             crate::harness::suggestions::observe(&mut self.settings.starter_topics, &prompt);
         }
         self.append_prompt(prompt, attachments, overrides, cx);
+        true
+    }
+
+    /// Resolves the working directory for `!!` inline terminal commands:
+    /// per-chat `cd` state → active project/trusted folder → home dir → current dir.
+    pub(super) fn resolve_terminal_cwd(&self, chat_id: Option<&str>) -> PathBuf {
+        if let Some(id) = chat_id
+            && let Some(dir) = self.terminal_cwds.get(id)
+            && dir.is_dir()
+        {
+            return dir.clone();
+        }
+        if let Some(root) = self
+            .chat_permissions(chat_id)
+            .roots()
+            .iter()
+            .find(|p| p.is_dir())
+        {
+            return root.clone();
+        }
+        dirs::home_dir()
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+            .unwrap_or_else(crate::storage::data_dir)
+    }
+
+    /// Executes a user-initiated `!! <command>` locally using the OS's
+    /// lightweight built-in shell (`PowerShell` on Windows, `/bin/sh` on Unix)
+    /// with 0 idle memory, env scrubbing, timeout, and Stop cancellation.
+    pub(super) fn run_terminal_bang_command(
+        &mut self,
+        command: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let command = command.trim().to_string();
+        if command.is_empty() {
+            let msg = self.settings.language.terminal_empty_command();
+            self.show_toast(msg, None, cx);
+            return false;
+        }
+        if !self.guard_submit(cx) {
+            return false;
+        }
+        let now = Utc::now().timestamp_millis();
+        self.ensure_composer_chat(now);
+        let Some(chat_id) = self.active_id.clone() else {
+            return false;
+        };
+        let cwd = self.resolve_terminal_cwd(Some(&chat_id));
+        let new_chat = self.settings.language.new_chat();
+        let msg_id = Uuid::new_v4().to_string();
+
+        // Fast path: standalone `cd` updates this chat's lightweight working
+        // directory in memory without spawning a persistent shell process.
+        if let Some(target_arg) = crate::harness::shell::parse_pure_cd(&command) {
+            let (is_err, content, summary, recorded_cwd) =
+                match crate::harness::shell::resolve_cd_target(&cwd, target_arg) {
+                    Ok(next_dir) => {
+                        let shown = next_dir.to_string_lossy().into_owned();
+                        self.terminal_cwds.insert(chat_id.clone(), next_dir);
+                        (false, shown.clone(), "exit 0".to_string(), shown)
+                    }
+                    Err(err_msg) => (
+                        true,
+                        err_msg,
+                        "exit 1".to_string(),
+                        cwd.to_string_lossy().into_owned(),
+                    ),
+                };
+            let msg = Message {
+                id: msg_id.clone(),
+                role: Role::Tool,
+                content,
+                created_at: Some(now),
+                error: is_err.then_some(true),
+                interruption: None,
+                notice: None,
+                thinking: None,
+                thought_ms: None,
+                work_ms: None,
+                model: None,
+                reasoning_effort: None,
+                usage: None,
+                tokens_per_second: None,
+                attachments: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_info: Some(crate::models::ToolInfo {
+                    name: "terminal".to_string(),
+                    args: command.clone(),
+                    running: false,
+                    is_error: is_err,
+                    summary: Some(summary),
+                    duration_ms: Some(0),
+                    target_path: Some(recorded_cwd),
+                    ..Default::default()
+                }),
+            };
+            if let Some(chat) = self.chat_mut(&chat_id) {
+                if chat.messages.is_empty() && chat.title == new_chat {
+                    chat.title = title_from(&format!("!! {command}"));
+                }
+                chat.messages.push(msg);
+                chat.updated_at = now;
+            }
+            self.expanded_tools.insert(msg_id);
+            self.cancel_tail_glide();
+            self.messages_scroll.set_follow_mode(FollowMode::Tail);
+            self.persist();
+            cx.notify();
+            return true;
+        }
+
+        let msg = Message {
+            id: msg_id.clone(),
+            role: Role::Tool,
+            content: String::new(),
+            created_at: Some(now),
+            error: None,
+            interruption: None,
+            notice: None,
+            thinking: None,
+            thought_ms: None,
+            work_ms: None,
+            model: None,
+            reasoning_effort: None,
+            usage: None,
+            tokens_per_second: None,
+            attachments: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_info: Some(crate::models::ToolInfo {
+                name: "terminal".to_string(),
+                args: command.clone(),
+                running: true,
+                is_error: false,
+                summary: None,
+                diff: None,
+                duration_ms: None,
+                target_path: Some(cwd.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+        };
+        if let Some(chat) = self.chat_mut(&chat_id) {
+            if chat.messages.is_empty() && chat.title == new_chat {
+                chat.title = title_from(&format!("!! {command}"));
+            }
+            chat.messages.push(msg);
+            chat.updated_at = now;
+        }
+        self.expanded_tools.insert(msg_id.clone());
+        if self.settings.motion.expressive() {
+            self.star_border.trigger_pulse();
+        }
+        let token = self.begin_generation(
+            &chat_id,
+            AgentPhase::Writing,
+            super::generation::GenerationStatus::Terminal,
+            Some(msg_id.clone()),
+        );
+        if self.active_id.as_deref() == Some(&chat_id) {
+            self.cancel_tail_glide();
+            self.messages_scroll.set_follow_mode(FollowMode::Tail);
+        }
+        self.persist();
+        cx.notify();
+
+        let cancel = token.clone();
+        let timeout_s = self.settings.shell_timeout_s.clamp(5, 300);
+        let rt = self.rt.clone();
+        let (tx, rx) = flume::bounded(1);
+        rt.spawn_blocking(move || {
+            let started = Instant::now();
+            let result =
+                crate::harness::shell::run_terminal_command(&command, &cwd, timeout_s, &cancel);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = tx.send((result, elapsed_ms));
+        });
+
+        let finish_chat_id = chat_id;
+        let finish_msg_id = msg_id;
+        cx.spawn(async move |this, cx| {
+            let Ok((result, elapsed_ms)) = rx.recv_async().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !this.is_current(&finish_chat_id, &token) {
+                    return;
+                }
+                this.generations.remove(&finish_chat_id);
+                let finished_at = Utc::now().timestamp_millis();
+                if let Some(chat) = this.chat_mut(&finish_chat_id)
+                    && let Some(msg) = chat
+                        .messages
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.id == finish_msg_id)
+                {
+                    msg.content = result.content;
+                    msg.error = result.is_error.then_some(true);
+                    if let Some(info) = msg.tool_info.as_mut() {
+                        info.running = false;
+                        info.is_error = result.is_error;
+                        info.summary = result.summary;
+                        info.duration_ms = Some(elapsed_ms);
+                    }
+                    chat.updated_at = finished_at;
+                }
+                this.persist();
+                cx.notify();
+            });
+        })
+        .detach();
         true
     }
 

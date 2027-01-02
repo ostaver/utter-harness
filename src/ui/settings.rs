@@ -914,7 +914,7 @@ pub fn settings_search_catalog(text: Language) -> Vec<SettingsSearchEntry> {
             tab: SettingsTab::Providers,
             title: text.provider_connection(),
             description: text.settings_sub_providers(),
-            keywords: "provider subscriptions plans profiles saved connections add switch remove chatgpt oauth sign in api key openai anthropic claude gemini google xai grok mistral openrouter deepseek groq moonshot zai minimax together fireworks cerebras nvidia github copilot opencode go subq local ollama llama.cpp custom base url preset",
+            keywords: "provider subscriptions plans profiles saved connections add switch remove chatgpt oauth sign in api key openai anthropic claude gemini google xai grok mistral openrouter deepseek groq moonshot kimi zai minimax together fireworks cerebras nvidia github copilot opencode go zen subq coding token plan alibaba qwen volcengine stepfun tencent xiaomi synthetic ollama cloud poe chutes perplexity cohere deepinfra huggingface siliconflow venice sambanova novita baseten nebius inception vercel requesty kilo nanogpt helicone aimlapi zenmux digitalocean scaleway ovhcloud friendli upstage arcee morph vultr local ollama llama.cpp custom base url preset",
         },
         SettingsSearchEntry {
             id: "web-search",
@@ -5838,11 +5838,17 @@ impl UtterApp {
     ) -> Div {
         let text = self.settings.language;
         let mut rows = div().flex().flex_col().gap_3();
-        for provider in crate::providers::registry::api_presets() {
-            let (plan, hint) = match provider.id {
-                "github-copilot" => (indicators.copilot, text.provider_copilot_hint()),
-                "opencode-go" => (indicators.go, text.provider_go_hint()),
-                _ => continue,
+        for &plan_id in SUBSCRIPTION_PLAN_IDS {
+            let Some(provider) =
+                crate::providers::registry::api_presets().find(|p| p.id == plan_id)
+            else {
+                continue;
+            };
+            let plan = indicators.plan(provider.id);
+            let hint: SharedString = match provider.id {
+                "github-copilot" => text.provider_copilot_hint().into(),
+                "opencode-go" => text.provider_go_hint().into(),
+                _ => text.provider_plan_key_hint(provider.label).into(),
             };
             let action = self.provider_button(
                 format!("set:plan:{}", provider.id),
@@ -7837,11 +7843,28 @@ struct TokenPlan {
     profile: Option<PlanProfile>,
 }
 
+const SUBSCRIPTION_PLAN_IDS: &[&str] = &[
+    "github-copilot",
+    "opencode-go",
+    "opencode-zen",
+    "zai-coding-plan",
+    "minimax-coding-plan",
+    "kimi-code",
+    "alibaba-coding-plan",
+    "volcengine-coding-plan",
+    "stepfun-step-plan",
+    "tencent-token-plan",
+    "xiaomi-token-plan",
+    "synthetic",
+    "ollama-cloud",
+    "poe",
+    "chutes",
+];
+
 #[derive(Default)]
 struct ProviderIndicators {
     chatgpt: bool,
-    copilot: TokenPlan,
-    go: TokenPlan,
+    plans: std::collections::BTreeMap<&'static str, TokenPlan>,
     local: bool,
     api_key: bool,
 }
@@ -7875,18 +7898,22 @@ impl ProviderIndicators {
     }
 
     fn subscriptions(&self) -> bool {
-        self.chatgpt || self.copilot.configured || self.go.configured
+        self.chatgpt || self.plans.values().any(|plan| plan.configured)
+    }
+
+    fn plan(&self, id: &str) -> TokenPlan {
+        self.plans.get(id).copied().unwrap_or_default()
     }
 
     fn record(&mut self, base: &str, authorized: bool, profile: PlanProfile) {
-        let plan = match crate::providers::registry::resolve(base).map(|p| p.id) {
-            Some("github-copilot") => &mut self.copilot,
-            Some("opencode-go") => &mut self.go,
-            _ => {
-                self.api_key |= authorized || crate::models::is_loopback_provider(base);
-                return;
-            }
+        let Some(provider_id) = crate::providers::registry::resolve(base)
+            .map(|p| p.id)
+            .filter(|id| SUBSCRIPTION_PLAN_IDS.contains(id))
+        else {
+            self.api_key |= authorized || crate::models::is_loopback_provider(base);
+            return;
         };
+        let plan = self.plans.entry(provider_id).or_default();
         // Prefer the active connection, but never let a blank duplicate hide
         // an authorized account at the same endpoint.
         if plan.profile.is_none() || (authorized && !plan.configured) {
@@ -8111,12 +8138,17 @@ mod settings_ui {
         settings.api_profiles = vec![
             account("https://api.githubcopilot.com/"),
             account("https://opencode.ai/inference/go/v1"),
+            account("https://api.z.ai/api/coding/paas/v4"),
         ];
         let plans = ProviderIndicators::new(&settings, &env);
         assert!(plans.subscriptions() && !plans.api_key);
-        assert!(plans.copilot.configured && plans.go.configured);
-        assert_eq!(plans.copilot.profile, Some(PlanProfile::Saved(0)));
-        assert_eq!(plans.go.profile, Some(PlanProfile::Saved(1)));
+        let copilot = plans.plan("github-copilot");
+        let go = plans.plan("opencode-go");
+        let zai_plan = plans.plan("zai-coding-plan");
+        assert!(copilot.configured && go.configured && zai_plan.configured);
+        assert_eq!(copilot.profile, Some(PlanProfile::Saved(0)));
+        assert_eq!(go.profile, Some(PlanProfile::Saved(1)));
+        assert_eq!(zai_plan.profile, Some(PlanProfile::Saved(2)));
 
         settings.api_profiles.push(account("https://other.example"));
         let mixed = ProviderIndicators::new(&settings, &env);

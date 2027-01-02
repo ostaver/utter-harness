@@ -15,11 +15,12 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GenerationStatus {
     Generating,
     Compacting,
     ToolRound,
+    Terminal,
 }
 
 impl GenerationStatus {
@@ -28,6 +29,7 @@ impl GenerationStatus {
             Self::Generating => language.status_generating(),
             Self::Compacting => language.status_compacting(),
             Self::ToolRound => language.status_tool_round(),
+            Self::Terminal => language.status_terminal(),
         }
     }
 }
@@ -178,6 +180,25 @@ impl UtterApp {
         let Some(pos) = chat.messages.iter().rposition(|m| m.id == assistant) else {
             return;
         };
+        if run.status == GenerationStatus::Terminal {
+            let msg = &mut chat.messages[pos];
+            if let Some(info) = &mut msg.tool_info
+                && info.running
+            {
+                info.running = false;
+                info.is_error = true;
+                let notice = Notice::ToolCancelled;
+                let english = notice.render(Language::English).into_owned();
+                info.summary = Some(english.clone());
+                info.duration_ms = Some(run.started.elapsed().as_millis() as u64);
+                msg.error = Some(true);
+                if msg.content.trim().is_empty() {
+                    msg.content = english;
+                }
+                msg.notice = Some(notice);
+            }
+            return;
+        }
         if run.in_tools {
             for msg in &mut chat.messages[pos + 1..] {
                 if let Some(info) = &mut msg.tool_info
@@ -336,5 +357,30 @@ mod tests {
             settle_replacement(&mut legacy, "old", false, Language::DevTerms).as_deref(),
             Some("The model reached its token limit.")
         );
+    }
+
+    #[test]
+    fn terminal_generation_status_and_identity_behave_cleanly() {
+        assert_eq!(
+            GenerationStatus::Terminal.label(Language::English),
+            "Running command"
+        );
+        assert_eq!(
+            GenerationStatus::Terminal.label(Language::DevTerms),
+            "⟦status.terminal⟧"
+        );
+        let first = Generation::new(
+            AgentPhase::Writing,
+            GenerationStatus::Terminal,
+            Some("term-1".into()),
+        );
+        let replacement = Generation::new(
+            AgentPhase::Writing,
+            GenerationStatus::Terminal,
+            Some("term-2".into()),
+        );
+        let old_token = first.cancel.clone();
+        assert!(first.owns(&old_token));
+        assert!(!replacement.owns(&old_token));
     }
 }

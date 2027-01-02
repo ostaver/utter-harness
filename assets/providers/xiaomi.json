@@ -1,0 +1,68 @@
+{
+  "id": "xiaomi",
+  "name": "Xiaomi",
+  "order": 47,
+  "baseUrl": "https://api.xiaomimimo.com/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "mimo-v2.6-flash"
+  },
+  "source": "xiaomi",
+  "models": {
+    "mimo-v2.6-flash": {
+      "name": "MiMo-V2.6-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.14,
+        "output": 0.28,
+        "cacheRead": 0.0028
+      }
+    },
+    "mimo-v2.6-pro": {
+      "name": "MiMo-V2.6-Pro",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.435,
+        "output": 0.87,
+        "cacheRead": 0.0036
+      }
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+      "name": "MiMo-V2.6-Pro-UltraSpeed",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 4.35,
+        "output": 8.7,
+        "cacheRead": 0.036
+      }
+    }
+  }
+}

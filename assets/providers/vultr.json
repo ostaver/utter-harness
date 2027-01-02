@@ -1,0 +1,175 @@
+{
+  "id": "vultr",
+  "name": "Vultr",
+  "order": 62,
+  "baseUrl": "https://api.vultrinference.com/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "deepseek-v4.1-flash"
+  },
+  "source": "vultr",
+  "models": {
+    "deepseek-v4.1-flash": {
+      "name": "DeepSeek V4.1 Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 384000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.15,
+        "output": 0.6
+      }
+    },
+    "glm-5.3": {
+      "name": "GLM-5.3",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.75,
+        "output": 3
+      }
+    },
+    "glm-5.3-flash": {
+      "name": "GLM-5.3-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.35
+      }
+    },
+    "mimo-v2.6-flash-rl": {
+      "name": "MiMo-V2.6-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.25
+      }
+    },
+    "mimo-v2.6-pro-rl": {
+      "name": "MiMo-V2.6-Pro",
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.4,
+        "output": 0.8
+      }
+    },
+    "nemotron-3-nano-omni-30b-a3b-reasoning": {
+      "name": "Nemotron 3 Nano Omni 30B A3B Reasoning",
+      "contextWindow": 262144,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.25
+      }
+    },
+    "nemotron-3.5-content-safety": {
+      "name": "Nemotron 3.5 Content Safety",
+      "contextWindow": 131072,
+      "maxTokens": 8192,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": false,
+      "pricing": {
+        "input": 0.05,
+        "output": 0.15
+      }
+    },
+    "qwen3.8-27b": {
+      "name": "Qwen3.8 27B",
+      "contextWindow": 262144,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.15,
+        "output": 1
+      }
+    },
+    "qwen3.8-flash-next": {
+      "name": "Qwen3.8 Flash Next",
+      "contextWindow": 262144,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.2
+      }
+    },
+    "qwen4-35b-a3b": {
+      "name": "Qwen4 35B-A3B",
+      "contextWindow": 1048576,
+      "maxTokens": 262144,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.06,
+        "output": 0.36,
+        "cacheRead": 0.03
+      }
+    }
+  }
+}

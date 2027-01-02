@@ -1,0 +1,243 @@
+{
+  "id": "cohere",
+  "name": "Cohere",
+  "order": 34,
+  "baseUrl": "https://api.cohere.ai/compatibility/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "command-a-reasoning-08-2025"
+  },
+  "source": "cohere",
+  "models": {
+    "c4ai-aya-expanse-32b": {
+      "name": "Aya Expanse 32B",
+      "contextWindow": 128000,
+      "maxTokens": 4000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": false,
+      "pricing": {
+        "input": 0.5,
+        "output": 1.5
+      }
+    },
+    "c4ai-aya-vision-32b": {
+      "name": "Aya Vision 32B",
+      "contextWindow": 16000,
+      "maxTokens": 4000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": false
+    },
+    "command-a-03-2025": {
+      "name": "Command A",
+      "contextWindow": 256000,
+      "maxTokens": 8000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 2.5,
+        "output": 10
+      }
+    },
+    "command-a-plus-05-2026": {
+      "name": "Command A Plus",
+      "contextWindow": 128000,
+      "maxTokens": 64000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "command-a-reasoning-08-2025": {
+      "name": "Command A Reasoning",
+      "contextWindow": 256000,
+      "maxTokens": 32000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.5,
+        "output": 10
+      }
+    },
+    "command-a-translate-08-2025": {
+      "name": "Command A Translate",
+      "contextWindow": 8000,
+      "maxTokens": 8000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 2.5,
+        "output": 10
+      }
+    },
+    "command-a-vision-07-2025": {
+      "name": "Command A Vision",
+      "contextWindow": 128000,
+      "maxTokens": 8000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": false,
+      "pricing": {
+        "input": 2.5,
+        "output": 10
+      }
+    },
+    "command-r-08-2024": {
+      "name": "Command R",
+      "contextWindow": 128000,
+      "maxTokens": 4000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.15,
+        "output": 0.6
+      }
+    },
+    "command-r-plus-08-2024": {
+      "name": "Command R+",
+      "contextWindow": 128000,
+      "maxTokens": 4000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 2.5,
+        "output": 10
+      }
+    },
+    "command-r7b-12-2024": {
+      "name": "Command R7B",
+      "contextWindow": 128000,
+      "maxTokens": 4000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.0375,
+        "output": 0.15
+      }
+    },
+    "command-r7b-arabic-02-2025": {
+      "name": "Command R7B Arabic",
+      "contextWindow": 128000,
+      "maxTokens": 4000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.0375,
+        "output": 0.15
+      }
+    },
+    "north-mini-code-1-0": {
+      "name": "North Mini Code",
+      "contextWindow": 256000,
+      "maxTokens": 64000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "north-mini-code-1.0": {
+      "name": "North Mini Code",
+      "contextWindow": 256000,
+      "maxTokens": 64000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "north-small-translate-09-2026": {
+      "name": "North Small Translate",
+      "contextWindow": 32768,
+      "maxTokens": 16000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": false
+    },
+    "north-small-translate-1.0": {
+      "name": "North Small Translate",
+      "contextWindow": 32768,
+      "maxTokens": 16000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": false
+    },
+    "tiny-aya-earth": {
+      "name": "Tiny Aya Earth",
+      "contextWindow": 8000,
+      "maxTokens": 8000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true
+    },
+    "tiny-aya-fire": {
+      "name": "Tiny Aya Fire",
+      "contextWindow": 8000,
+      "maxTokens": 8000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true
+    },
+    "tiny-aya-global": {
+      "name": "Tiny Aya Global",
+      "contextWindow": 8000,
+      "maxTokens": 8000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true
+    },
+    "tiny-aya-water": {
+      "name": "Tiny Aya Water",
+      "contextWindow": 8000,
+      "maxTokens": 8000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true
+    }
+  }
+}

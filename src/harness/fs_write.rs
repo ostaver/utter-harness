@@ -699,6 +699,195 @@ fn resolve_write_path(raw: &str, ctx: &ToolContext) -> std::path::PathBuf {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+fn count_line_endings(text: &str) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut crlf = 0usize;
+    let mut lf_only = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                crlf += 1;
+            } else {
+                lf_only += 1;
+            }
+        }
+    }
+    (crlf, lf_only)
+}
+
+/// Strips `\r` bytes that immediately precede `\n` (leaving lone `\r` intact).
+fn strip_crlf_to_lf(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("removing CR before LF preserves valid UTF-8")
+}
+
+/// Converts `\r\n` pairs to `\n` (leaving lone `\r` intact) and returns a
+/// mapping from every byte offset in the LF string (including EOF) back to the
+/// exact original byte offset in `text`.
+fn normalize_crlf_to_lf(text: &str) -> (String, Vec<u32>) {
+    debug_assert!(text.len() <= u32::MAX as usize);
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut orig_offsets = Vec::with_capacity(bytes.len() + 1);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            orig_offsets.push(i as u32);
+            out.push(b'\n');
+            i += 2;
+        } else {
+            orig_offsets.push(i as u32);
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    orig_offsets.push(bytes.len() as u32);
+    let lf = String::from_utf8(out).expect("removing CR before LF preserves valid UTF-8");
+    (lf, orig_offsets)
+}
+
+/// Chooses the line-ending style to use when splicing a caller-provided LF
+/// replacement into `text[span_start..span_end]`.
+fn line_ending_for_span(
+    text: &str,
+    span_start: usize,
+    span_end: usize,
+    file_default: LineEnding,
+) -> LineEnding {
+    let slice = &text[span_start..span_end];
+    let (span_crlf, span_lf) = count_line_endings(slice);
+    if span_crlf > 0 && span_lf == 0 {
+        return LineEnding::Crlf;
+    }
+    if span_lf > 0 && span_crlf == 0 {
+        return LineEnding::Lf;
+    }
+    if span_crlf > 0 && span_lf > 0 {
+        return if span_crlf >= span_lf {
+            LineEnding::Crlf
+        } else {
+            LineEnding::Lf
+        };
+    }
+    // Single-line match: inspect the newline ending this line before falling
+    // back to the file's dominant convention.
+    let bytes = text.as_bytes();
+    if let Some(rel_nl) = bytes[span_end..].iter().position(|&b| b == b'\n') {
+        let abs_nl = span_end + rel_nl;
+        if abs_nl > 0 && bytes[abs_nl - 1] == b'\r' {
+            return LineEnding::Crlf;
+        }
+        return LineEnding::Lf;
+    }
+    file_default
+}
+
+/// Finds non-overlapping original byte spans matching `old` in `text`.
+/// When the caller did not specify explicit `\r` characters and the file
+/// contains CRLF endings, matches against a CRLF-normalized view so edits
+/// based on `read_file` output match CRLF files losslessly and still detect
+/// ambiguity across mixed LF/CRLF regions.
+fn find_edit_spans(
+    text: &str,
+    old: &str,
+    explicit_cr: bool,
+    file_crlf: usize,
+) -> Vec<(usize, usize)> {
+    // A pattern without `\n` (and without `\r`) can never span a `\r\n`
+    // boundary, so direct matching is exact and avoids allocating a normalized
+    // copy + offset table on single-line edits of CRLF files.
+    if explicit_cr || file_crlf == 0 || !old.contains('\n') {
+        text.match_indices(old)
+            .map(|(start, m)| (start, start + m.len()))
+            .collect()
+    } else {
+        let (lf_text, orig_offsets) = normalize_crlf_to_lf(text);
+        lf_text
+            .match_indices(old)
+            .map(|(start, m)| {
+                (
+                    orig_offsets[start] as usize,
+                    orig_offsets[start + m.len()] as usize,
+                )
+            })
+            .collect()
+    }
+}
+
+fn line_ending_mismatch_note(
+    text: &str,
+    old: &str,
+    file_crlf: usize,
+    file_lf: usize,
+    explicit_cr: bool,
+) -> &'static str {
+    if explicit_cr {
+        if old.len() <= text.len().saturating_mul(2) {
+            let lf_old = strip_crlf_to_lf(old);
+            if !lf_old.is_empty() && strip_crlf_to_lf(text).contains(&lf_old) {
+                return match (file_crlf, file_lf) {
+                    (0, lf) if lf > 0 => {
+                        " (line-ending mismatch: file uses LF `\\n`, not CRLF `\\r\\n`)"
+                    }
+                    (crlf, 0) if crlf > 0 => {
+                        " (line-ending mismatch: file uses CRLF `\\r\\n`; omit `\\r` in old_string/new_string to match and preserve CRLF automatically)"
+                    }
+                    (crlf, lf) if crlf > 0 && lf > 0 => {
+                        " (line-ending mismatch: file mixes CRLF `\\r\\n` and LF `\\n` line endings)"
+                    }
+                    _ => "",
+                };
+            }
+        }
+        return "";
+    }
+    if file_crlf == 0
+        && file_lf == 0
+        && text.contains('\r')
+        && old.contains('\n')
+        && old.len() <= text.len()
+        && text.replace('\r', "\n").contains(old)
+    {
+        return " (line-ending mismatch: file uses CR `\\r` line endings)";
+    }
+    ""
+}
+
+/// Returns the 1-based starting line numbers for up to `max_items` sorted byte spans.
+fn match_line_numbers(text: &str, spans: &[(usize, usize)], max_items: usize) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::with_capacity(spans.len().min(max_items));
+    let mut line = 1usize;
+    let mut cursor = 0usize;
+    for &(start, _) in spans.iter().take(max_items) {
+        let clamped = start.min(bytes.len());
+        line += bytes[cursor..clamped]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        cursor = clamped;
+        lines.push(line);
+    }
+    lines
+}
+
 pub struct EditTool;
 
 impl Tool for EditTool {
@@ -707,7 +896,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &'static str {
-        "Edit a file by replacing an exact string match (old_string -> new_string). Fails with nearby candidates when old_string is not found. Set replace_all to replace every occurrence."
+        "Edit a file by replacing an exact string match (old_string -> new_string), automatically preserving CRLF/LF line endings. Fails with match line numbers when ambiguous or nearby candidates when not found. Set replace_all to replace every occurrence."
     }
 
     fn perm(&self) -> PermLevel {
@@ -761,32 +950,109 @@ impl Tool for EditTool {
         if truncated {
             return Ok(ToolResult::err("file is too large to edit safely (>2 MB)"));
         }
-        let count = text.matches(old).count();
+        if let Some(result) = ctx.interruption_result("edit") {
+            return Ok(result);
+        }
+        let explicit_cr = old.contains('\r') || new.contains('\r');
+        let (file_crlf, file_lf) = count_line_endings(&text);
+        let spans = find_edit_spans(&text, old, explicit_cr, file_crlf);
+        let count = spans.len();
         if count == 0 {
-            let hint = nearest_candidates(&text, old);
+            let line_ending_note =
+                line_ending_mismatch_note(&text, old, file_crlf, file_lf, explicit_cr);
+            let hint = match nearest_candidates_with_ctx(&text, old, Some(ctx)) {
+                Ok(hint) => hint,
+                Err(interrupted) => return Ok(*interrupted),
+            };
+            let suffix = if hint.is_empty() {
+                String::new()
+            } else {
+                format!(" {hint}")
+            };
             return Ok(ToolResult::err(format!(
-                "old_string not found in {}. {hint}",
+                "old_string not found in {}{line_ending_note}.{suffix}",
                 path.display()
             )));
         }
         if count > 1 && !replace_all {
+            const MAX_REPORTED_MATCH_LINES: usize = 10;
+            let line_nums = match_line_numbers(&text, &spans, MAX_REPORTED_MATCH_LINES);
+            let mut line_list = line_nums
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if count > MAX_REPORTED_MATCH_LINES {
+                line_list.push_str(", …");
+            }
             return Ok(ToolResult::err(format!(
-                "old_string occurs {count} times; add more context to make it unique or set replace_all"
+                "old_string occurs {count} times (lines {line_list}); add more context to make it unique or set replace_all"
             )));
         }
-        let replacements = if replace_all { count } else { 1 };
-        let growth = (new.len() as isize - old.len() as isize) * (replacements as isize);
-        let estimated = (text.len() as isize).saturating_add(growth);
-        if estimated > MAX_WRITE_BYTES as isize {
+        let target_spans: &[(usize, usize)] = if replace_all { &spans } else { &spans[..1] };
+        let replacements = target_spans.len();
+        let file_default = if file_crlf > 0 && file_crlf >= file_lf {
+            LineEnding::Crlf
+        } else {
+            LineEnding::Lf
+        };
+        let new_lf_count = if explicit_cr {
+            0
+        } else {
+            new.bytes().filter(|&b| b == b'\n').count()
+        };
+        let new_crlf_len = new.len().saturating_add(new_lf_count);
+        let needs_adaptation = !explicit_cr && new_lf_count > 0;
+        let mut span_endings = Vec::with_capacity(if needs_adaptation { replacements } else { 0 });
+        let mut any_crlf = false;
+        let mut removed_bytes = 0u64;
+        let mut added_bytes = 0u64;
+        for &(start, end) in target_spans {
+            let rep_len = if needs_adaptation {
+                let ending = line_ending_for_span(&text, start, end, file_default);
+                span_endings.push(ending);
+                if ending == LineEnding::Crlf {
+                    any_crlf = true;
+                    new_crlf_len
+                } else {
+                    new.len()
+                }
+            } else {
+                new.len()
+            };
+            removed_bytes = removed_bytes.saturating_add((end - start) as u64);
+            added_bytes = added_bytes.saturating_add(rep_len as u64);
+            // `final_len >= added_bytes` always holds since `removed_bytes <= text.len()`,
+            // so reject oversized results before allocating any expanded replacement string.
+            if added_bytes > MAX_WRITE_BYTES {
+                return Ok(ToolResult::err(
+                    "resulting file would exceed 2 MB safety limit",
+                ));
+            }
+        }
+        let final_len = (text.len() as u64)
+            .saturating_sub(removed_bytes)
+            .saturating_add(added_bytes);
+        if final_len > MAX_WRITE_BYTES {
             return Ok(ToolResult::err(
                 "resulting file would exceed 2 MB safety limit",
             ));
         }
-        let updated = if replace_all {
-            text.replace(old, new)
-        } else {
-            text.replacen(old, new, 1)
-        };
+        let crlf_new = any_crlf.then(|| new.replace('\n', "\r\n"));
+        let mut updated = String::with_capacity(final_len as usize);
+        let mut cursor = 0usize;
+        for (idx, &(start, end)) in target_spans.iter().enumerate() {
+            updated.push_str(&text[cursor..start]);
+            let replacement = if needs_adaptation && span_endings[idx] == LineEnding::Crlf {
+                crlf_new.as_deref().unwrap_or(new)
+            } else {
+                new
+            };
+            updated.push_str(replacement);
+            cursor = end;
+        }
+        updated.push_str(&text[cursor..]);
+        debug_assert_eq!(updated.len() as u64, final_len);
         let diff = match compute_unified_diff(&path.display().to_string(), &text, &updated) {
             DiffResult::Diff(d) => d,
             DiffResult::NoLineDiff => "(line-ending or trailing-newline change only)".into(),
@@ -831,51 +1097,400 @@ impl Tool for EditTool {
     }
 }
 
-/// Suggests up to 3 nearby lines when an exact match fails.
-/// Comparison is whitespace-insensitive (models often guess spacing wrong).
-fn nearest_candidates(text: &str, target: &str) -> String {
-    let first_line = target.lines().next().unwrap_or("").trim();
-    if first_line.is_empty() {
-        return String::new();
+const MAX_NORM_CHARS: usize = 200;
+const MAX_TOKEN_SCAN_CHARS: usize = 512;
+const MAX_TOKENS_PER_LINE: usize = 32;
+const MAX_CANDIDATE_EXCERPT_CHARS: usize = 160;
+const MAX_TARGET_SAMPLE_LINES: usize = 64;
+const MAX_ANCHORS: usize = 3;
+const MIN_SECONDARY_ANCHOR_CHARS: usize = 4;
+const MAX_PER_ANCHOR_CANDIDATES: usize = 128;
+const CANCEL_CHECK_INTERVAL: usize = 2048;
+
+fn normalize_for_match_into(s: &str, out: &mut String) -> usize {
+    out.clear();
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if !ch.is_whitespace() {
+            out.push(ch.to_ascii_lowercase());
+            count += 1;
+            if count >= MAX_NORM_CHARS {
+                break;
+            }
+        }
     }
-    let norm = |s: &str| -> String {
-        s.chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase()
+    count
+}
+
+fn normalize_for_match(s: &str) -> (String, usize) {
+    let mut out = String::with_capacity(s.len().min(MAX_NORM_CHARS));
+    let count = normalize_for_match_into(s, &mut out);
+    (out, count)
+}
+
+fn extract_match_token_hashes_into(s: &str, out: &mut Vec<(u64, u16)>) {
+    out.clear();
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut len = 0u16;
+    let mut buf = [0u8; 4];
+    for ch in s.chars().take(MAX_TOKEN_SCAN_CHARS) {
+        if ch.is_alphanumeric() || ch == '_' {
+            let lowered = ch.to_ascii_lowercase();
+            for &b in lowered.encode_utf8(&mut buf).as_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            len = len.saturating_add(1);
+        } else if len > 0 {
+            if len >= 2 {
+                out.push((hash, len));
+                if out.len() >= MAX_TOKENS_PER_LINE {
+                    len = 0;
+                    break;
+                }
+            }
+            hash = FNV_OFFSET;
+            len = 0;
+        }
+    }
+    if len >= 2 && out.len() < MAX_TOKENS_PER_LINE {
+        out.push((hash, len));
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+fn token_dice_permille(a: &[(u64, u16)], b: &[(u64, u16)]) -> Option<usize> {
+    if a.len() < 2 || b.len() < 2 {
+        return None;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut shared = 0usize;
+    let mut has_informative = false;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                if a[i].1 >= 3 {
+                    has_informative = true;
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    if shared < 2 || !has_informative {
+        return None;
+    }
+    let permille = (2000 * shared) / (a.len() + b.len());
+    (permille >= 550).then_some(permille)
+}
+
+fn fill_sorted_char_bigrams(s: &str, out: &mut Vec<u64>) {
+    out.clear();
+    let mut chars = s.chars();
+    let Some(mut prev) = chars.next() else {
+        return;
     };
-    let b = norm(first_line);
-    if b.is_empty() {
-        return String::new();
+    for ch in chars {
+        out.push(((prev as u64) << 32) | (ch as u64));
+        prev = ch;
     }
-    let mut scored: Vec<(usize, usize, &str)> = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let a = norm(line);
-        if a.is_empty() {
+    out.sort_unstable();
+}
+
+fn bigram_dice_permille(a: &[u64], b: &[u64]) -> Option<usize> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut shared = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let permille = (2000 * shared) / (a.len() + b.len());
+    (permille >= 650).then_some(permille)
+}
+
+fn truncate_excerpt(line: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    match line.char_indices().nth(max_chars) {
+        Some((idx, _)) => std::borrow::Cow::Owned(format!("{}…", &line[..idx])),
+        None => std::borrow::Cow::Borrowed(line),
+    }
+}
+
+struct MatchAnchor {
+    offset: usize,
+    norm: String,
+    norm_chars: usize,
+    token_hashes: Vec<(u64, u16)>,
+    bigrams: Vec<u64>,
+    /// For ASCII anchors with bigrams: `(byte, count)` pairs used as an exact
+    /// O(len) upper bound on shared bigrams to skip sorting non-matching lines.
+    ascii_hist: Vec<(u8, u8)>,
+}
+
+/// Suggests up to 3 nearby lines when an exact match fails.
+/// Picks up to 3 distinct informative anchor lines from `target` so paraphrased
+/// or highly duplicated single lines don't hide a matching multi-line block,
+/// scores candidates via normalized exact/substring, token Dice, and
+/// character-bigram similarity with reused scratch buffers, and reranks using
+/// surrounding lines for multi-line targets.
+fn nearest_candidates_with_ctx(
+    text: &str,
+    target: &str,
+    ctx: Option<&ToolContext>,
+) -> Result<String, Box<ToolResult>> {
+    let target_lines: Vec<&str> = target.lines().collect();
+    let sample_indices: Vec<usize> = if target_lines.len() <= MAX_TARGET_SAMPLE_LINES {
+        (0..target_lines.len()).collect()
+    } else {
+        let half = MAX_TARGET_SAMPLE_LINES / 2;
+        (0..half)
+            .chain((target_lines.len() - half)..target_lines.len())
+            .collect()
+    };
+    let target_norms: Vec<(usize, String, usize)> = sample_indices
+        .into_iter()
+        .map(|offset| {
+            let (norm, chars) = normalize_for_match(target_lines[offset]);
+            (offset, norm, chars)
+        })
+        .collect();
+
+    // Rank sampled non-empty lines by normalized char count descending (tie-break earliest).
+    let mut ranked_anchors: Vec<usize> = target_norms
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, norm, _))| !norm.is_empty())
+        .map(|(idx, _)| idx)
+        .collect();
+    if ranked_anchors.is_empty() {
+        return Ok(String::new());
+    }
+    ranked_anchors.sort_by(|&a, &b| {
+        target_norms[b]
+            .2
+            .cmp(&target_norms[a].2)
+            .then_with(|| target_norms[a].0.cmp(&target_norms[b].0))
+    });
+
+    let mut anchors: Vec<MatchAnchor> = Vec::with_capacity(MAX_ANCHORS);
+    for idx in ranked_anchors {
+        let (offset, ref norm, norm_chars) = target_norms[idx];
+        if !anchors.is_empty() && norm_chars < MIN_SECONDARY_ANCHOR_CHARS {
+            break;
+        }
+        if anchors.iter().any(|a| a.norm == *norm) {
             continue;
         }
-        let matches = if a.contains(&b) {
-            b.len()
-        } else if a.len() >= 3 && b.contains(&a) {
-            a.len()
-        } else {
-            0
-        };
-        if matches > 0 {
-            scored.push((matches, i, line.trim()));
+        let mut token_hashes = Vec::new();
+        extract_match_token_hashes_into(target_lines[offset], &mut token_hashes);
+        let mut bigrams = Vec::new();
+        let mut ascii_hist = Vec::new();
+        if norm_chars >= 6 {
+            fill_sorted_char_bigrams(norm, &mut bigrams);
+            if norm.is_ascii() {
+                let mut counts = [0u8; 128];
+                for &b in norm.as_bytes() {
+                    counts[b as usize] = counts[b as usize].saturating_add(1);
+                }
+                for (b, &cnt) in counts.iter().enumerate() {
+                    if cnt > 0 {
+                        ascii_hist.push((b as u8, cnt));
+                    }
+                }
+            }
+        }
+        anchors.push(MatchAnchor {
+            offset,
+            norm: norm.clone(),
+            norm_chars,
+            token_hashes,
+            bigrams,
+            ascii_hist,
+        });
+        if anchors.len() >= MAX_ANCHORS {
+            break;
         }
     }
-    scored.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
-    let hits: Vec<String> = scored
-        .into_iter()
-        .take(3)
-        .map(|(_, i, text)| format!("line {}: {text}", i + 1))
-        .collect();
-    if hits.is_empty() {
-        "No similar lines found; re-read the file to see current content.".to_string()
-    } else {
-        format!("Did you mean:\n{}", hits.join("\n"))
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut per_anchor: Vec<Vec<(usize, usize)>> = vec![Vec::new(); anchors.len()];
+    let mut exact_counts: Vec<usize> = vec![0; anchors.len()];
+
+    let mut line_norm = String::with_capacity(MAX_NORM_CHARS);
+    let mut line_tokens: Vec<(u64, u16)> = Vec::with_capacity(MAX_TOKENS_PER_LINE);
+    let mut line_bigrams: Vec<u64> = Vec::with_capacity(MAX_NORM_CHARS);
+
+    for (i, line) in lines.iter().enumerate() {
+        if i % CANCEL_CHECK_INTERVAL == 0
+            && let Some(ctx) = ctx
+            && let Some(interrupted) = ctx.interruption_result("edit")
+        {
+            return Err(Box::new(interrupted));
+        }
+        if exact_counts.iter().all(|&c| c >= MAX_PER_ANCHOR_CANDIDATES) {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_norm_chars = normalize_for_match_into(trimmed, &mut line_norm);
+        if line_norm_chars == 0 {
+            continue;
+        }
+
+        let mut tokens_ready = false;
+        let mut bigrams_ready = false;
+        let mut ascii_counts: Option<[u8; 128]> = None;
+
+        for (a_idx, anchor) in anchors.iter().enumerate() {
+            if exact_counts[a_idx] >= MAX_PER_ANCHOR_CANDIDATES {
+                continue;
+            }
+            let score = if line_norm == anchor.norm {
+                exact_counts[a_idx] += 1;
+                1000 + anchor.norm_chars
+            } else if line_norm.contains(anchor.norm.as_str()) {
+                600 + anchor.norm_chars
+            } else if line_norm_chars >= 3 && anchor.norm.contains(line_norm.as_str()) {
+                400 + line_norm_chars
+            } else {
+                let tok_sim = if anchor.token_hashes.len() >= 2 {
+                    if !tokens_ready {
+                        extract_match_token_hashes_into(trimmed, &mut line_tokens);
+                        tokens_ready = true;
+                    }
+                    token_dice_permille(&anchor.token_hashes, &line_tokens)
+                } else {
+                    None
+                };
+                let bg_sim = if !anchor.bigrams.is_empty()
+                    && line_norm_chars >= 6
+                    && line_norm_chars * 2 >= anchor.norm_chars
+                    && anchor.norm_chars * 2 >= line_norm_chars
+                {
+                    let can_reach_threshold =
+                        if !anchor.ascii_hist.is_empty() && line_norm.is_ascii() {
+                            let counts = ascii_counts.get_or_insert_with(|| {
+                                let mut c = [0u8; 128];
+                                for &b in line_norm.as_bytes() {
+                                    c[b as usize] = c[b as usize].saturating_add(1);
+                                }
+                                c
+                            });
+                            let mut upper_shared = 0usize;
+                            for &(b, a_cnt) in &anchor.ascii_hist {
+                                upper_shared += a_cnt.min(counts[b as usize]) as usize;
+                            }
+                            let total_bg = anchor.bigrams.len() + (line_norm_chars - 1);
+                            2000 * upper_shared >= 650 * total_bg
+                        } else {
+                            true
+                        };
+                    if can_reach_threshold {
+                        if !bigrams_ready {
+                            fill_sorted_char_bigrams(&line_norm, &mut line_bigrams);
+                            bigrams_ready = true;
+                        }
+                        bigram_dice_permille(&anchor.bigrams, &line_bigrams)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match tok_sim.max(bg_sim) {
+                    Some(sim) => 100 + sim / 4,
+                    None => 0,
+                }
+            };
+            if score > 0 {
+                per_anchor[a_idx].push((score, i));
+            }
+        }
     }
+
+    // Collect top candidates per anchor (preserving rarer anchors even when the
+    // primary anchor matched >128 times earlier in the file).
+    let mut combined: Vec<(usize, usize, usize)> = Vec::new();
+    for (a_idx, mut list) in per_anchor.into_iter().enumerate() {
+        list.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+        list.truncate(MAX_PER_ANCHOR_CANDIDATES);
+        let offset = anchors[a_idx].offset;
+        for (score, line_idx) in list {
+            combined.push((score, line_idx, offset));
+        }
+    }
+
+    // For multi-line targets, reward candidates whose neighboring lines also match.
+    if target_lines.len() > 1 && combined.len() > 1 {
+        for (score, line_idx, anchor_offset) in &mut combined {
+            let mut neighbor_hits = 0usize;
+            for (k, t_norm, _) in &target_norms {
+                if *k == *anchor_offset || t_norm.is_empty() {
+                    continue;
+                }
+                let Some(file_idx) = (*line_idx + *k).checked_sub(*anchor_offset) else {
+                    continue;
+                };
+                if let Some(file_line) = lines.get(file_idx) {
+                    normalize_for_match_into(file_line, &mut line_norm);
+                    if line_norm == *t_norm {
+                        neighbor_hits += 1;
+                    }
+                }
+            }
+            *score = score.saturating_add(neighbor_hits * 250);
+        }
+    }
+
+    combined.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+
+    let mut hits: Vec<String> = Vec::with_capacity(3);
+    let mut seen_blocks: Vec<isize> = Vec::with_capacity(3);
+    let mut seen_lines: Vec<usize> = Vec::with_capacity(3);
+    for (_, line_idx, anchor_offset) in combined {
+        if seen_lines.contains(&line_idx) {
+            continue;
+        }
+        let block_start = line_idx as isize - anchor_offset as isize;
+        if target_lines.len() > 1 && seen_blocks.contains(&block_start) {
+            continue;
+        }
+        seen_lines.push(line_idx);
+        seen_blocks.push(block_start);
+        let excerpt = truncate_excerpt(lines[line_idx].trim(), MAX_CANDIDATE_EXCERPT_CHARS);
+        hits.push(format!("line {}: {excerpt}", line_idx + 1));
+        if hits.len() >= 3 {
+            break;
+        }
+    }
+
+    if hits.is_empty() {
+        Ok("No similar lines found; re-read the file to see current content.".to_string())
+    } else {
+        Ok(format!("Did you mean:\n{}", hits.join("\n")))
+    }
+}
+
+#[cfg(test)]
+fn nearest_candidates(text: &str, target: &str) -> String {
+    nearest_candidates_with_ctx(text, target, None).unwrap_or_default()
 }
 
 pub struct WriteFileTool;
@@ -1511,6 +2126,570 @@ mod tests {
         assert!(result.is_error);
         assert_eq!(result.summary.as_deref(), Some("timed out"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_preserves_crlf_on_multiline_lf_input() {
+        let dir = tmp_dir();
+        let f = dir.join("win.rs");
+        let orig = "fn main() {\r\n    println!(\"hi\");\r\n}\r\n";
+        std::fs::write(&f, orig).unwrap();
+        let res = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "fn main() {\n    println!(\"hi\");\n}",
+                    "new_string": "fn main() {\n    println!(\"hello\");\n    println!(\"world\");\n}",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        let expected =
+            "fn main() {\r\n    println!(\"hello\");\r\n    println!(\"world\");\r\n}\r\n";
+        let actual = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(count_line_endings(&actual), (4, 0));
+        assert_eq!(
+            res.pre_write_hash,
+            Some(Sha256::digest(orig.as_bytes()).into())
+        );
+        assert_eq!(
+            res.post_write_hash,
+            Some(Sha256::digest(expected.as_bytes()).into())
+        );
+        let bak = PathBuf::from(res.backup_path.expect("backup path"));
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), orig);
+        let diff = res.diff.expect("unified diff");
+        assert!(diff.contains("-    println!(\"hi\");"));
+        assert!(diff.contains("+    println!(\"hello\");"));
+        assert!(diff.contains("+    println!(\"world\");"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_preserves_crlf_when_single_line_match_inserts_newlines() {
+        let dir = tmp_dir();
+        let f = dir.join("single.txt");
+        std::fs::write(&f, "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let res = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "beta",
+                    "new_string": "beta1\nbeta2",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "alpha\r\nbeta1\r\nbeta2\r\ngamma\r\n"
+        );
+
+        // Also works on the final line when there is no trailing newline.
+        let f2 = dir.join("no-trailing.txt");
+        std::fs::write(&f2, "alpha\r\nbeta").unwrap();
+        let res2 = EditTool
+            .execute(
+                &json!({
+                    "path": f2.to_string_lossy(),
+                    "old_string": "beta",
+                    "new_string": "beta1\nbeta2",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(!res2.is_error, "unexpected error: {}", res2.content);
+        assert_eq!(
+            std::fs::read_to_string(&f2).unwrap(),
+            "alpha\r\nbeta1\r\nbeta2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_mixed_line_endings_preserves_local_style_and_detects_ambiguity() {
+        let dir = tmp_dir();
+        let f = dir.join("mixed.txt");
+        std::fs::write(&f, "foo\nbar\n\nfoo\r\nbar\r\n").unwrap();
+
+        // Both LF and CRLF regions look identical after read_file, so edit must
+        // refuse ambiguous single replacement and report both line numbers.
+        let ambig = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "foo\nbar",
+                    "new_string": "x\ny",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(ambig.is_error);
+        assert!(
+            ambig.content.contains("2 times (lines 1, 4)"),
+            "got: {}",
+            ambig.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "foo\nbar\n\nfoo\r\nbar\r\n"
+        );
+
+        // With replace_all, each occurrence keeps its own local line ending.
+        let all = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "foo\nbar",
+                    "new_string": "x\ny",
+                    "replace_all": true,
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(!all.is_error, "unexpected error: {}", all.content);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "x\ny\n\nx\r\ny\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_explicit_cr_allows_deliberate_line_ending_conversion_and_hints_mismatch() {
+        let dir = tmp_dir();
+        let crlf_file = dir.join("crlf.txt");
+        std::fs::write(&crlf_file, "a\r\nb\r\n").unwrap();
+        let to_lf = EditTool
+            .execute(
+                &json!({
+                    "path": crlf_file.to_string_lossy(),
+                    "old_string": "a\r\nb",
+                    "new_string": "a\nb",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(!to_lf.is_error, "unexpected error: {}", to_lf.content);
+        assert_eq!(std::fs::read_to_string(&crlf_file).unwrap(), "a\nb\r\n");
+
+        let lf_file = dir.join("lf.txt");
+        std::fs::write(&lf_file, "a\nb\n").unwrap();
+        let mismatch = EditTool
+            .execute(
+                &json!({
+                    "path": lf_file.to_string_lossy(),
+                    "old_string": "a\r\nb",
+                    "new_string": "a\nb",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(mismatch.is_error);
+        assert!(
+            mismatch.content.contains("line-ending mismatch"),
+            "got: {}",
+            mismatch.content
+        );
+
+        let to_crlf = EditTool
+            .execute(
+                &json!({
+                    "path": lf_file.to_string_lossy(),
+                    "old_string": "a\nb",
+                    "new_string": "a\r\nb",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(!to_crlf.is_error, "unexpected error: {}", to_crlf.content);
+        assert_eq!(std::fs::read_to_string(&lf_file).unwrap(), "a\r\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_crlf_deletion_leading_newline_lone_cr_multibyte_utf8_and_bom() {
+        let dir = tmp_dir();
+        let f = dir.join("edges.txt");
+        let orig = "\u{feff}héllo 🌍\r\nprogress\r100%\r\ndelete_me\r\n世界\r\n";
+        std::fs::write(&f, orig).unwrap();
+        let ctx = test_ctx_for(&dir);
+
+        // Delete a whole CRLF line using LF old_string: no stray `\r` left behind.
+        let r1 = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "delete_me\n",
+                    "new_string": "",
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!r1.is_error, "r1: {}", r1.content);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "\u{feff}héllo 🌍\r\nprogress\r100%\r\n世界\r\n"
+        );
+
+        // Leading-newline match in CRLF + multi-byte UTF-8 preserves BOM, lone `\r`, and CRLF.
+        let r2 = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "\n世界",
+                    "new_string": "\nbonjour 🚀",
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!r2.is_error, "r2: {}", r2.content);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "\u{feff}héllo 🌍\r\nprogress\r100%\r\nbonjour 🚀\r\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_enforces_2mb_limit_after_crlf_expansion() {
+        let dir = tmp_dir();
+        let f = dir.join("near-cap.txt");
+        // Leave 120 bytes of headroom below MAX_WRITE_BYTES in a CRLF file.
+        let mut content = "a\r\n".repeat((MAX_WRITE_BYTES as usize - 120) / 3);
+        content.push_str("MARKER\r\n");
+        std::fs::write(&f, &content).unwrap();
+        // Replacement is 100 `\n` bytes (fits in LF), but expands to 200 bytes
+        // in CRLF — pushing final size past MAX_WRITE_BYTES.
+        let big_new = "\n".repeat(100);
+        let res = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "MARKER",
+                    "new_string": big_new,
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(res.is_error);
+        assert!(
+            res.content.contains("2 MB safety limit"),
+            "got: {}",
+            res.content
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_ambiguous_reports_exact_line_numbers_and_caps_list() {
+        let dir = tmp_dir();
+        let f = dir.join("many.txt");
+        let content = "dup\r\n".repeat(15);
+        std::fs::write(&f, &content).unwrap();
+        let res = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "dup",
+                    "new_string": "one",
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(res.is_error);
+        assert!(
+            res.content
+                .contains("15 times (lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, …)"),
+            "got: {}",
+            res.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nearest_candidates_handles_leading_blank_or_brace_typos_multiline_blocks_and_long_lines() {
+        // 1. Multi-line target starting with blank line + `{` picks informative anchor.
+        let text = "fn header() {\n    let alpha = 1;\n}\nfn body() {\n    let computed_widget_value = alpha + beta;\n}\n";
+        let hint1 = nearest_candidates(
+            text,
+            "\n{\n    let computed_widget_value = alpha + gamma;\n}",
+        );
+        assert!(hint1.contains("line 5:"), "got: {hint1}");
+
+        // 2. Single-char type typo (`u32` vs `usize`) found via token similarity.
+        let text2 =
+            "fn unrelated() {}\nfn process_widget(count: usize, flag: bool) -> Result<()> {\n}\n";
+        let hint2 = nearest_candidates(
+            text2,
+            "fn process_widget(count: u32, flag: bool) -> Result<()> {",
+        );
+        assert!(hint2.contains("line 2:"), "got: {hint2}");
+
+        // 3. Single-identifier typo found via character-bigram similarity.
+        let text3 = "const OTHER: usize = 1;\nfn compute_widget_score() {}\n";
+        let hint3 = nearest_candidates(text3, "fn compute_widgit_score() {}");
+        assert!(hint3.contains("line 2:"), "got: {hint3}");
+
+        // 4. Duplicate anchor line disambiguated by surrounding lines.
+        let text4 = "\
+fn alpha() {
+    let shared = compute();
+    alpha_body();
+}
+
+fn beta() {
+    let shared = compute();
+    right_body();
+}
+";
+        let hint4 = nearest_candidates(
+            text4,
+            "fn beta() {\n    let shared = compute();\n    wrong_typo();\n}",
+        );
+        let first_hit = hint4.lines().nth(1).unwrap_or("");
+        assert!(
+            first_hit.starts_with("line 7:"),
+            "expected beta block first, got: {hint4}"
+        );
+
+        // 5. Completely unrelated target produces no false positives.
+        let hint5 = nearest_candidates(text2, "xyzzy_completely_unrelated_symbol");
+        assert!(hint5.contains("No similar lines found"), "got: {hint5}");
+
+        // 6. Very long UTF-8 line excerpt is bounded cleanly.
+        let long_line = format!("let target_symbol = \"{}\";", "é".repeat(500));
+        let hint6 = nearest_candidates(&long_line, "let target_symbol = \"x\";");
+        assert!(hint6.contains("line 1:"), "got: {hint6}");
+        assert!(
+            hint6.contains('…'),
+            "expected truncation ellipsis, got: {hint6}"
+        );
+        assert!(
+            hint6.chars().count() < 220,
+            "excerpt too long: {}",
+            hint6.chars().count()
+        );
+    }
+
+    #[test]
+    fn read_file_to_edit_round_trip_on_crlf_file() {
+        let dir = tmp_dir();
+        let f = dir.join("roundtrip.rs");
+        std::fs::write(
+            &f,
+            "pub fn add(a: i32, b: i32) -> i32 {\r\n    a + b\r\n}\r\n",
+        )
+        .unwrap();
+        let ctx = test_ctx_for(&dir);
+        let read = crate::harness::fs_read::ReadFileTool
+            .execute(&json!({ "path": f.to_string_lossy() }), &ctx)
+            .unwrap();
+        assert!(!read.is_error);
+        // Reconstruct logical LF content from `read_file`'s numbered output.
+        let seen_by_model = read
+            .content
+            .lines()
+            .filter_map(|line| line.split_once(" | ").map(|(_, body)| body))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!seen_by_model.contains('\r'));
+
+        let edit = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": seen_by_model,
+                    "new_string": "pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}",
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!edit.is_error, "edit failed: {}", edit.content);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "pub fn add(a: i32, b: i32) -> i32 {\r\n    a.saturating_add(b)\r\n}\r\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_line_ending_mismatch_notes_are_accurate_for_crlf_mixed_cr_and_whitespace() {
+        let dir = tmp_dir();
+        let ctx = test_ctx_for(&dir);
+
+        // 1. Pure CRLF file + mixed CRLF/LF old_string must NOT blame LF.
+        let pure_crlf = dir.join("pure_crlf.txt");
+        std::fs::write(&pure_crlf, "a\r\nb\r\nc\r\n").unwrap();
+        let r_crlf = EditTool
+            .execute(
+                &json!({
+                    "path": pure_crlf.to_string_lossy(),
+                    "old_string": "a\r\nb\nc",
+                    "new_string": "x",
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(r_crlf.is_error);
+        assert!(
+            r_crlf
+                .content
+                .contains("line-ending mismatch: file uses CRLF"),
+            "got: {}",
+            r_crlf.content
+        );
+        assert!(
+            !r_crlf.content.contains("while the file uses LF"),
+            "misleading LF claim on pure CRLF file: {}",
+            r_crlf.content
+        );
+
+        // 2. Mixed LF/CRLF file reports mixed endings accurately.
+        let mixed = dir.join("mixed_endings.txt");
+        std::fs::write(&mixed, "a\r\nb\nc\r\n").unwrap();
+        let r_mixed = EditTool
+            .execute(
+                &json!({
+                    "path": mixed.to_string_lossy(),
+                    "old_string": "a\r\nb\r\nc",
+                    "new_string": "x",
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(r_mixed.is_error);
+        assert!(
+            r_mixed
+                .content
+                .contains("line-ending mismatch: file mixes CRLF"),
+            "got: {}",
+            r_mixed.content
+        );
+
+        // 3. Classic CR-only file gets an accurate CR mismatch hint.
+        let cr_only = dir.join("classic_cr.txt");
+        std::fs::write(&cr_only, "a\rb\rc").unwrap();
+        let r_cr = EditTool
+            .execute(
+                &json!({
+                    "path": cr_only.to_string_lossy(),
+                    "old_string": "a\nb",
+                    "new_string": "x",
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(r_cr.is_error);
+        assert!(
+            r_cr.content.contains("file uses CR `\\r` line endings"),
+            "got: {}",
+            r_cr.content
+        );
+
+        // 4. Whitespace-only old_string formats cleanly without trailing space.
+        let ws = dir.join("ws.txt");
+        std::fs::write(&ws, "hello\nworld\n").unwrap();
+        let r_ws = EditTool
+            .execute(
+                &json!({
+                    "path": ws.to_string_lossy(),
+                    "old_string": "   \n   ",
+                    "new_string": "x",
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(r_ws.is_error);
+        assert!(
+            r_ws.content.ends_with('.'),
+            "unexpected trailing whitespace or suffix: {:?}",
+            r_ws.content
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_replace_all_rejects_massive_crlf_expansion_without_amplification() {
+        let dir = tmp_dir();
+        let f = dir.join("many_crlf.txt");
+        // 100,000 matches * 10 KiB new_string (~1.5 GB if expanded eagerly) must
+        // short-circuit before allocating any expanded replacement string.
+        let orig = "x\r\n".repeat(100_000);
+        std::fs::write(&f, &orig).unwrap();
+        let huge_new = "a\n".repeat(5_000);
+        let res = EditTool
+            .execute(
+                &json!({
+                    "path": f.to_string_lossy(),
+                    "old_string": "x",
+                    "new_string": huge_new,
+                    "replace_all": true,
+                }),
+                &test_ctx_for(&dir),
+            )
+            .unwrap();
+        assert!(res.is_error);
+        assert!(
+            res.content.contains("2 MB safety limit"),
+            "got: {}",
+            res.content
+        );
+        assert_eq!(std::fs::metadata(&f).unwrap().len(), orig.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nearest_candidates_multi_anchor_recovers_paraphrased_longest_line_and_many_duplicates() {
+        // 1. Longest line paraphrased, while surrounding lines match verbatim.
+        let text1 = "\
+fn handle_request(req: Request) -> Response {
+    // Validate incoming headers and payload before routing
+    let user = authenticate(&req)?;
+    dispatch(user, req)
+}
+";
+        let hint1 = nearest_candidates(
+            text1,
+            "fn handle_request(req: Request) -> Response {\n    // Check request auth and route it to the handler for processing\n    let user = authenticate(&req)?;\n    dispatch(user, req)\n}",
+        );
+        let first_hit1 = hint1.lines().nth(1).unwrap_or("");
+        assert!(
+            first_hit1.starts_with("line 1:"),
+            "expected line 1 first when longest line was paraphrased, got: {hint1}"
+        );
+
+        // 2. Primary anchor occurs >256 times before the true target block; secondary anchor finds it.
+        let mut text2 = String::new();
+        for i in 0..300 {
+            text2.push_str(&format!(
+                "fn decoy_{i}() {{\n    let ctx = build_default_context();\n    decoy_body();\n}}\n"
+            ));
+        }
+        text2.push_str(
+            "fn unique_target_at_end() {\n    let ctx = build_default_context();\n    right_body();\n}\n",
+        );
+        let hint2 = nearest_candidates(
+            &text2,
+            "fn unique_target_at_end() {\n    let ctx = build_default_context();\n    typo_body();\n}",
+        );
+        let first_hit2 = hint2.lines().nth(1).unwrap_or("");
+        assert!(
+            first_hit2.starts_with("line 1201:"),
+            "expected line 1201 first despite 300 earlier duplicate anchors, got: {hint2}"
+        );
+
+        // 3. Cancellation stops candidate scanning cooperatively.
+        let dir = tmp_dir();
+        let ctx = test_ctx_for(&dir);
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let interrupted = nearest_candidates_with_ctx(&text2, "missing_symbol_xyz", Some(&ctx))
+            .expect_err("expected cooperative cancellation");
+        assert!(interrupted.is_error);
+        assert_eq!(interrupted.summary.as_deref(), Some("cancelled"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

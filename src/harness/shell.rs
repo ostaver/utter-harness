@@ -253,6 +253,307 @@ fn join_pipe(handle: Option<PipeHandle>, cancel: Option<&std::sync::atomic::Atom
 
 pub struct BashTool;
 
+#[derive(Debug, Clone)]
+pub(crate) struct ShellRunOutcome {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    pub wait_error: Option<String>,
+}
+
+/// Parses an inline `!!` terminal command from composer input.
+/// Returns `Some(trimmed_command)` (which may be empty if the user typed only `!!`).
+pub(crate) fn parse_terminal_bang(input: &str) -> Option<&str> {
+    input.trim().strip_prefix("!!").map(str::trim)
+}
+
+/// Short display name for the OS shell used by `!!` terminal commands.
+/// Uses the lowest-overhead built-in shell per OS (Windows PowerShell 5.1 with
+/// `-NoProfile` on Windows, POSIX `/bin/sh` on Unix), spawned on demand so idle
+/// memory stays at 0 bytes.
+pub(crate) fn terminal_shell_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "PowerShell"
+    }
+    #[cfg(not(windows))]
+    {
+        "sh"
+    }
+}
+
+/// Detects a standalone `cd` (or PowerShell `Set-Location`) with no chaining,
+/// piping, redirection, or variable expansion so `!! cd <dir>` can update the
+/// chat's per-session working directory without keeping a persistent shell alive.
+pub(crate) fn parse_pure_cd(command: &str) -> Option<&str> {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            matches!(
+                b,
+                b';' | b'|' | b'&' | b'\n' | b'\r' | b'>' | b'<' | b'`' | b'$' | b'(' | b')'
+            )
+        })
+    {
+        return None;
+    }
+    let (head, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let is_cd = if cfg!(windows) {
+        head.eq_ignore_ascii_case("cd") || head.eq_ignore_ascii_case("set-location")
+    } else {
+        head == "cd"
+    };
+    if !is_cd {
+        return None;
+    }
+    // Let shell flags (e.g. `cd -`, `cd -L foo`, `Set-Location -Path foo`) run
+    // directly in the OS shell rather than guessing flag semantics.
+    if rest.starts_with('-') {
+        return None;
+    }
+    let unquoted = if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
+        || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
+    {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    };
+    Some(unquoted)
+}
+
+/// Resolves a pure `cd` target relative to `current_cwd` (supporting `~` and bare `cd`).
+pub(crate) fn resolve_cd_target(
+    current_cwd: &std::path::Path,
+    arg: &str,
+) -> Result<std::path::PathBuf, String> {
+    let raw = if arg.is_empty() || arg == "~" {
+        dirs::home_dir().ok_or_else(|| "home directory is unavailable".to_string())?
+    } else if let Some(rest) = arg.strip_prefix("~/").or_else(|| arg.strip_prefix("~\\")) {
+        dirs::home_dir()
+            .ok_or_else(|| "home directory is unavailable".to_string())?
+            .join(rest)
+    } else {
+        let p = std::path::Path::new(arg);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            current_cwd.join(p)
+        }
+    };
+    let canonical = dunce::canonicalize(&raw)
+        .map_err(|e| format!("cannot access directory `{}`: {e}", raw.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("not a directory: {}", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+fn run_shell_process(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout_s: u64,
+    deadline: std::time::Instant,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<ShellRunOutcome> {
+    let mut child = isolated_command(command)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| err(&format!("failed to spawn: {e}")))?;
+
+    #[cfg(windows)]
+    let job = win_job::JobGuard::attach(&child);
+    #[cfg(not(windows))]
+    let job: Option<()> = None;
+
+    // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
+    let stdout_handle = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_handle = child.stderr.take().map(spawn_pipe_reader);
+
+    let effective_deadline =
+        (std::time::Instant::now() + std::time::Duration::from_secs(timeout_s)).min(deadline);
+
+    // Poll try_wait so cancel + deadline stay responsive.
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            kill_process_tree(&mut child, job.as_ref());
+            let stdout = join_pipe(stdout_handle, None);
+            let stderr = join_pipe(stderr_handle, None);
+            return Ok(ShellRunOutcome {
+                stdout,
+                stderr,
+                exit_code: None,
+                cancelled: true,
+                timed_out: false,
+                wait_error: None,
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The child exited, but a descendant (Unix `sleep 300 &`,
+                // Windows `Start-Process` child) may still hold the pipe
+                // write-ends inherited from it. On Windows, terminate the
+                // job BEFORE joining pipes so descendants die, handles
+                // close, and join_pipe cannot block forever — the same
+                // end-state the JobGuard drop would otherwise produce.
+                #[cfg(windows)]
+                if let Some(guard) = job.as_ref() {
+                    guard.terminate();
+                } else {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &child.id().to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                #[cfg(not(windows))]
+                {
+                    // The shell has exited but its process group may still
+                    // contain background descendants holding the pipes.
+                    // Kill that group before joining, just as the Windows
+                    // Job Object path does; ESRCH is harmless.
+                    unsafe {
+                        let _ = libc::killpg(child.id() as i32, libc::SIGKILL);
+                    }
+                }
+                let stdout = join_pipe(stdout_handle, Some(cancel));
+                let stderr = join_pipe(stderr_handle, Some(cancel));
+                return Ok(ShellRunOutcome {
+                    stdout,
+                    stderr,
+                    exit_code: Some(status.code().unwrap_or(-1)),
+                    cancelled: false,
+                    timed_out: false,
+                    wait_error: None,
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= effective_deadline {
+                    kill_process_tree(&mut child, job.as_ref());
+                    let stdout = join_pipe(stdout_handle, Some(cancel));
+                    let stderr = join_pipe(stderr_handle, Some(cancel));
+                    return Ok(ShellRunOutcome {
+                        stdout,
+                        stderr,
+                        exit_code: None,
+                        cancelled: false,
+                        timed_out: true,
+                        wait_error: None,
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                kill_process_tree(&mut child, job.as_ref());
+                return Ok(ShellRunOutcome {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: None,
+                    cancelled: false,
+                    timed_out: false,
+                    wait_error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+}
+
+fn combine_streams(stdout: &str, stderr: &str) -> String {
+    let mut out = String::new();
+    if !stdout.trim().is_empty() {
+        out.push_str(stdout.trim_end());
+        out.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        out.push_str("[stderr]\n");
+        out.push_str(stderr.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// Executes a user-initiated `!!` terminal command on demand using the OS's
+/// lightweight built-in shell (Windows PowerShell on Windows, `/bin/sh` on Unix).
+/// Strips Utter's sensitive provider/search env vars, bounds output, and kills
+/// the entire process tree on exit, timeout, or cancellation.
+pub(crate) fn run_terminal_command(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout_s: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> ToolResult {
+    let command = command.trim();
+    if command.is_empty() {
+        return ToolResult::err("empty command");
+    }
+    if !cwd.is_dir() {
+        return ToolResult::err(format!(
+            "working directory does not exist or is not a directory: {}",
+            cwd.display()
+        ))
+        .with_summary("invalid cwd".to_string());
+    }
+    let timeout = timeout_s.clamp(1, MAX_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let outcome = match run_shell_process(command, cwd, timeout, deadline, cancel) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            return ToolResult::err(e.to_string()).with_summary("spawn failed".to_string());
+        }
+    };
+    if let Some(wait_err) = outcome.wait_error {
+        return ToolResult::err(format!("wait failed: {wait_err}"))
+            .with_summary("wait failed".to_string());
+    }
+    if outcome.cancelled {
+        let partial = combine_streams(&outcome.stdout, &outcome.stderr);
+        let content = if partial.trim().is_empty() {
+            "Command cancelled by user.".to_string()
+        } else {
+            format!(
+                "{}\n[cancelled by user]",
+                truncate_output(partial.trim_end(), MAX_OUTPUT_CHARS / 2)
+            )
+        };
+        return ToolResult::err(content).with_summary("cancelled".to_string());
+    }
+    if outcome.timed_out {
+        let partial = combine_streams(&outcome.stdout, &outcome.stderr);
+        let content = if partial.trim().is_empty() {
+            format!("Command timed out after {timeout}s.")
+        } else {
+            format!(
+                "{}\n[timed out after {timeout}s]",
+                truncate_output(partial.trim_end(), MAX_OUTPUT_CHARS / 2)
+            )
+        };
+        return ToolResult::err(content).with_summary("timed out".to_string());
+    }
+    let code = outcome.exit_code.unwrap_or(-1);
+    let combined = combine_streams(&outcome.stdout, &outcome.stderr);
+    let body = if combined.trim().is_empty() {
+        String::new()
+    } else {
+        truncate_output(combined.trim_end(), MAX_OUTPUT_CHARS)
+    };
+    let summary = format!("exit {code}");
+    if code != 0 {
+        ToolResult::err(body).with_summary(summary)
+    } else {
+        ToolResult::ok(body).with_summary(summary)
+    }
+}
+
 impl Tool for BashTool {
     fn name(&self) -> &'static str {
         "bash"
@@ -317,95 +618,18 @@ impl Tool for BashTool {
             )));
         }
 
-        let mut child = isolated_command(&command)
-            .current_dir(&cwd)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| err(&format!("failed to spawn: {e}")))?;
-
-        #[cfg(windows)]
-        let job = win_job::JobGuard::attach(&child);
-        #[cfg(not(windows))]
-        let job: Option<()> = None;
-
-        // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
-        let stdout_handle = child.stdout.take().map(spawn_pipe_reader);
-        let stderr_handle = child.stderr.take().map(spawn_pipe_reader);
-
-        let deadline =
-            (std::time::Instant::now() + std::time::Duration::from_secs(timeout)).min(ctx.deadline);
-        let mut timed_out = false;
-        let mut cancelled = false;
-
-        // Poll try_wait so cancel + deadline stay responsive.
-        loop {
-            if ctx.user_cancelled() {
-                kill_process_tree(&mut child, job.as_ref());
-                cancelled = true;
-                break;
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    // The child exited, but a descendant (Unix `sleep 300 &`,
-                    // Windows `Start-Process` child) may still hold the pipe
-                    // write-ends inherited from it. On Windows, terminate the
-                    // job BEFORE joining pipes so descendants die, handles
-                    // close, and join_pipe cannot block forever — the same
-                    // end-state the JobGuard drop would otherwise produce.
-                    #[cfg(windows)]
-                    if let Some(guard) = job.as_ref() {
-                        guard.terminate();
-                    } else {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &child.id().to_string()])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        // The shell has exited but its process group may still
-                        // contain background descendants holding the pipes.
-                        // Kill that group before joining, just as the Windows
-                        // Job Object path does; ESRCH is harmless.
-                        unsafe {
-                            let _ = libc::killpg(child.id() as i32, libc::SIGKILL);
-                        }
-                    }
-                    let stdout = join_pipe(stdout_handle, Some(&ctx.cancel));
-                    let stderr = join_pipe(stderr_handle, Some(&ctx.cancel));
-                    return Ok(format_result(&command, &status, &stdout, &stderr));
-                }
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        kill_process_tree(&mut child, job.as_ref());
-                        timed_out = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(e) => {
-                    kill_process_tree(&mut child, job.as_ref());
-                    return Ok(ToolResult::err(format!("wait failed: {e}")));
-                }
-            }
+        let outcome = run_shell_process(&command, &cwd, timeout, ctx.deadline, &ctx.cancel)?;
+        if let Some(wait_err) = outcome.wait_error {
+            return Ok(ToolResult::err(format!("wait failed: {wait_err}")));
         }
-
-        if cancelled {
-            // Process tree was killed; collect whatever was already buffered.
-            let mut partial = join_pipe(stdout_handle, None);
-            let partial_err = join_pipe(stderr_handle, None);
-            if !partial_err.trim().is_empty() {
+        if outcome.cancelled {
+            let mut partial = outcome.stdout;
+            if !outcome.stderr.trim().is_empty() {
                 if !partial.is_empty() && !partial.ends_with('\n') {
                     partial.push('\n');
                 }
                 partial.push_str("[stderr]\n");
-                partial.push_str(partial_err.trim_end());
+                partial.push_str(outcome.stderr.trim_end());
             }
             let content = format!(
                 "command `{command}` cancelled by user.\nPartial output:\n{}",
@@ -413,17 +637,14 @@ impl Tool for BashTool {
             );
             return Ok(ToolResult::err(content).with_summary("cancelled".to_string()));
         }
-
-        if timed_out {
-            // Process tree was killed; join pipes briefly to collect partial output.
-            let mut partial = join_pipe(stdout_handle, Some(&ctx.cancel));
-            let partial_err = join_pipe(stderr_handle, Some(&ctx.cancel));
-            if !partial_err.trim().is_empty() {
+        if outcome.timed_out {
+            let mut partial = outcome.stdout;
+            if !outcome.stderr.trim().is_empty() {
                 if !partial.is_empty() && !partial.ends_with('\n') {
                     partial.push('\n');
                 }
                 partial.push_str("[stderr]\n");
-                partial.push_str(partial_err.trim_end());
+                partial.push_str(outcome.stderr.trim_end());
             }
             let reason = "timed out";
             let content = format!(
@@ -433,28 +654,18 @@ impl Tool for BashTool {
             );
             return Ok(ToolResult::err(content).with_summary(reason.to_string()));
         }
-
-        Ok(ToolResult::err("command terminated unexpectedly").with_summary("aborted".to_string()))
+        let code = outcome.exit_code.unwrap_or(-1);
+        Ok(format_result(
+            &command,
+            code,
+            &outcome.stdout,
+            &outcome.stderr,
+        ))
     }
 }
 
-fn format_result(
-    command: &str,
-    status: &std::process::ExitStatus,
-    stdout: &str,
-    stderr: &str,
-) -> ToolResult {
-    let code = status.code().unwrap_or(-1);
-    let mut out = String::new();
-    if !stdout.trim().is_empty() {
-        out.push_str(stdout.trim_end());
-        out.push('\n');
-    }
-    if !stderr.trim().is_empty() {
-        out.push_str("[stderr]\n");
-        out.push_str(stderr.trim_end());
-        out.push('\n');
-    }
+fn format_result(command: &str, code: i32, stdout: &str, stderr: &str) -> ToolResult {
+    let mut out = combine_streams(stdout, stderr);
     if out.trim().is_empty() {
         out = "(no output)\n".to_string();
     }
@@ -875,4 +1086,73 @@ fn augment_macos_path_appends_missing_existing_dirs_without_reordering() {
         })
         .is_none()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn parse_terminal_bang_and_pure_cd_cover_edge_cases() {
+    assert_eq!(parse_terminal_bang("!! ls -la"), Some("ls -la"));
+    assert_eq!(parse_terminal_bang("  !!git status  "), Some("git status"));
+    assert_eq!(parse_terminal_bang("!!"), Some(""));
+    assert_eq!(parse_terminal_bang("!!   "), Some(""));
+    assert_eq!(parse_terminal_bang("! single bang"), None);
+    assert_eq!(parse_terminal_bang("hello !! world"), None);
+
+    assert_eq!(parse_pure_cd("cd"), Some(""));
+    assert_eq!(parse_pure_cd("cd .."), Some(".."));
+    assert_eq!(parse_pure_cd("cd \"my folder\""), Some("my folder"));
+    assert_eq!(parse_pure_cd("cd 'sub/dir'"), Some("sub/dir"));
+    assert_eq!(parse_pure_cd("cd -"), None);
+    assert_eq!(parse_pure_cd("cd foo; ls"), None);
+    assert_eq!(parse_pure_cd("cd foo && ls"), None);
+    assert_eq!(parse_pure_cd("cd $HOME"), None);
+    assert_eq!(parse_pure_cd("echo cd foo"), None);
+    if cfg!(windows) {
+        assert_eq!(parse_pure_cd("Set-Location src"), Some("src"));
+        assert_eq!(parse_pure_cd("CD .."), Some(".."));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_cd_target_and_run_terminal_command_work() {
+    let dir = std::env::temp_dir().join(format!(
+        "utter-term-test-{}-{}",
+        std::process::id(),
+        crate::harness::test_unique_id()
+    ));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let resolved = resolve_cd_target(&dir, "sub").expect("resolve sub");
+    assert_eq!(resolved, dunce::canonicalize(&sub).unwrap());
+    let back = resolve_cd_target(&resolved, "..").expect("resolve parent");
+    assert_eq!(back, dunce::canonicalize(&dir).unwrap());
+    assert!(resolve_cd_target(&dir, "does-not-exist-xyz").is_err());
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ok_cmd = if cfg!(windows) {
+        "Write-Output 'hello-term'"
+    } else {
+        "echo hello-term"
+    };
+    let ok = run_terminal_command(ok_cmd, &dir, 15, &cancel);
+    assert!(!ok.is_error, "unexpected error: {}", ok.content);
+    assert_eq!(ok.summary.as_deref(), Some("exit 0"));
+    assert!(ok.content.contains("hello-term"));
+
+    let fail = run_terminal_command("exit 7", &dir, 15, &cancel);
+    assert!(fail.is_error);
+    assert_eq!(fail.summary.as_deref(), Some("exit 7"));
+
+    let pre_cancelled = std::sync::atomic::AtomicBool::new(true);
+    let cancelled = run_terminal_command(ok_cmd, &dir, 15, &pre_cancelled);
+    assert!(cancelled.is_error);
+    assert_eq!(cancelled.summary.as_deref(), Some("cancelled"));
+
+    let missing = run_terminal_command(ok_cmd, &dir.join("missing-dir"), 15, &cancel);
+    assert!(missing.is_error);
+    assert_eq!(missing.summary.as_deref(), Some("invalid cwd"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

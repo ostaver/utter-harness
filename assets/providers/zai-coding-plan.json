@@ -1,0 +1,53 @@
+{
+  "id": "zai-coding-plan",
+  "name": "Z.ai Coding Plan",
+  "order": 21,
+  "baseUrl": "https://api.z.ai/api/coding/paas/v4",
+  "aliases": [
+    "https://open.bigmodel.cn/api/coding/paas/v4"
+  ],
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "glm-5.3"
+  },
+  "source": "zai-coding-plan",
+  "models": {
+    "glm-5.3": {
+      "name": "GLM-5.3",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "glm-5.3-flash": {
+      "name": "GLM-5.3-Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "glm-5.4": {
+      "name": "GLM-5.4",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true
+    }
+  }
+}

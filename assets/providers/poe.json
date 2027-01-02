@@ -1,0 +1,777 @@
+{
+  "id": "poe",
+  "name": "Poe",
+  "order": 31,
+  "baseUrl": "https://api.poe.com/v1",
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "openai/gpt-5.4"
+  },
+  "source": "poe",
+  "models": {
+    "anthropic/claude-haiku-4.5": {
+      "name": "Claude-Haiku-4.5",
+      "contextWindow": 192000,
+      "maxTokens": 64000,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.8586,
+        "output": 4.2929,
+        "cacheRead": 0.0859,
+        "cacheWrite": 1.0732
+      }
+    },
+    "anthropic/claude-opus-4.5": {
+      "name": "Claude-Opus-4.5",
+      "contextWindow": 196608,
+      "maxTokens": 64000,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 4.2929,
+        "output": 21.4646,
+        "cacheRead": 0.4293,
+        "cacheWrite": 5.3662
+      }
+    },
+    "anthropic/claude-opus-4.6": {
+      "name": "Claude-Opus-4.6",
+      "contextWindow": 983040,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 4.2929,
+        "output": 21.4646,
+        "cacheRead": 0.4293,
+        "cacheWrite": 5.3662
+      }
+    },
+    "anthropic/claude-opus-4.7": {
+      "name": "Claude-Opus-4.7",
+      "contextWindow": 1048576,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 4.2929,
+        "output": 21.4646,
+        "cacheRead": 0.4293,
+        "cacheWrite": 5.3662
+      }
+    },
+    "anthropic/claude-opus-4.8": {
+      "name": "Claude-Opus-4.8",
+      "contextWindow": 1048576,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 4.2929,
+        "output": 21.4646,
+        "cacheRead": 0.4293,
+        "cacheWrite": 5.3662
+      }
+    },
+    "anthropic/claude-sonnet-4.5": {
+      "name": "Claude-Sonnet-4.5",
+      "contextWindow": 983040,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.5758,
+        "output": 12.8788,
+        "cacheRead": 0.2576,
+        "cacheWrite": 3.2197
+      }
+    },
+    "anthropic/claude-sonnet-4.6": {
+      "name": "Claude-Sonnet-4.6",
+      "contextWindow": 983040,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.5758,
+        "output": 12.8788,
+        "cacheRead": 0.2576,
+        "cacheWrite": 3.2197
+      }
+    },
+    "cerebras/gpt-oss-120b-cs": {
+      "name": "GPT-OSS-120B-CS",
+      "contextWindow": 128000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.3535,
+        "output": 0.7576
+      }
+    },
+    "cerebras/llama-3.1-8b-cs": {
+      "name": "Llama-3.1-8B-CS",
+      "contextWindow": 128000,
+      "input": [
+        "text"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.1
+      }
+    },
+    "empiriolabs/deepseek-v4-flash-el": {
+      "name": "DeepSeek-V4-Flash-EL",
+      "contextWindow": 1000000,
+      "maxTokens": 384000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.14,
+        "output": 0.28
+      }
+    },
+    "empiriolabs/deepseek-v4-pro-el": {
+      "name": "DeepSeek-V4-Pro-EL",
+      "contextWindow": 1000000,
+      "maxTokens": 384000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.67,
+        "output": 3.33
+      }
+    },
+    "google/gemini-3-flash": {
+      "name": "Gemini-3-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.404,
+        "output": 2.4242,
+        "cacheRead": 0.0404
+      }
+    },
+    "google/gemini-3.1-flash-lite": {
+      "name": "Gemini-3.1-Flash-Lite",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.2525,
+        "output": 1.5152
+      }
+    },
+    "google/gemini-3.1-pro": {
+      "name": "Gemini-3.1-Pro",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.0202,
+        "output": 12.1212,
+        "cacheRead": 0.202
+      }
+    },
+    "google/gemini-3.5-flash": {
+      "name": "Gemini-3.5-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.5152,
+        "output": 9.0909,
+        "cacheRead": 0.1515
+      }
+    },
+    "google/gemini-3.5-flash-lite": {
+      "name": "Gemini-3.5-Flash-Lite",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.303,
+        "output": 2.5253,
+        "cacheRead": 0.0303
+      }
+    },
+    "google/gemini-3.7-flash": {
+      "name": "Gemini-3.7-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.7576,
+        "output": 3.7879,
+        "cacheRead": 0.0758
+      }
+    },
+    "google/gemini-3.8-flash": {
+      "name": "Gemini-3.8-Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.7576,
+        "output": 3.7879,
+        "cacheRead": 0.0758
+      }
+    },
+    "google/gemma-4-31b": {
+      "name": "Gemma-4-31B",
+      "contextWindow": 262144,
+      "maxTokens": 8192,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": true
+    },
+    "novita/deepseek-v3.2": {
+      "name": "DeepSeek-V3.2",
+      "contextWindow": 128000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.2626,
+        "output": 0.3838,
+        "cacheRead": 0.1313
+      }
+    },
+    "novita/glm-4.6v": {
+      "name": "glm-4.6v",
+      "contextWindow": 131000,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "novita/glm-4.7-flash": {
+      "name": "glm-4.7-flash",
+      "contextWindow": 202752,
+      "maxTokens": 65500,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.0707,
+        "output": 0.404
+      }
+    },
+    "novita/glm-4.7-n": {
+      "name": "glm-4.7-n",
+      "contextWindow": 205000,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "novita/glm-5": {
+      "name": "GLM-5",
+      "contextWindow": 205000,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1,
+        "output": 3.2,
+        "cacheRead": 0.2
+      }
+    },
+    "novita/kimi-k2.6": {
+      "name": "Kimi-K2.6",
+      "contextWindow": 262144,
+      "maxTokens": 262144,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.9596,
+        "output": 4.0404,
+        "cacheRead": 0.1616
+      }
+    },
+    "novita/minimax-m2.1": {
+      "name": "minimax-m2.1",
+      "contextWindow": 205000,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.303,
+        "output": 1.2121,
+        "cacheRead": 0.1515
+      }
+    },
+    "openai/gpt-4.1": {
+      "name": "GPT-4.1",
+      "contextWindow": 1047576,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 1.8182,
+        "output": 7.2727,
+        "cacheRead": 0.4545
+      }
+    },
+    "openai/gpt-4.1-mini": {
+      "name": "GPT-4.1-mini",
+      "contextWindow": 1047576,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.3636,
+        "output": 1.4545,
+        "cacheRead": 0.0909
+      }
+    },
+    "openai/gpt-4o": {
+      "name": "GPT-4o",
+      "contextWindow": 128000,
+      "maxTokens": 8192,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": true
+    },
+    "openai/gpt-4o-aug": {
+      "name": "GPT-4o-Aug",
+      "contextWindow": 128000,
+      "maxTokens": 8192,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 2.2727,
+        "output": 9.0909,
+        "cacheRead": 1.1364
+      }
+    },
+    "openai/gpt-4o-mini": {
+      "name": "GPT-4o-mini",
+      "contextWindow": 124096,
+      "maxTokens": 4096,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.1364,
+        "output": 0.5455,
+        "cacheRead": 0.0682
+      }
+    },
+    "openai/gpt-5": {
+      "name": "GPT-5",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.1364,
+        "output": 9.0909,
+        "cacheRead": 0.1136
+      }
+    },
+    "openai/gpt-5-mini": {
+      "name": "GPT-5-mini",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.2273,
+        "output": 1.8182,
+        "cacheRead": 0.0227
+      }
+    },
+    "openai/gpt-5-nano": {
+      "name": "GPT-5-nano",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.0455,
+        "output": 0.3636,
+        "cacheRead": 0.0045
+      }
+    },
+    "openai/gpt-5-pro": {
+      "name": "GPT-5-Pro",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 13.6364,
+        "output": 109.0909
+      }
+    },
+    "openai/gpt-5.1": {
+      "name": "GPT-5.1",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.1364,
+        "output": 9.0909,
+        "cacheRead": 0.1136
+      }
+    },
+    "openai/gpt-5.2": {
+      "name": "GPT-5.2",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.5909,
+        "output": 12.7273,
+        "cacheRead": 0.1591
+      }
+    },
+    "openai/gpt-5.2-pro": {
+      "name": "GPT-5.2-Pro",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 19.0909,
+        "output": 152.7273
+      }
+    },
+    "openai/gpt-5.3-codex": {
+      "name": "GPT-5.3-Codex",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.5909,
+        "output": 12.7273,
+        "cacheRead": 0.1591
+      }
+    },
+    "openai/gpt-5.3-codex-spark": {
+      "name": "GPT-5.3-Codex-Spark",
+      "contextWindow": 128000,
+      "maxTokens": 16384,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "openai/gpt-5.4": {
+      "name": "GPT-5.4",
+      "contextWindow": 1050000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 2.2727,
+        "output": 13.6364,
+        "cacheRead": 0.2273
+      }
+    },
+    "openai/gpt-5.4-mini": {
+      "name": "GPT-5.4-Mini",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.6818,
+        "output": 4.0909,
+        "cacheRead": 0.0682
+      }
+    },
+    "openai/gpt-5.4-nano": {
+      "name": "GPT-5.4-Nano",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1818,
+        "output": 1.1364,
+        "cacheRead": 0.0182
+      }
+    },
+    "openai/gpt-5.4-pro": {
+      "name": "GPT-5.4-Pro",
+      "contextWindow": 1050000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 27.2727,
+        "output": 163.6364
+      }
+    },
+    "openai/gpt-5.5": {
+      "name": "GPT-5.5",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 4.5455,
+        "output": 27.2727,
+        "cacheRead": 0.4545
+      }
+    },
+    "openai/gpt-5.5-pro": {
+      "name": "GPT-5.5-Pro",
+      "contextWindow": 400000,
+      "maxTokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 27.2727,
+        "output": 163.6364
+      }
+    },
+    "openai/o3": {
+      "name": "o3",
+      "contextWindow": 200000,
+      "maxTokens": 100000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.8182,
+        "output": 7.2727,
+        "cacheRead": 0.4545
+      }
+    },
+    "openai/o3-pro": {
+      "name": "o3-pro",
+      "contextWindow": 200000,
+      "maxTokens": 100000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 18.1818,
+        "output": 72.7273
+      }
+    },
+    "xai/grok-4.20-multi-agent": {
+      "name": "Grok-4.20-Multi-Agent",
+      "contextWindow": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1.2626,
+        "output": 2.5253,
+        "cacheRead": 0.202
+      }
+    }
+  }
+}

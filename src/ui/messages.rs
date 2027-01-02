@@ -589,6 +589,7 @@ impl UtterApp {
                         .clone()
                         .unwrap_or_else(|| text.timeline_awaiting_reply().to_owned());
 
+                    let bw = theme.border_width();
                     Some(
                         div()
                             .id("conversation-timeline-preview")
@@ -598,8 +599,8 @@ impl UtterApp {
                             .w(px(320.0))
                             .opacity(fade)
                             .rounded(radius::LG)
-                            .border(px(theme.border_width()))
-                            .border_color(theme.border_strong())
+                            .border(px(bw))
+                            .border_color(theme.glass_border_color(0.25))
                             .bg(theme.surface)
                             .shadow(crate::theme::scale_shadows(&theme.shadow_lg(), fade))
                             .px_4()
@@ -669,6 +670,8 @@ impl UtterApp {
                 let hp_prev = self.hover_p("sticky:prev", HOVER_ICON, cx);
                 let hp_next = self.hover_p("sticky:next", HOVER_ICON, cx);
 
+                let bw = theme.border_width();
+
                 el.child(
                     div()
                         .id("sticky-prompt-bar-wrap")
@@ -694,9 +697,9 @@ impl UtterApp {
                                         .id("sticky-prompt-bar")
                                         .occlude()
                                         .w_full()
-                                        .rounded(radius::MD)
-                                        .border(px(theme.border_width()))
-                                        .border_color(theme.border_strong())
+                                        .rounded(radius::LG)
+                                        .border(px(bw))
+                                        .border_color(theme.glass_border_color(0.25))
                                         .bg(theme.surface)
                                         .shadow(crate::theme::scale_shadows(
                                             &theme.shadow_md(),
@@ -1343,6 +1346,33 @@ impl UtterApp {
     pub(super) fn render_tool_action(&self, msg: &Message, cx: &mut Context<Self>) -> AnyElement {
         let copy_key = format!("tool-copy-{}", msg.id);
         let full_key = format!("tool-full:{}", msg.id);
+        if msg.tool_call_id.is_none()
+            && msg
+                .tool_info
+                .as_ref()
+                .is_some_and(|info| info.name == "terminal")
+        {
+            let rerun_key = format!("tool-rerun-{}", msg.id);
+            return render_terminal_card(
+                msg,
+                self.theme(),
+                self.settings.language,
+                self.expanded_tools.contains(&msg.id),
+                self.expanded_groups.contains(&full_key),
+                self.active_copied_key() == Some(copy_key.as_str()),
+                !self.has_blocking_modal(),
+                self.can_submit(),
+                self.hover_p(&format!("tool-card-{}", msg.id), HOVER_CARD, cx),
+                self.hover_p(&copy_key, HOVER_ICON, cx),
+                self.hover_p(&rerun_key, HOVER_ICON, cx),
+                if self.decor_live {
+                    self.pill_phase_s()
+                } else {
+                    0.0
+                },
+                cx,
+            );
+        }
         render_tool_card(
             msg,
             self.theme(),
@@ -1460,13 +1490,11 @@ impl UtterApp {
                     let row_hp = get_hover(&row_key, HOVER_CONTROL, cx);
                     let collapsed_card_key = format!("msg:{msg_id}:collapsed");
                     let collapsed_card_hp = get_hover(&collapsed_card_key, HOVER_CONTROL, cx);
-                    let bubble_border = hover_mix(
-                        hover_mix(theme.border_strong(), theme.line_strong, 0.5),
-                        theme.accent,
-                        jump_pulse,
-                    );
+                    let bw = theme.border_width();
+                    let bubble_border =
+                        hover_mix(theme.glass_border_color(0.15), theme.accent, jump_pulse);
                     let bubble_bg = hover_mix(
-                        hover_mix(theme.surface, theme.surface_2, 0.4),
+                        hover_mix(theme.surface, theme.surface_2, 0.32),
                         theme.accent_soft,
                         jump_pulse * 0.45,
                     );
@@ -1515,14 +1543,15 @@ impl UtterApp {
                                             .role(gpui::Role::Button)
                                             .aria_expanded(false)
                                             .cursor_pointer()
-                                            .rounded(radius::LG)
-                                            .border(px(theme.border_width()))
+                                            .rounded(radius::XL)
+                                            .border(px(bw))
                                             .border_color(bubble_border)
                                             .bg(hover_mix(
                                                 theme.surface,
                                                 theme.surface_2,
                                                 collapsed_card_hp,
                                             ))
+                                            .shadow(theme.shadow_glass_pill(collapsed_card_hp))
                                             .px_4()
                                             .py_2()
                                             .flex()
@@ -1575,13 +1604,13 @@ impl UtterApp {
                                             .into_any_element()
                                     } else {
                                         div()
-                                            .rounded(radius::LG)
-                                            .border(px(theme.border_width()))
+                                            .rounded(radius::XL)
+                                            .border(px(bw))
                                             .border_color(bubble_border)
                                             .bg(bubble_bg)
+                                            .shadow(theme.shadow_glass_pill(0.0))
                                             .px_4()
                                             .py_2()
-                                            .shadow(theme.shadow_sm())
                                             .flex()
                                             .flex_col()
                                             .gap_2()
@@ -3131,6 +3160,414 @@ fn render_tool_card(
                     )
                 }),
         );
+    }
+
+    card.into_any_element()
+}
+
+/// Dedicated inline card for user-initiated `!!` terminal runs.
+/// Styled with Utter's single-pass analytical SDF glass border, showing the
+/// shell command, working directory, exit code, duration, re-run & copy
+/// controls, and scrollable monospace output.
+#[allow(clippy::too_many_arguments)]
+fn render_terminal_card(
+    msg: &crate::models::Message,
+    theme: UtterTheme,
+    text: Language,
+    expanded: bool,
+    show_full: bool,
+    copied_now: bool,
+    keyboard_enabled: bool,
+    can_rerun: bool,
+    card_hp: f32,
+    copy_hp: f32,
+    rerun_hp: f32,
+    age: f32,
+    cx: &mut Context<UtterApp>,
+) -> AnyElement {
+    let info = msg
+        .tool_info
+        .as_ref()
+        .expect("render_terminal_card requires tool_info");
+    let cancellation = msg
+        .notice
+        .as_ref()
+        .filter(|notice| matches!(notice, Notice::ToolCancelled))
+        .map(|notice| notice.render(text));
+    let bw = theme.border_width();
+    let card_key = format!("tool-card-{}", msg.id);
+    let copy_key = format!("tool-copy-{}", msg.id);
+    let rerun_key = format!("tool-rerun-{}", msg.id);
+    let msg_id_toggle = msg.id.clone();
+    let full_key = format!("tool-full:{}", msg.id);
+    let cmd_str = info.args.clone();
+    let rerun_cmd = cmd_str.clone();
+    let cwd_full = info.target_path.clone();
+    let cwd_short = cwd_full.as_deref().map(|raw| {
+        raw.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw)
+            .to_string()
+    });
+    let duration_label = info.duration_ms.map(|ms| {
+        if ms < 1000 {
+            format!("{ms} ms")
+        } else {
+            format!("{:.1} s", ms as f64 / 1000.0)
+        }
+    });
+    let status_text = if info.running {
+        Some(text.harness_running().to_string())
+    } else {
+        cancellation
+            .as_deref()
+            .or(info.summary.as_deref())
+            .map(str::to_string)
+    };
+    let status_fg = if info.running {
+        theme.accent_ink
+    } else if info.is_error {
+        theme.danger
+    } else {
+        theme.muted
+    };
+    let status_bg: Hsla = if info.running {
+        theme.accent_soft.into()
+    } else if info.is_error {
+        with_alpha(theme.danger, 0.14)
+    } else {
+        theme.surface_2.into()
+    };
+    let copy_msg_id = msg.id.clone();
+    let has_copy = !info.running;
+    let show_rerun = !info.running && can_rerun && !cmd_str.trim().is_empty();
+
+    let header = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .child(
+            div()
+                .id(SharedString::from(format!("term-toggle-{}", msg.id)))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .when(keyboard_enabled, |el| el.tab_index(0))
+                .role(gpui::Role::Button)
+                .aria_label(format!("{} {}", text.terminal_mode_badge(), cmd_str))
+                .aria_expanded(expanded)
+                .rounded(radius::SM)
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.expanded_tools.remove(&msg_id_toggle) {
+                        this.expanded_tools.insert(msg_id_toggle.clone());
+                        this.cancel_tail_glide();
+                        this.messages_scroll.set_follow_mode(FollowMode::Normal);
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path("icons/terminal.svg")
+                        .flex_none()
+                        .size(px(14.0))
+                        .text_color(if info.is_error {
+                            theme.danger
+                        } else {
+                            theme.accent_ink
+                        })
+                        .when(info.running && age > 0.0, |el| {
+                            let pulse = (age * 4.0).sin();
+                            let scale = 1.0 + 0.08 * pulse;
+                            el.opacity(0.8 + 0.2 * pulse)
+                                .with_transformation(Transformation::scale(size(scale, scale)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(FONT_MONO)
+                        .text_size(typography::SM)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.accent_ink)
+                        .child("!!"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(FONT_MONO)
+                        .text_size(typography::SM)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .child(cmd_str.clone()),
+                )
+                .when_some(cwd_short, |el, short| {
+                    let tip = cwd_full.clone().unwrap_or_else(|| short.clone());
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("term-cwd-{}", msg.id)))
+                            .flex_none()
+                            .max_w(px(140.0))
+                            .truncate()
+                            .font_family(FONT_MONO)
+                            .text_size(typography::MICRO)
+                            .text_color(theme.muted)
+                            .hint_text(tip, cx)
+                            .child(short),
+                    )
+                })
+                .when_some(status_text, |el, status| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(radius::XS)
+                            .bg(status_bg)
+                            .font_family(FONT_MONO)
+                            .text_size(typography::MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(status_fg)
+                            .child(status),
+                    )
+                })
+                .when_some(duration_label, |el, dur| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(typography::MICRO)
+                            .text_color(theme.muted)
+                            .child(dur),
+                    )
+                })
+                .child(
+                    svg()
+                        .path(if expanded {
+                            "icons/chevron-up.svg"
+                        } else {
+                            "icons/chevron-down.svg"
+                        })
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(hover_mix(theme.muted, theme.fg, card_hp)),
+                ),
+        )
+        .when(show_rerun, |el| {
+            let hk = rerun_key.clone();
+            el.child(
+                div()
+                    .id(SharedString::from(format!("term-rerun-{}", msg.id)))
+                    .when(keyboard_enabled, |el| el.tab_index(0))
+                    .role(gpui::Role::Button)
+                    .hint(text.terminal_rerun(), cx)
+                    .flex_none()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded(radius::SM)
+                    .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, rerun_hp))
+                    .active(|s| s.bg(theme.surface_2))
+                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                        this.set_hover(&hk, *h, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.run_terminal_bang_command(rerun_cmd.clone(), cx);
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/regenerate.svg")
+                            .size(px(12.0))
+                            .text_color(hover_mix(theme.muted, theme.fg, rerun_hp)),
+                    ),
+            )
+        })
+        .when(has_copy, |el| {
+            let ck = copy_key.clone();
+            let hk = copy_key.clone();
+            el.child(
+                div()
+                    .id(SharedString::from(format!("term-copy-{}", msg.id)))
+                    .when(keyboard_enabled, |el| el.tab_index(0))
+                    .role(gpui::Role::Button)
+                    .hint(
+                        if copied_now {
+                            text.copied()
+                        } else {
+                            text.copy()
+                        },
+                        cx,
+                    )
+                    .flex_none()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded(radius::SM)
+                    .bg(if copied_now {
+                        theme.accent_soft
+                    } else {
+                        hover_mix(gpui::rgba(0x00000000), theme.surface_2, copy_hp)
+                    })
+                    .active(|s| s.bg(theme.surface_2))
+                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                        this.set_hover(&hk, *h, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(payload) = this
+                            .active_chat()
+                            .and_then(|c| c.messages.iter().find(|m| m.id == copy_msg_id))
+                            .map(|m| {
+                                if !m.content.trim().is_empty() {
+                                    m.content.clone()
+                                } else {
+                                    m.tool_info
+                                        .as_ref()
+                                        .map(|i| i.args.clone())
+                                        .unwrap_or_default()
+                                }
+                            })
+                            .filter(|s| !s.is_empty())
+                        {
+                            this.mark_copied(ck.clone(), payload, cx);
+                        }
+                    }))
+                    .child(
+                        svg()
+                            .path(if copied_now {
+                                "icons/check.svg"
+                            } else {
+                                "icons/copy.svg"
+                            })
+                            .size(px(12.0))
+                            .text_color(if copied_now {
+                                theme.accent_ink
+                            } else {
+                                hover_mix(theme.muted, theme.fg, copy_hp)
+                            }),
+                    ),
+            )
+        });
+
+    let mut card = div()
+        .id(SharedString::from(format!("terminal-card-{}", msg.id)))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded(radius::LG)
+        .border(px(bw))
+        .border_color(theme.composer_card_border(card_hp))
+        .bg(theme.composer_card_bg())
+        .shadow(theme.shadow_glass_pill(card_hp))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            this.set_hover(&card_key, *hovered, cx);
+        }))
+        .child(header);
+
+    if expanded {
+        if info.running {
+            card = card.child(
+                div()
+                    .rounded(radius::SM)
+                    .border(px(bw))
+                    .border_color(theme.subtle_inner_border(0.0))
+                    .bg(hover_mix(theme.code_bg, theme.surface, 0.30))
+                    .px_2p5()
+                    .py_2()
+                    .font_family(FONT_MONO)
+                    .text_size(typography::CAPTION)
+                    .text_color(theme.muted)
+                    .child(format!(
+                        "{} ({})…",
+                        text.status_terminal(),
+                        crate::harness::shell::terminal_shell_name()
+                    )),
+            );
+        } else {
+            let display_content = cancellation.as_deref().unwrap_or(&msg.content);
+            let total_chars = display_content.chars().count();
+            let is_truncated = total_chars > 4000;
+            let preview: String = if display_content.trim().is_empty() {
+                text.terminal_no_output().to_string()
+            } else if is_truncated && !show_full {
+                let head: String = display_content.chars().take(4000).collect();
+                format!("{head}\n{}", text.truncated_more_chars(total_chars - 4000))
+            } else {
+                display_content.to_owned()
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("term-output-{}", msg.id)))
+                            .max_h(px(360.0))
+                            .overflow_y_scroll()
+                            .overflow_x_scroll()
+                            .rounded(radius::SM)
+                            .border(px(bw))
+                            .border_color(theme.subtle_inner_border(0.0))
+                            .bg(hover_mix(theme.code_bg, theme.surface, 0.30))
+                            .px_2p5()
+                            .py_2()
+                            .font_family(FONT_MONO)
+                            .text_size(typography::CAPTION)
+                            .text_color(if display_content.trim().is_empty() {
+                                theme.muted
+                            } else if info.is_error {
+                                theme.danger
+                            } else {
+                                theme.fg
+                            })
+                            .child(preview),
+                    )
+                    .when(is_truncated, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("term-output-more-{}", msg.id)))
+                                .cursor_pointer()
+                                .self_start()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(radius::XS)
+                                .text_size(typography::CAPTION)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.accent_ink)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_groups.remove(&full_key) {
+                                        this.expanded_groups.insert(full_key.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if show_full {
+                                    text.show_less()
+                                } else {
+                                    text.show_all()
+                                }),
+                        )
+                    }),
+            );
+        }
     }
 
     card.into_any_element()

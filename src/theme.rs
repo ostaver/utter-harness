@@ -12,6 +12,9 @@ pub(crate) mod radius {
     pub const MD: Pixels = px(8.0);
     pub const LG: Pixels = px(10.0);
     pub const XL: Pixels = px(12.0);
+    /// Concentric outer & inner radii for the double-bezel glass composer.
+    pub const COMPOSER_OUTER: Pixels = px(22.0);
+    pub const COMPOSER_INNER: Pixels = px(18.0);
 
     // The 28 px brand tile uses a quarter of its side.
     pub const LOGO: Pixels = px(7.0);
@@ -802,6 +805,228 @@ impl UtterTheme {
             self.line_strong,
             self.contrast_factor.clamp(0.0, 1.0),
         )
+    }
+
+    /// Crisp single-pass analytical SDF glass border color for active sidebar
+    /// chat pills, message bubbles, popovers, and floating cards.
+    pub fn glass_border_color(&self, emphasis: f32) -> Rgba {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let cf = self.contrast_factor.clamp(0.0, 1.0);
+        let em = emphasis.clamp(0.0, 1.0);
+
+        let dark_edge = hover_mix(self.line, self.line_strong, 0.16 + 0.40 * cf + 0.14 * em);
+        let light_edge = hover_mix(self.bg, self.line, 0.54 + 0.32 * cf + 0.12 * em);
+        color_mix(dark_edge, light_edge, t)
+    }
+
+    /// Whisper-soft analytical SDF border for nested wells, chips, and secondary
+    /// controls inside a glass card so inner outlines stay calm and anti-aliased
+    /// without overpowering the card rim.
+    pub fn subtle_inner_border(&self, emphasis: f32) -> Rgba {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let cf = self.contrast_factor.clamp(0.0, 1.0);
+        let em = emphasis.clamp(0.0, 1.0);
+
+        let dark_base = hover_mix(self.surface, self.line, 0.56 + 0.28 * em);
+        let dark_edge = hover_mix(dark_base, self.line_strong, 0.65 * cf);
+        let light_base = hover_mix(self.bg, self.line, 0.34 + 0.24 * em);
+        let light_edge = hover_mix(light_base, self.line_strong, 0.55 * cf);
+        color_mix(dark_edge, light_edge, t)
+    }
+
+    /// Outer glass bezel fill wrapping the main composer card.
+    pub fn composer_bezel_bg(&self) -> Rgba {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let dark_bezel = hover_mix(self.stage_bottom_bg(), self.surface, 0.45);
+        let light_bezel = hover_mix(self.bg, self.surface_2, 0.24);
+        color_mix(dark_bezel, light_bezel, t)
+    }
+
+    /// Subtle single-pass analytical SDF border for the composer's outer bezel.
+    pub fn composer_bezel_border(&self, focus_p: f32) -> Rgba {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let cf = self.contrast_factor.clamp(0.0, 1.0);
+        let fp = focus_p.clamp(0.0, 1.0);
+
+        let dark_edge = hover_mix(
+            self.stage_bottom_bg(),
+            self.line,
+            0.60 + 0.28 * cf + 0.08 * fp,
+        );
+        let light_edge = hover_mix(self.bg, self.line, 0.26 + 0.34 * cf + 0.08 * fp);
+        color_mix(dark_edge, light_edge, t)
+    }
+
+    /// Clean elevated inner card fill for the main composer (stays neutral on focus).
+    pub fn composer_card_bg(&self) -> Rgba {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let dark_card = hover_mix(self.surface, self.surface_2, 0.16);
+        let light_card = self.surface;
+        color_mix(dark_card, light_card, t)
+    }
+
+    /// Single-pass analytical SDF border for the inner composer card, blending in
+    /// the accent focus stroke in Strong contrast.
+    pub fn composer_card_border(&self, focus_p: f32) -> Rgba {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let cf = self.contrast_factor.clamp(0.0, 1.0);
+        let fp = focus_p.clamp(0.0, 1.0);
+
+        let dark_edge = hover_mix(self.line, self.line_strong, 0.14 + 0.42 * cf + 0.10 * fp);
+        let light_edge = hover_mix(self.bg, self.line, 0.62 + 0.30 * cf + 0.10 * fp);
+        let base = color_mix(dark_edge, light_edge, t);
+        hover_mix(base, self.accent, 0.55 * cf * fp)
+    }
+
+    /// Curved 1 px analytical SDF top-edge specular glass highlight rendered just
+    /// inside a card's border so the outer border stays crisp while the top interior
+    /// edge catches overhead light smoothly around rounded corners.
+    pub fn shadow_glass_top_sheen(&self, emphasis: f32) -> Vec<BoxShadow> {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let cf = self.contrast_factor.clamp(0.0, 1.0);
+        let em = emphasis.clamp(0.0, 1.0);
+        let alpha = lerp(0.95, 0.085 + 0.02 * em + 0.03 * cf, t);
+        vec![BoxShadow {
+            color: with_alpha(self.cloud, alpha),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(0.0),
+            inset: true,
+        }]
+    }
+
+    /// Subtle top catch-light + soft ambient lift for the composer's outer glass bezel.
+    pub fn shadow_glass_bezel(&self) -> Vec<BoxShadow> {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let light = vec![
+            BoxShadow {
+                color: with_alpha(self.cloud, 0.72),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            BoxShadow {
+                color: rgba(0x0a25400d).into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(14.0),
+                spread_radius: px(-6.0),
+                inset: false,
+            },
+        ];
+        let dark = vec![
+            BoxShadow {
+                color: with_alpha(self.cloud, 0.025),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            BoxShadow {
+                color: with_alpha(self.shadow_dark, 0.50),
+                offset: point(px(0.0), px(6.0)),
+                blur_radius: px(18.0),
+                spread_radius: px(-8.0),
+                inset: false,
+            },
+        ];
+        if t <= 0.0 {
+            light
+        } else if t >= 1.0 {
+            dark
+        } else {
+            mix_shadows(&light, &dark, t)
+        }
+    }
+
+    /// Soft nesting drop shadow grounding the inner composer card inside its outer bezel.
+    pub fn shadow_glass_card(&self) -> Vec<BoxShadow> {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let light = vec![
+            BoxShadow {
+                color: rgba(0x0a25400f).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x0a254012).into(),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(-3.0),
+                inset: false,
+            },
+        ];
+        let dark = vec![
+            BoxShadow {
+                color: with_alpha(self.shadow_dark, 0.48),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: with_alpha(self.shadow_dark, 0.42),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+        ];
+        if t <= 0.0 {
+            light
+        } else if t >= 1.0 {
+            dark
+        } else {
+            mix_shadows(&light, &dark, t)
+        }
+    }
+
+    /// Top-lit analytical SDF glass sheen + micro-elevation for active/hovered
+    /// sidebar chat pills and user message bubbles.
+    pub fn shadow_glass_pill(&self, emphasis: f32) -> Vec<BoxShadow> {
+        let t = self.dark_factor.clamp(0.0, 1.0);
+        let em = emphasis.clamp(0.0, 1.0);
+        let light = vec![
+            BoxShadow {
+                color: with_alpha(self.cloud, 0.92),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            BoxShadow {
+                color: rgba(0x0a25400e).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(-1.0),
+                inset: false,
+            },
+        ];
+        let dark = vec![
+            BoxShadow {
+                color: with_alpha(self.cloud, 0.09 + 0.025 * em),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            BoxShadow {
+                color: with_alpha(self.shadow_dark, 0.36),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+        ];
+        if t <= 0.0 {
+            light
+        } else if t >= 1.0 {
+            dark
+        } else {
+            mix_shadows(&light, &dark, t)
+        }
     }
 
     /// Recessed track fill for segmented pill selectors and dropdown triggers.
@@ -2325,6 +2550,7 @@ mod theme_tests {
                         t.card_bg,
                         t.control_track_bg(),
                         t.control_active_bg(),
+                        t.composer_card_bg(),
                     ] {
                         let ratio = contrast_ratio(ink, surface);
                         assert!(
@@ -2336,6 +2562,37 @@ mod theme_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glass_surfaces_stay_subtle_and_blend_smoothly() {
+        for look in ThemeLook::ALL {
+            let def = UtterTheme::for_mode(look).with_contrast(false);
+            let strong = UtterTheme::for_mode(look).with_contrast(true);
+            // Outer bezel border stays quieter than the inner card border against bg.
+            let bezel_c = contrast_ratio(def.composer_bezel_border(0.0), def.bg);
+            let card_c = contrast_ratio(def.composer_card_border(0.0), def.bg);
+            assert!(
+                card_c >= bezel_c,
+                "{look:?} inner card border ({card_c:.2}) should be at least as crisp as outer bezel ({bezel_c:.2})"
+            );
+            assert!(
+                contrast_ratio(strong.composer_card_border(0.0), strong.bg) >= card_c - 1e-3,
+                "{look:?} strong contrast should strengthen composer border"
+            );
+            assert!(
+                contrast_ratio(def.subtle_inner_border(0.0), def.surface)
+                    <= contrast_ratio(def.glass_border_color(0.0), def.surface) + 1e-3,
+                "{look:?} subtle inner border should stay quieter than glass card rim"
+            );
+            assert_eq!(def.shadow_glass_top_sheen(0.0).len(), 1);
+            assert!(def.shadow_glass_top_sheen(0.0)[0].inset);
+        }
+        // Smooth polarity blend produces valid shadows without panicking.
+        let mid = blend_themes(UtterTheme::light(), UtterTheme::cursor(), 0.5);
+        assert_eq!(mid.shadow_glass_bezel().len(), 2);
+        assert_eq!(mid.shadow_glass_card().len(), 2);
+        assert_eq!(mid.shadow_glass_pill(0.5).len(), 2);
     }
 
     #[test]

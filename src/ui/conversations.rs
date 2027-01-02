@@ -691,6 +691,7 @@ impl UtterApp {
             }
             let removed = self.chats.remove(pos);
             self.approvals.by_chat.remove(id);
+            self.terminal_cwds.remove(id);
             self.inspector.forget(id);
             self.chats_rev += 1;
             self.recent_chats.retain(|cid| cid != id);

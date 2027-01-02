@@ -459,13 +459,11 @@ labels! {
     harness_running => "harness.running", "Running";
     harness_failed => "harness.failed", "Failed";
     approval_title => "approval.title", "Permission requested";
-    approval_tool_label => "approval.tool_label", "Tool";
     approval_args_label => "approval.args_label", "Arguments";
     approval_allow_once => "approval.allow_once", "Allow once";
     approval_allow_session => "approval.allow_session", "Allow for session";
     approval_allow_always => "approval.allow_always", "Always for this workspace";
     approval_deny => "approval.deny", "Deny";
-    approval_timeout => "approval.timeout", "Auto-denied (timeout)";
     settings_harness => "settings.harness", "Agent Harness";
     settings_harness_enable => "harness.enable", "Enable agent tools";
     settings_harness_hint => "harness.hint", "The assistant can read and edit files and run commands when a trusted folder is configured.";
@@ -478,6 +476,13 @@ labels! {
     settings_max_iterations => "harness.max_rounds", "Max tool rounds";
     settings_shell_timeout => "harness.shell_timeout", "Shell timeout (seconds)";
     status_tool_round => "status.tool_round", "Running tools";
+    status_terminal => "status.terminal", "Running command";
+    terminal_mode_badge => "terminal.mode_badge", "Terminal";
+    terminal_empty_command => "terminal.empty_command", "Enter a command after !! to run it in the terminal.";
+    terminal_rerun => "terminal.rerun", "Run again";
+    terminal_no_output => "terminal.no_output", "(no output)";
+    terminal_local_only => "terminal.local_only", "Runs locally · visible to model";
+    terminal_send_tooltip => "terminal.send_tooltip", "Run in terminal";
     toast_harness_budget => "toast.harness_budget", "Stopped: tool round limit reached";
     toast_folder_added => "toast.folder_added", "Trusted folder added";
     toast_folder_removed => "toast.folder_removed", "Trusted folder removed";
@@ -668,8 +673,8 @@ labels! {
     settings_reasoning_desc => "settings.reasoning.desc", "Controls how deeply reasoning models think before replying.";
     settings_temperature_desc => "settings.temperature.desc", "Higher values increase variety. Double-click the slider to reset to 0.7.";
     settings_session_override_reset => "settings.session_override.reset", "Use default";
-    provider_subscriptions_desc => "provider.subscriptions.desc", "Connect ChatGPT, GitHub Copilot, or OpenCode Go.";
-    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Mistral, OpenRouter, or a compatible endpoint.";
+    provider_subscriptions_desc => "provider.subscriptions.desc", "Connect providers, coding plans, or token subscriptions.";
+    provider_apikey_desc => "provider.apikey.desc", "Connect OpenAI, Anthropic, Gemini, OpenRouter, or compatible endpoints.";
     provider_connected => "provider.connected", "Connected";
     provider_not_configured => "provider.not_configured", "Not connected";
     settings_max_iterations_desc => "settings.max_iterations.desc", "Maximum consecutive tool rounds per assistant turn (1–50).";
@@ -940,6 +945,46 @@ impl Language {
         }
     }
 
+    pub fn sidebar_chat_age(self, secs: i64) -> String {
+        let secs = secs.max(0);
+        match secs {
+            ..60 => term!(self, "sidebar.age.now", "now").to_owned(),
+            60..3_600 => {
+                let minutes = secs / 60;
+                phrase!(self, "sidebar.age.minutes", "{minutes}m", minutes)
+            }
+            3_600..86_400 => {
+                let hours = secs / 3_600;
+                phrase!(self, "sidebar.age.hours", "{hours}h", hours)
+            }
+            86_400..604_800 => {
+                let days = secs / 86_400;
+                phrase!(self, "sidebar.age.days", "{days}d", days)
+            }
+            604_800..2_592_000 => {
+                let weeks = secs / 604_800;
+                phrase!(self, "sidebar.age.weeks", "{weeks}w", weeks)
+            }
+            2_592_000..31_536_000 => {
+                let months = secs / 2_592_000;
+                phrase!(self, "sidebar.age.months", "{months}mo", months)
+            }
+            _ => {
+                let years = secs / 31_536_000;
+                phrase!(self, "sidebar.age.years", "{years}y", years)
+            }
+        }
+    }
+
+    pub fn provider_plan_key_hint(self, plan: &str) -> String {
+        phrase!(
+            self,
+            "provider.plan_key_hint",
+            "Use an API key from your {plan} subscription.",
+            plan
+        )
+    }
+
     pub fn message_cache_hit(self, pct: u64) -> String {
         phrase!(self, "message.cache_hit", "{pct}% cached", pct)
     }
@@ -1047,8 +1092,8 @@ impl Language {
             ("edit", false) => phrase!(self, "work.edited", "Edited {args}", args),
             ("write_file", true) => phrase!(self, "work.writing", "Writing {args}", args),
             ("write_file", false) => phrase!(self, "work.written", "Wrote {args}", args),
-            ("bash", true) => phrase!(self, "work.running", "Running {args}", args),
-            ("bash", false) => phrase!(self, "work.ran", "Ran {args}", args),
+            ("bash" | "terminal", true) => phrase!(self, "work.running", "Running {args}", args),
+            ("bash" | "terminal", false) => phrase!(self, "work.ran", "Ran {args}", args),
             _ => phrase!(self, "work.other", "{tool} {args}", tool, args),
         }
     }
@@ -2242,5 +2287,20 @@ mod tests {
         let dev = Language::DevTerms.local_context_tokens("64.0k");
         assert!(dev.contains("provider.local.context_tokens"), "{dev}");
         assert!(dev.contains("64.0k"), "{dev}");
+    }
+
+    #[test]
+    fn sidebar_chat_age_formats_compact_units_and_devterms() {
+        assert_eq!(Language::English.sidebar_chat_age(0), "now");
+        assert_eq!(Language::English.sidebar_chat_age(600), "10m");
+        assert_eq!(Language::English.sidebar_chat_age(7_200), "2h");
+        assert_eq!(Language::English.sidebar_chat_age(259_200), "3d");
+        assert_eq!(Language::English.sidebar_chat_age(1_209_600), "2w");
+        assert_eq!(Language::English.sidebar_chat_age(5_184_000), "2mo");
+        assert_eq!(Language::English.sidebar_chat_age(31_536_000), "1y");
+        assert_eq!(
+            Language::DevTerms.sidebar_chat_age(600),
+            "⟦sidebar.age.minutes · {minutes}=10⟧"
+        );
     }
 }

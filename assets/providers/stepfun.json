@@ -1,0 +1,132 @@
+{
+  "id": "stepfun",
+  "name": "StepFun",
+  "order": 46,
+  "baseUrl": "https://api.stepfun.ai/v1",
+  "aliases": [
+    "https://api.stepfun.com/v1"
+  ],
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "step-5-preview"
+  },
+  "source": "stepfun-ai",
+  "models": {
+    "deepseek-v4.1-flash": {
+      "name": "DeepSeek V4.1 Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 384000,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.15,
+        "output": 0.6,
+        "cacheRead": 0.003
+      }
+    },
+    "step-1o-turbo-vision": {
+      "name": "Step-1o Turbo Vision",
+      "contextWindow": 32768,
+      "maxTokens": 32768,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": false,
+      "tools": true,
+      "pricing": {
+        "input": 0.36,
+        "output": 1.15,
+        "cacheRead": 0.07
+      }
+    },
+    "step-3.5-flash": {
+      "name": "Step 3.5 Flash",
+      "contextWindow": 256000,
+      "maxTokens": 256000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.3,
+        "cacheRead": 0.02
+      }
+    },
+    "step-3.5-flash-2603": {
+      "name": "Step 3.5 Flash 2603",
+      "contextWindow": 256000,
+      "maxTokens": 256000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.1,
+        "output": 0.3,
+        "cacheRead": 0.02
+      }
+    },
+    "step-3.7-flash": {
+      "name": "Step 3.7 Flash",
+      "contextWindow": 256000,
+      "maxTokens": 256000,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 0.2,
+        "output": 1.15,
+        "cacheRead": 0.04
+      }
+    },
+    "step-5": {
+      "name": "Step 5",
+      "contextWindow": 1000000,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1,
+        "output": 2.7,
+        "cacheRead": 0.1
+      }
+    },
+    "step-5-preview": {
+      "name": "Step 5 Preview",
+      "contextWindow": 1024000,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true,
+      "pricing": {
+        "input": 1,
+        "output": 2.7,
+        "cacheRead": 0.1
+      }
+    }
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "id": "stepfun-step-plan",
+  "name": "StepFun Step Plan",
+  "order": 26,
+  "baseUrl": "https://api.stepfun.ai/step_plan/v1",
+  "aliases": [
+    "https://api.stepfun.com/step_plan/v1"
+  ],
+  "protocol": "chat-completions",
+  "auth": "api-key",
+  "defaults": {
+    "model": "deepseek-v4.1-flash"
+  },
+  "source": "stepfun-ai-step-plan",
+  "models": {
+    "deepseek-v4.1-flash": {
+      "name": "DeepSeek V4.1 Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 384000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "step-3.5-flash": {
+      "name": "Step 3.5 Flash",
+      "contextWindow": 256000,
+      "maxTokens": 256000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "step-3.5-flash-2603": {
+      "name": "Step 3.5 Flash 2603",
+      "contextWindow": 256000,
+      "maxTokens": 256000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "step-3.7-flash": {
+      "name": "Step 3.7 Flash",
+      "contextWindow": 256000,
+      "maxTokens": 256000,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true
+    },
+    "step-5": {
+      "name": "Step 5",
+      "contextWindow": 1000000,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "reasoning": true,
+      "tools": true
+    }
+  }
+}

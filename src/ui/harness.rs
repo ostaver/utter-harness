@@ -8,7 +8,9 @@ use crate::harness::fs_write::{
 };
 use crate::harness::{Decision, Effect, PermissionEngine, Scope, shared_default_registry};
 use crate::models::{Message, Role, ToolInfo};
-use crate::theme::{hover_mix, mix_shadows, radius, scale_shadows, typography, with_alpha};
+use crate::theme::{
+    hover_mix, mix_shadows, radius, scale_shadows, spacing, typography, with_alpha,
+};
 use crate::ui::animations::{HOVER_CONTROL, MotionCue};
 use crate::ui::app::{ApprovalOutcome, PendingApproval, UtterApp};
 use crate::ui::generation::GenerationStatus;
@@ -20,9 +22,6 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-
-/// Seconds the approval modal waits before auto-denying.
-const APPROVAL_TIMEOUT_S: f32 = 45.0;
 
 impl UtterApp {
     pub(super) fn chat_permissions(
@@ -605,13 +604,6 @@ impl UtterApp {
         cx.notify();
     }
 
-    fn approval_countdown_left(&self) -> f32 {
-        self.pending_approval
-            .as_ref()
-            .map(|pa| (APPROVAL_TIMEOUT_S - pa.requested_at.elapsed().as_secs_f32()).max(0.0))
-            .unwrap_or(0.0)
-    }
-
     // ===== The agent tool loop =====
 
     /// Executes one round of tool calls collected on the assistant message,
@@ -1014,7 +1006,6 @@ impl UtterApp {
                     return;
                 };
 
-                let mut timed_out_approval = false;
                 let outcome = match decision {
                     Decision::Deny => Some(ApprovalOutcome::Deny),
                     Decision::Allow => Some(ApprovalOutcome::AllowOnce),
@@ -1047,9 +1038,9 @@ impl UtterApp {
                         if cancel.load(Ordering::Relaxed) {
                             Some(ApprovalOutcome::Deny)
                         } else {
-                            // Surface the approval modal and wait (bounded).
+                            // Surface the approval modal and wait for an explicit user
+                            // decision (or run cancellation / Stop).
                             let (tx, rx) = flume::bounded(1);
-                            let call_id_for_timeout = call.id.clone();
                             let shown = this
                                 .update(cx, |this, cx| {
                                     if !this.is_current(&chat_id, &cancel) {
@@ -1064,7 +1055,6 @@ impl UtterApp {
                                         can_allow_session,
                                         can_allow_always,
                                         responder: tx,
-                                        requested_at: Instant::now(),
                                     });
                                     this.approval_opened_at = Instant::now();
                                     cx.notify();
@@ -1074,29 +1064,7 @@ impl UtterApp {
                             if !shown {
                                 Some(ApprovalOutcome::Deny)
                             } else {
-                                use futures_util::future::select;
-                                let recv = rx.recv_async();
-                                let timer =
-                                    smol::Timer::after(Duration::from_secs_f32(APPROVAL_TIMEOUT_S));
-                                match select(recv, timer).await {
-                                    futures_util::future::Either::Left((res, _)) => {
-                                        res.ok().or(Some(ApprovalOutcome::Deny))
-                                    }
-                                    futures_util::future::Either::Right((_, _)) => {
-                                        timed_out_approval = true;
-                                        let _ = this.update(cx, |this, cx| {
-                                            if this.pending_approval.as_ref().is_some_and(|pa| {
-                                                pa.chat_id == chat_id
-                                                    && pa.call.id == call_id_for_timeout
-                                            }) {
-                                                this.pending_approval = None;
-                                            }
-                                            let msg = this.settings.language.approval_timeout();
-                                            this.show_toast(msg, None, cx);
-                                        });
-                                        Some(ApprovalOutcome::Deny)
-                                    }
-                                }
+                                rx.recv_async().await.ok().or(Some(ApprovalOutcome::Deny))
                             }
                         }
                     }
@@ -1108,8 +1076,6 @@ impl UtterApp {
                     Some(ApprovalOutcome::Deny) | None => {
                         let msg = if let Some(reason) = deny_reason {
                             format!("denied: {reason}")
-                        } else if timed_out_approval {
-                            "denied: approval prompt timed out after 45s. Ask the user before retrying.".to_string()
                         } else {
                             "denied: the user declined this tool call. Ask how to proceed instead of retrying.".to_string()
                         };
@@ -1349,11 +1315,11 @@ impl UtterApp {
             window.focus(&self.root_focus, cx);
         }
 
-        let animated = self.settings.motion.animated();
-        let left = self.approval_countdown_left();
-        let left_label = left.ceil() as u32;
-        let timer_pct = (left / APPROVAL_TIMEOUT_S).clamp(0.0, 1.0);
+        let bw = theme.border_width();
+        let cf = theme.contrast_factor.clamp(0.0, 1.0);
         let is_bash = tool == "bash";
+        let modal_fill = theme.composer_card_bg();
+        let code_well_bg = hover_mix(theme.code_bg, theme.surface, 0.30);
         let allow_shortcuts = self.active_id.as_deref() == Some(pa_chat_id.as_str());
         let from_other_chat = (!allow_shortcuts)
             .then(|| {
@@ -1372,12 +1338,14 @@ impl UtterApp {
         let hp_copy = self.hover_p("appr:copy", HOVER_CONTROL, cx);
         let hp_jump = self.hover_p("appr:jump", HOVER_CONTROL, cx);
         let hp_toggle_diff = self.hover_p("appr:toggle-diff", HOVER_CONTROL, cx);
+        let copied_now = self.active_copied_key() == Some("appr:copy");
 
         let tool_icon = match tool.as_str() {
-            "bash" => "icons/bolt.svg",
-            "edit" => "icons/edit.svg",
+            "bash" => "icons/terminal.svg",
+            "edit" | "write_file" => "icons/edit.svg",
             "grep" | "glob" | "web_search" => "icons/search.svg",
             "web_fetch" => "icons/globe.svg",
+            "list_dir" => "icons/folder.svg",
             _ => "icons/file-text.svg",
         };
 
@@ -1386,20 +1354,21 @@ impl UtterApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .h(px(20.0))
+                .h(px(19.0))
+                .min_w(px(20.0))
                 .px_1p5()
                 .rounded(radius::XS)
                 .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(if primary {
-                        with_alpha(theme.on_accent, 0.34)
+                    el.border(px(bw)).border_color(if primary {
+                        with_alpha(theme.on_accent, 0.28)
                     } else {
-                        theme.line_strong.into()
+                        theme.subtle_inner_border(0.5).into()
                     })
                 })
                 .bg(if primary {
                     with_alpha(theme.on_accent, 0.14)
                 } else {
-                    theme.surface_2.into()
+                    with_alpha(theme.surface_2, 0.72)
                 })
                 .font_family(FONT_MONO)
                 .text_size(typography::MICRO)
@@ -1412,111 +1381,66 @@ impl UtterApp {
                 .child(key.to_string())
         };
 
-        let mut actions = div().flex().flex_col().gap_1p5().flex_shrink_0();
+        let mut actions = div().flex().flex_col().gap_2().flex_shrink_0();
 
-        // Allow once (primary CTA)
-        actions = actions.child(
-            div()
-                .id("approval-allow-once")
-                .flex()
-                .items_center()
-                .justify_between()
-                .rounded(radius::MD)
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(theme.violet)
-                })
-                .bg(hover_mix(theme.accent, theme.accent_hover, hp_once))
-                .shadow(mix_shadows(
-                    &theme.shadow_cta(),
-                    &theme.shadow_cta_hover(),
-                    hp_once,
-                ))
-                .active(|s| s.shadow(theme.shadow_cta_active()))
-                .text_color(theme.on_accent)
-                .text_size(typography::MD)
-                .font_weight(FontWeight::SEMIBOLD)
-                .px_3()
-                .py_2()
-                .cursor_pointer()
-                .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                    this.set_hover("appr:once", *h, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.resolve_approval(ApprovalOutcome::AllowOnce, cx);
-                    }),
-                )
-                .child(div().w(px(20.0)))
-                .child(text.approval_allow_once().to_string())
-                .child(if allow_shortcuts {
-                    kbd_hint("\u{21B5}", true).into_any_element()
-                } else {
-                    div().w(px(20.0)).into_any_element()
-                }),
-        );
-
-        let ghost_btn = |label: String, key: &str, hp: f32| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .rounded(radius::MD)
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5))
-                        .border_color(hover_mix(theme.line, theme.line_strong, hp))
-                })
-                .bg(hover_mix(theme.bg, theme.surface_2, hp))
-                .text_size(typography::SM)
-                .font_weight(FontWeight::MEDIUM)
-                .px_3()
-                .py_1p5()
-                .text_color(theme.fg)
-                .child(div().w(px(20.0)))
-                .child(label)
-                .child(if allow_shortcuts {
-                    kbd_hint(key, false).into_any_element()
-                } else {
-                    div().w(px(20.0)).into_any_element()
-                })
-        };
-
-        if can_allow_session {
-            actions = actions.child(
-                ghost_btn(text.approval_allow_session().to_string(), "S", hp_sess)
-                    .id("approval-allow-session")
-                    .cursor_pointer()
-                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                        this.set_hover("appr:session", *h, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.resolve_approval(ApprovalOutcome::AllowSession, cx);
-                        }),
-                    ),
-            );
-        }
-        if can_allow_always {
-            actions = actions.child(
-                ghost_btn(text.approval_allow_always().to_string(), "A", hp_always)
-                    .id("approval-allow-always")
-                    .cursor_pointer()
-                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                        this.set_hover("appr:always", *h, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.resolve_approval(ApprovalOutcome::AllowAlways, cx);
-                        }),
-                    ),
-            );
-        }
-        if !can_allow_session && !can_allow_always {
+        if can_allow_session || can_allow_always {
+            let mut grant_row = div().flex().items_center().gap_2().w_full();
+            let glass_grant_btn = |label: String, key: &str, hp: f32| {
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(34.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .rounded(radius::MD)
+                    .border(px(bw))
+                    .border_color(theme.subtle_inner_border(hp))
+                    .bg(hover_mix(theme.surface, theme.surface_2, 0.28 + 0.72 * hp))
+                    .text_size(typography::SM)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hover_mix(theme.muted, theme.fg, 0.76 + 0.24 * hp))
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(allow_shortcuts, |el| el.child(kbd_hint(key, false)))
+            };
+            if can_allow_session {
+                grant_row = grant_row.child(
+                    glass_grant_btn(text.approval_allow_session().to_string(), "S", hp_sess)
+                        .id("approval-allow-session")
+                        .cursor_pointer()
+                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                            this.set_hover("appr:session", *h, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.resolve_approval(ApprovalOutcome::AllowSession, cx);
+                            }),
+                        ),
+                );
+            }
+            if can_allow_always {
+                grant_row = grant_row.child(
+                    glass_grant_btn(text.approval_allow_always().to_string(), "A", hp_always)
+                        .id("approval-allow-always")
+                        .cursor_pointer()
+                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                            this.set_hover("appr:always", *h, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.resolve_approval(ApprovalOutcome::AllowAlways, cx);
+                            }),
+                        ),
+                );
+            }
+            actions = actions.child(grant_row);
+        } else {
             actions = actions.child(
                 div()
                     .text_size(typography::CAPTION)
@@ -1525,51 +1449,102 @@ impl UtterApp {
                     .child(text.approval_once_only_hint().to_string()),
             );
         }
-        actions = actions.child(
-            div()
-                .id("approval-deny")
-                .flex()
-                .items_center()
-                .justify_between()
-                .rounded(radius::MD)
-                .when(theme.contrast, |el| {
-                    el.border(px(1.5)).border_color(hover_mix(
-                        theme.line_strong,
-                        theme.danger,
-                        0.45 + 0.55 * hp_deny,
-                    ))
-                })
-                .bg(hover_mix(theme.bg, theme.danger, hp_deny * 0.08))
-                .text_size(typography::SM)
-                .font_weight(FontWeight::SEMIBOLD)
-                .px_3()
-                .py_1p5()
-                .text_color(theme.danger)
-                .cursor_pointer()
-                .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                    this.set_hover("appr:deny", *h, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.resolve_approval(ApprovalOutcome::Deny, cx);
-                    }),
-                )
-                .child(div().w(px(20.0)))
-                .child(text.approval_deny().to_string())
-                .child(if allow_shortcuts {
-                    kbd_hint("Esc", false).into_any_element()
-                } else {
-                    div().w(px(20.0)).into_any_element()
-                }),
-        );
 
-        let bar_color = if left <= 10.0 {
-            theme.danger
-        } else {
-            theme.accent
-        };
+        // Primary decision row: Deny (left) and Allow once (right)
+        let primary_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(
+                div()
+                    .id("approval-deny")
+                    .flex()
+                    .flex_1()
+                    .h(px(38.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .rounded(radius::MD)
+                    .border(px(bw))
+                    .border_color(hover_mix(
+                        theme.subtle_inner_border(hp_deny),
+                        theme.danger,
+                        (0.32 + 0.28 * cf) * hp_deny,
+                    ))
+                    .bg(hover_mix(
+                        hover_mix(theme.surface, theme.surface_2, 0.25),
+                        theme.danger,
+                        0.08 * hp_deny,
+                    ))
+                    .text_size(typography::SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hover_mix(theme.muted, theme.danger, 0.65 + 0.35 * hp_deny))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.set_hover("appr:deny", *h, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resolve_approval(ApprovalOutcome::Deny, cx);
+                        }),
+                    )
+                    .child(div().w(px(20.0)))
+                    .child(text.approval_deny().to_string())
+                    .child(if allow_shortcuts {
+                        kbd_hint("Esc", false).into_any_element()
+                    } else {
+                        div().w(px(20.0)).into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .id("approval-allow-once")
+                    .flex()
+                    .flex_1()
+                    .h(px(38.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .rounded(radius::MD)
+                    .when(theme.contrast, |el| {
+                        el.border(px(bw)).border_color(theme.violet)
+                    })
+                    .bg(hover_mix(theme.accent, theme.accent_hover, hp_once))
+                    .shadow(mix_shadows(
+                        &theme.shadow_cta(),
+                        &theme.shadow_cta_hover(),
+                        hp_once,
+                    ))
+                    .active(|s| s.shadow(theme.shadow_cta_active()))
+                    .text_color(theme.on_accent)
+                    .text_size(typography::MD)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.set_hover("appr:once", *h, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resolve_approval(ApprovalOutcome::AllowOnce, cx);
+                        }),
+                    )
+                    .child(div().w(px(20.0)))
+                    .child(text.approval_allow_once().to_string())
+                    .child(if allow_shortcuts {
+                        kbd_hint("\u{21B5}", true).into_any_element()
+                    } else {
+                        div().w(px(20.0)).into_any_element()
+                    }),
+            );
+        actions = actions.child(primary_row);
+
         let jump_chat_id = pa_chat_id.clone();
         let copy_args = args.clone();
         let diff_line_limit = if show_all_diff { usize::MAX } else { 400 };
@@ -1598,180 +1573,202 @@ impl UtterApp {
                 cx.stop_propagation();
             })
             .child(
+                // Concentric outer glass bezel (matching Utter's analytical SDF glass surfaces)
                 div()
-                    .id("approval-modal")
+                    .id("approval-modal-bezel")
                     .mt(px(appr_rise * appr_travel))
                     .opacity(appr_p)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .w(px(540.0))
+                    .w(px(548.0))
                     .max_w(relative(0.92))
-                    .max_h(relative(0.88))
-                    .rounded(radius::XL)
-                    .border(px(theme.border_width()))
-                    .border_color(theme.border_strong())
-                    .bg(theme.surface)
+                    .max_h(relative(0.86))
+                    .p(spacing::XS)
+                    .rounded(radius::COMPOSER_OUTER)
+                    .border(px(bw))
+                    .border_color(theme.composer_bezel_border(0.0))
+                    .bg(theme.composer_bezel_bg())
                     .shadow(scale_shadows(&theme.shadow_lg(), appr_p))
-                    .overflow_hidden()
-                    .p_5()
                     .child(
                         div()
+                            .id("approval-modal")
+                            .relative()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .flex_shrink_0()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .gap_3p5()
+                            .rounded(radius::COMPOSER_INNER)
+                            .border(px(bw))
+                            .border_color(theme.composer_card_border(0.0))
+                            .bg(modal_fill)
+                            .shadow(theme.shadow_glass_card())
+                            .overflow_hidden()
+                            .p_5()
+                            // Subtle 1px curved inner top glass sheen (matches composer)
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(36.0))
-                                            .flex_shrink_0()
-                                            .rounded(radius::SM)
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(theme.line)
-                                            })
-                                            .bg(theme.surface_2)
-                                            .child(
-                                                svg()
-                                                    .path(tool_icon)
-                                                    .size(px(16.0))
-                                                    .text_color(theme.accent_ink),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(typography::TITLE)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme.fg)
-                                                    .child(text.approval_title().to_string()),
-                                            )
-                                            .when_some(from_other_chat, |el, title| {
-                                                el.child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .min_w_0()
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .text_size(typography::CAPTION)
-                                                                .text_color(theme.muted)
-                                                                .child(
-                                                                    text.approval_from_chat(&title),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id("approval-jump-chat")
-                                                                .flex_shrink_0()
-                                                                .cursor_pointer()
-                                                                .px_1p5()
-                                                                .py_0p5()
-                                                                .rounded(radius::XS)
-                                                                .bg(hover_mix(
-                                                                    theme.surface_2,
-                                                                    theme.accent_soft,
-                                                                    hp_jump,
-                                                                ))
-                                                                .text_size(typography::CAPTION)
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(theme.accent_ink)
-                                                                .on_hover(cx.listener(
-                                                                    |this, h: &bool, _, cx| {
-                                                                        this.set_hover(
-                                                                            "appr:jump",
-                                                                            *h,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.select_chat(
-                                                                                jump_chat_id
-                                                                                    .clone(),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .child(
-                                                                    text.approval_jump_to_chat(),
-                                                                ),
-                                                        ),
-                                                )
-                                            }),
-                                    ),
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(radius::COMPOSER_INNER - px(bw))
+                                    .shadow(theme.shadow_glass_top_sheen(0.0)),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap_2()
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(radius::XS)
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(if left <= 10.0 {
-                                                    with_alpha(theme.danger, 0.5)
-                                                } else {
-                                                    theme.line.into()
-                                                })
-                                            })
-                                            .bg(theme.code_bg)
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if left <= 10.0 {
-                                                theme.danger
-                                            } else {
-                                                theme.muted
-                                            })
-                                            .child(format!("{left_label}s")),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size(px(34.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(radius::MD)
+                                                    .border(px(bw))
+                                                    .border_color(theme.subtle_inner_border(0.0))
+                                                    .bg(if is_bash {
+                                                        with_alpha(theme.danger, 0.08)
+                                                    } else {
+                                                        theme.surface_2.into()
+                                                    })
+                                                    .child(
+                                                        svg()
+                                                            .path(tool_icon)
+                                                            .size(px(15.0))
+                                                            .text_color(if is_bash {
+                                                                theme.danger
+                                                            } else {
+                                                                theme.accent_ink
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(typography::TITLE)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.fg)
+                                                            .child(text.approval_title().to_string()),
+                                                    )
+                                                    .when_some(from_other_chat, |el, title| {
+                                                        el.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .text_size(typography::CAPTION)
+                                                                        .text_color(theme.muted)
+                                                                        .child(
+                                                                            text.approval_from_chat(
+                                                                                &title,
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("approval-jump-chat")
+                                                                        .flex_shrink_0()
+                                                                        .cursor_pointer()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded(radius::XS)
+                                                                        .border(px(bw))
+                                                                        .border_color(
+                                                                            theme.glass_border_color(
+                                                                                hp_jump,
+                                                                            ),
+                                                                        )
+                                                                        .bg(hover_mix(
+                                                                            theme.surface_2,
+                                                                            theme.accent_soft,
+                                                                            hp_jump,
+                                                                        ))
+                                                                        .text_size(
+                                                                            typography::CAPTION,
+                                                                        )
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme.accent_ink,
+                                                                        )
+                                                                        .on_hover(cx.listener(
+                                                                            |this,
+                                                                             h: &bool,
+                                                                             _,
+                                                                             cx| {
+                                                                                this.set_hover(
+                                                                                    "appr:jump",
+                                                                                    *h,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.select_chat(
+                                                                                        jump_chat_id
+                                                                                            .clone(),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            text.approval_jump_to_chat(),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    }),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("approval-close")
                                             .cursor_pointer()
                                             .flex()
+                                            .flex_shrink_0()
                                             .items_center()
                                             .justify_center()
                                             .size(px(28.0))
-                                            .rounded(radius::SM)
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    theme.line,
-                                                    theme.line_strong,
-                                                    hp_close,
-                                                ))
-                                            })
+                                            .rounded(radius::MD)
+                                            .border(px(bw))
+                                            .border_color(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.subtle_inner_border(1.0),
+                                                hp_close,
+                                            ))
                                             .bg(hover_mix(
                                                 gpui::rgba(0x00000000),
                                                 theme.surface_2,
@@ -1791,201 +1788,237 @@ impl UtterApp {
                                                 }),
                                             )
                                             .child(Icon::Close.render(
-                                                px(14.0),
+                                                px(13.0),
                                                 hover_mix(theme.muted, theme.fg, hp_close),
                                                 hp_close,
                                             )),
                                     ),
-                            ),
-                    )
-                    // In None the textual deadline remains live, without a moving bar.
-                    .when(animated, |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .w_full()
-                                .h(px(3.0))
-                                .rounded(px(2.0))
-                                .bg(theme.surface_2)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(timer_pct))
-                                        .rounded(px(2.0))
-                                        .bg(bar_color),
-                                ),
-                        )
-                    })
-                    .when(is_bash, |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(radius::MD)
-                                .when(theme.contrast, |el| {
-                                    el.border(px(1.5))
-                                        .border_color(with_alpha(theme.danger, 0.35))
-                                })
-                                .bg(with_alpha(theme.danger, 0.08))
-                                .text_size(typography::SM)
-                                .text_color(theme.danger)
-                                .child(text.approval_bash_warning().to_string()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .gap_1p5()
-                            .rounded(radius::MD)
-                            .when(theme.contrast, |el| {
-                                el.border(px(1.5)).border_color(theme.line)
-                            })
-                            .bg(theme.code_bg)
-                            .p_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .text_size(typography::SM)
-                                            .child(
-                                                div()
-                                                    .text_color(theme.muted)
-                                                    .child(text.approval_tool_label().to_string()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_MONO)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.accent_ink)
-                                                    .child(tool),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("approval-copy")
-                                            .cursor_pointer()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(radius::XS)
-                                            .when(theme.contrast, |el| {
-                                                el.border(px(1.5)).border_color(hover_mix(
-                                                    theme.line,
-                                                    theme.line_strong,
-                                                    hp_copy,
-                                                ))
-                                            })
-                                            .bg(hover_mix(theme.surface, theme.surface_2, hp_copy))
-                                            .text_size(typography::CAPTION)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(hover_mix(theme.muted, theme.fg, hp_copy))
-                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                                                this.set_hover("appr:copy", *h, cx);
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            copy_args.to_string(),
-                                                        ),
-                                                    );
-                                                    this.show_toast(
-                                                        this.settings.language.copied(),
-                                                        None,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(text.copy()),
-                                    ),
                             )
+                            .when(is_bash, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(radius::MD)
+                                        .border(px(bw))
+                                        .border_color(hover_mix(
+                                            theme.subtle_inner_border(0.0),
+                                            theme.danger,
+                                            0.08 + 0.24 * cf,
+                                        ))
+                                        .bg(with_alpha(theme.danger, 0.06))
+                                        .text_size(typography::CAPTION)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.danger)
+                                        .child(
+                                            svg()
+                                                .path("icons/shield-alert.svg")
+                                                .size(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.danger),
+                                        )
+                                        .child(text.approval_bash_warning().to_string()),
+                                )
+                            })
                             .child(
+                                // Structured low-contrast payload well
                                 div()
                                     .flex()
                                     .flex_col()
                                     .flex_1()
                                     .min_h_0()
-                                    .gap_1()
+                                    .rounded(radius::LG)
+                                    .border(px(bw))
+                                    .border_color(theme.subtle_inner_border(0.0))
+                                    .bg(code_well_bg)
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_2()
                                             .flex_shrink_0()
+                                            .border_b(px(bw))
+                                            .border_color(theme.subtle_inner_border(0.0))
+                                            .bg(with_alpha(theme.surface_2, 0.28))
                                             .child(
                                                 div()
-                                                    .text_size(typography::SM)
-                                                    .text_color(theme.muted)
-                                                    .child(text.approval_args_label().to_string()),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(radius::XS)
+                                                            .bg(theme.accent_soft)
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(typography::CAPTION)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.accent_ink)
+                                                            .child(tool),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(typography::CAPTION)
+                                                            .text_color(theme.muted)
+                                                            .child(
+                                                                text.approval_args_label()
+                                                                    .to_string(),
+                                                            ),
+                                                    ),
                                             )
-                                            .when(diff_is_long, |el| {
-                                                el.child(
-                                                    div()
-                                                        .id("approval-toggle-diff")
-                                                        .cursor_pointer()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(radius::XS)
-                                                        .bg(hover_mix(
-                                                            gpui::rgba(0x00000000),
-                                                            theme.accent_soft,
-                                                            hp_toggle_diff,
-                                                        ))
-                                                        .text_size(typography::CAPTION)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme.accent_ink)
-                                                        .on_hover(cx.listener(
-                                                            |this, h: &bool, _, cx| {
-                                                                this.set_hover(
-                                                                    "appr:toggle-diff",
-                                                                    *h,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                if let Some(pa) =
-                                                                    this.pending_approval.as_mut()
-                                                                {
-                                                                    pa.show_all_diff =
-                                                                        !pa.show_all_diff;
-                                                                    cx.notify();
-                                                                }
-                                                            }),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .flex_shrink_0()
+                                                    .when(diff_is_long, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id("approval-toggle-diff")
+                                                                .cursor_pointer()
+                                                                .px_2()
+                                                                .py_0p5()
+                                                                .rounded(radius::XS)
+                                                                .bg(hover_mix(
+                                                                    gpui::rgba(0x00000000),
+                                                                    theme.accent_soft,
+                                                                    hp_toggle_diff,
+                                                                ))
+                                                                .text_size(typography::CAPTION)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.accent_ink)
+                                                                .on_hover(cx.listener(
+                                                                    |this, h: &bool, _, cx| {
+                                                                        this.set_hover(
+                                                                            "appr:toggle-diff",
+                                                                            *h,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if let Some(pa) = this
+                                                                            .pending_approval
+                                                                            .as_mut()
+                                                                        {
+                                                                            pa.show_all_diff = !pa
+                                                                                .show_all_diff;
+                                                                            cx.notify();
+                                                                        }
+                                                                    }),
+                                                                )
+                                                                .child(if show_all_diff {
+                                                                    text.show_less()
+                                                                } else {
+                                                                    text.show_all()
+                                                                }),
                                                         )
-                                                        .child(if show_all_diff {
-                                                            text.show_less()
-                                                        } else {
-                                                            text.show_all()
-                                                        }),
-                                                )
-                                            }),
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("approval-copy")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded(radius::SM)
+                                                            .border(px(bw))
+                                                            .border_color(if copied_now {
+                                                                theme.accent_soft_border()
+                                                            } else {
+                                                                hover_mix(
+                                                                    gpui::rgba(0x00000000),
+                                                                    theme.subtle_inner_border(1.0),
+                                                                    hp_copy.max(cf),
+                                                                )
+                                                                .into()
+                                                            })
+                                                            .bg(if copied_now {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                hover_mix(
+                                                                    gpui::rgba(0x00000000),
+                                                                    theme.surface_2,
+                                                                    hp_copy,
+                                                                )
+                                                            })
+                                                            .text_size(typography::CAPTION)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if copied_now {
+                                                                theme.accent_ink
+                                                            } else {
+                                                                hover_mix(
+                                                                    theme.muted,
+                                                                    theme.fg,
+                                                                    hp_copy,
+                                                                )
+                                                            })
+                                                            .on_hover(cx.listener(
+                                                                |this, h: &bool, _, cx| {
+                                                                    this.set_hover(
+                                                                        "appr:copy", *h, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.mark_copied(
+                                                                        "appr:copy".to_string(),
+                                                                        copy_args.to_string(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                svg()
+                                                                    .path(if copied_now {
+                                                                        "icons/check.svg"
+                                                                    } else {
+                                                                        "icons/copy.svg"
+                                                                    })
+                                                                    .size(px(11.0))
+                                                                    .text_color(if copied_now {
+                                                                        theme.accent_ink
+                                                                    } else {
+                                                                        hover_mix(
+                                                                            theme.muted,
+                                                                            theme.fg,
+                                                                            hp_copy,
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .child(if copied_now {
+                                                                text.copied()
+                                                            } else {
+                                                                text.copy()
+                                                            }),
+                                                    ),
+                                            ),
                                     )
                                     .child(if has_styled_diff {
                                         div()
                                             .id("approval-args-scroll")
                                             .flex_1()
                                             .min_h_0()
+                                            .p_3()
                                             .font_family(FONT_MONO)
                                             .text_size(typography::CAPTION)
                                             .max_h(px(260.0))
@@ -2003,8 +2036,10 @@ impl UtterApp {
                                             .id("approval-args-scroll")
                                             .flex_1()
                                             .min_h_0()
+                                            .p_3()
                                             .font_family(FONT_MONO)
                                             .text_size(typography::CAPTION)
+                                            .line_height(relative(1.5))
                                             .text_color(theme.fg)
                                             .max_h(px(260.0))
                                             .overflow_y_scroll()
@@ -2012,9 +2047,9 @@ impl UtterApp {
                                             .child(args)
                                             .into_any_element()
                                     }),
-                            ),
-                    )
-                    .child(actions),
+                            )
+                            .child(actions),
+                    ),
             )
             .into_any_element()
     }

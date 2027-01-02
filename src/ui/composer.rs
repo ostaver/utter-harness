@@ -805,6 +805,11 @@ impl UtterApp {
         let book_mode = self.is_book_mode();
         let book_readiness = self.book_readiness(cx);
         let books = book_readiness.books();
+        let terminal_mode = self.editing_message_id.is_none()
+            && crate::harness::shell::parse_terminal_bang(&self.composer_input.read(cx).value)
+                .is_some();
+        let terminal_cwd =
+            terminal_mode.then(|| self.resolve_terminal_cwd(self.active_id.as_deref()));
 
         let focus_p = if mode.animated() {
             ease_in_out(self.composer_focus_anim)
@@ -813,25 +818,24 @@ impl UtterApp {
         } else {
             0.0
         };
+        let bw = theme.border_width();
         let ring_strength = theme.contrast_factor.clamp(0.0, 1.0) * focus_p;
-        let composer_fill =
-            theme.focus_fill(hover_mix(theme.surface, theme.surface_2, 0.38), focus_p);
-        let mut composer_shadow = if ring_strength > 0.005 {
-            let mut shadows = theme.shadow_composer_focus();
-            // Scale the focus ring smoothly across contrast and focus transitions.
-            shadows[1].color.a *= ring_strength * 0.48;
-            shadows
-        } else {
-            theme.shadow_md()
-        };
-        // The outer lip sits outside the reading column, behind the focus ring.
-        composer_shadow.push(BoxShadow {
-            color: with_alpha(theme.surface, 0.85),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(0.0),
-            spread_radius: spacing::XS,
-            inset: false,
-        });
+        let composer_fill = theme.composer_card_bg();
+        let bezel_border = theme.composer_bezel_border(focus_p);
+        let card_border = theme.composer_card_border(focus_p);
+        let mut composer_shadow = theme.shadow_glass_card();
+        if ring_strength > 0.005 {
+            composer_shadow.insert(
+                0,
+                BoxShadow {
+                    color: with_alpha(theme.accent, ring_strength * 0.45),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(1.0),
+                    inset: false,
+                },
+            );
+        }
         let slash_visible = self.slash_palette.is_visible();
 
         let used = self.estimate_chat_tokens();
@@ -979,10 +983,11 @@ impl UtterApp {
                         let panel_p = palette.panel_alpha(now, mode);
                         let rest = 1.0 - panel_p;
                         let mask = palette.mask();
-                        let border = if is_open {
-                            hover_mix(theme.border_strong(), theme.accent, rest * 0.45)
+                        let slash_border_base = theme.glass_border_color(0.25);
+                        let slash_border = if is_open {
+                            hover_mix(slash_border_base, theme.accent, rest * 0.45)
                         } else {
-                            theme.border_strong()
+                            slash_border_base
                         };
                         let stagger = palette.cascade.and_then(|(at, rows)| {
                             (mode.expressive() && rows == ALL_SLASH_ROWS)
@@ -1030,9 +1035,9 @@ impl UtterApp {
                                     })
                                 })
                                 .opacity(panel_p)
-                                .rounded(radius::MD)
-                                .border(px(theme.border_width()))
-                                .border_color(border)
+                                .rounded(radius::LG)
+                                .border(px(bw))
+                                .border_color(slash_border)
                                 .bg(theme.surface)
                                 .shadow(theme.shadow_lg())
                                 .overflow_hidden()
@@ -1046,8 +1051,8 @@ impl UtterApp {
                                         .justify_between()
                                         .px_3()
                                         .py_2()
-                                        .rounded_t(radius::MD)
-                                        .border_b(px(theme.border_width()))
+                                        .rounded_t(radius::LG - px(bw))
+                                        .border_b(px(bw))
                                         .border_color(theme.hairline())
                                         .bg(theme.slash_head_bg())
                                         .font_family(FONT_MONO)
@@ -1560,32 +1565,61 @@ impl UtterApp {
                                 ),
                         )
                     })
+                    // Concentric double-bezel analytical SDF glass composer frame
                     .child(
                         div()
-                            .rounded(radius::XL)
-                            .border(px(theme.border_width()))
-                            .border_color(hover_mix(
-                                theme.hairline(),
-                                hover_mix(theme.border_strong(), theme.accent, theme.contrast_factor),
-                                focus_p,
-                            ))
-                            .bg(composer_fill)
-                            .shadow(composer_shadow)
-                            .when(flight < 1.0, |el| {
-                                let pulse = (std::f32::consts::PI * flight).sin();
-                                el.relative()
-                                    .bg(hover_mix(composer_fill, theme.accent_soft, pulse * 0.4))
-                                    .when(mode.expressive(), |el| {
-                                        // A short accent stroke catches the arriving row, then tapers away.
-                                        let width = 0.24 * pulse;
-                                        el.child(div().absolute().top(px(-1.0)).left(relative(0.03 + (0.94 - width) * arrival))
-                                            .w(relative(width)).h(px(2.0)).rounded_full().bg(theme.accent_ink).opacity(pulse))
+                            .rounded(radius::COMPOSER_OUTER)
+                            .border(px(bw))
+                            .border_color(bezel_border)
+                            .bg(theme.composer_bezel_bg())
+                            .shadow(theme.shadow_glass_bezel())
+                            .p(spacing::XS)
+                            .child(
+                                div()
+                                    .relative()
+                                    .rounded(radius::COMPOSER_INNER)
+                                    .border(px(bw))
+                                    .border_color(card_border)
+                                    .bg(composer_fill)
+                                    .shadow(composer_shadow)
+                                    .when(flight < 1.0, |el| {
+                                        let pulse = (std::f32::consts::PI * flight).sin();
+                                        el.bg(hover_mix(
+                                            composer_fill,
+                                            theme.accent_soft,
+                                            pulse * 0.4,
+                                        ))
+                                        .when(mode.expressive(), |el| {
+                                            // A short accent stroke catches the arriving row, then tapers away.
+                                            let width = 0.24 * pulse;
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-1.0))
+                                                    .left(relative(
+                                                        0.03 + (0.94 - width) * arrival,
+                                                    ))
+                                                    .w(relative(width))
+                                                    .h(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(theme.accent_ink)
+                                                    .opacity(pulse),
+                                            )
+                                        })
                                     })
-                            })
-                            .p_1p5()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    // Analytical SDF 1 px inner top specular highlight curving cleanly inside the border
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .rounded(radius::COMPOSER_INNER - px(bw))
+                                            .shadow(theme.shadow_glass_top_sheen(focus_p)),
+                                    )
                             // Active Skill Banner (`/book`)
                             .when(book_mode, |el| {
                                 let total_book_pages: usize =
@@ -2026,6 +2060,76 @@ impl UtterApp {
                             .when_some(self.attachment_capacity(book_mode), |el, status| {
                                 el.child(div().px_1p5().pt_1().text_size(typography::SM).text_color(theme.muted).child(status))
                             })
+                            .when_some(terminal_cwd, |el, cwd| {
+                                let full_cwd = cwd.to_string_lossy().into_owned();
+                                let short_cwd = cwd
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|n| !n.is_empty())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| full_cwd.clone());
+                                let shell_name = crate::harness::shell::terminal_shell_name();
+                                el.child(
+                                    div()
+                                        .id("composer-terminal-bar")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(radius::MD)
+                                        .border(px(bw))
+                                        .border_color(theme.subtle_inner_border(0.0))
+                                        .bg(with_alpha(theme.accent_soft, 0.65))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w_0()
+                                                .child(
+                                                    svg()
+                                                        .path("icons/terminal.svg")
+                                                        .size(px(13.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme.accent_ink),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(typography::CAPTION)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.accent_ink)
+                                                        .child(shell_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(typography::CAPTION)
+                                                        .text_color(with_alpha(theme.muted, 0.7))
+                                                        .child("·"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("composer-terminal-cwd")
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(typography::CAPTION)
+                                                        .text_color(theme.muted)
+                                                        .hint_text(full_cwd, cx)
+                                                        .child(short_cwd),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(typography::MICRO)
+                                                .text_color(theme.muted)
+                                                .child(text.terminal_local_only()),
+                                        ),
+                                )
+                            })
                             // TextInput supplies its own horizontal padding.
                             .child(
                                 div()
@@ -2179,7 +2283,14 @@ impl UtterApp {
                                                 let send_hp = if can_send { send_hover_p } else { 0.0 };
                                                 div()
                                                     .id("send-btn")
-                                                    .hint(text.send(), cx)
+                                                    .hint(
+                                                        if terminal_mode {
+                                                            text.terminal_send_tooltip()
+                                                        } else {
+                                                            text.send()
+                                                        },
+                                                        cx,
+                                                    )
                                                     .role(Role::Button)
                                                     .relative()
                                                     .flex()
@@ -2226,6 +2337,7 @@ impl UtterApp {
                                                     .child(Icon::Send.render(px(14.0), theme.on_accent, send_hp))
                                             }),
                                     ),
+                            ),
                             ),
                     ),
             )
