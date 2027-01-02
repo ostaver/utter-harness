@@ -1053,7 +1053,6 @@ enum NavTabIndicator {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavDotKind {
-    Active,
     Attention,
 }
 
@@ -1061,7 +1060,6 @@ fn nav_tab_indicator(
     tab: SettingsTab,
     searching: bool,
     match_count: usize,
-    harness_enabled: bool,
     providers_attention: bool,
 ) -> NavTabIndicator {
     if searching {
@@ -1072,9 +1070,6 @@ fn nav_tab_indicator(
         }
     } else {
         match tab {
-            SettingsTab::Harness if harness_enabled => {
-                NavTabIndicator::StatusDot(NavDotKind::Active)
-            }
             SettingsTab::Providers if providers_attention => {
                 NavTabIndicator::StatusDot(NavDotKind::Attention)
             }
@@ -2453,20 +2448,8 @@ impl UtterApp {
                     SettingsTab::Performance => "settings-tab-performance",
                     SettingsTab::Data => "settings-tab-data",
                 };
-                let status_dot = nav_tab_indicator(
-                    tab,
-                    false,
-                    0,
-                    self.settings.harness_enabled,
-                    providers_attention,
-                );
-                let indicator = nav_tab_indicator(
-                    tab,
-                    searching,
-                    match_count,
-                    self.settings.harness_enabled,
-                    providers_attention,
-                );
+                let status_dot = nav_tab_indicator(tab, false, 0, providers_attention);
+                let indicator = nav_tab_indicator(tab, searching, match_count, providers_attention);
                 let hp = self.hover_p(key, HOVER_CONTROL, cx);
                 let tab_rect_cell = self.settings_ui.nav_rects[tab_idx].clone();
                 let parent_top_cell = self.settings_ui.nav_container_top.clone();
@@ -2578,7 +2561,6 @@ impl UtterApp {
                             ),
                             NavTabIndicator::StatusDot(kind) => {
                                 let color = match kind {
-                                    NavDotKind::Active => theme.accent,
                                     NavDotKind::Attention => theme.danger,
                                 };
                                 el.child(
@@ -2595,7 +2577,6 @@ impl UtterApp {
                                     && search_mode_p < 0.99
                                 {
                                     let color = match kind {
-                                        NavDotKind::Active => theme.accent,
                                         NavDotKind::Attention => theme.danger,
                                     };
                                     el.child(
@@ -8534,35 +8515,35 @@ mod settings_ui {
 
     #[test]
     fn nav_tab_indicator_hides_status_dots_while_searching() {
-        // Not searching: status dots appear on active Harness and Providers needing attention.
+        // Not searching: status dot appears only on Providers needing attention.
         assert_eq!(
-            nav_tab_indicator(SettingsTab::Harness, false, 0, true, true),
-            NavTabIndicator::StatusDot(NavDotKind::Active)
+            nav_tab_indicator(SettingsTab::Harness, false, 0, true),
+            NavTabIndicator::None
         );
         assert_eq!(
-            nav_tab_indicator(SettingsTab::Providers, false, 0, true, true),
+            nav_tab_indicator(SettingsTab::Providers, false, 0, true),
             NavTabIndicator::StatusDot(NavDotKind::Attention)
         );
         assert_eq!(
-            nav_tab_indicator(SettingsTab::General, false, 0, true, true),
+            nav_tab_indicator(SettingsTab::General, false, 0, true),
             NavTabIndicator::None
         );
 
         // Searching: dimmed non-matching tabs suppress status dots; matching tabs show count badges.
         assert_eq!(
-            nav_tab_indicator(SettingsTab::Harness, true, 0, true, true),
+            nav_tab_indicator(SettingsTab::Harness, true, 0, true),
             NavTabIndicator::None
         );
         assert_eq!(
-            nav_tab_indicator(SettingsTab::Providers, true, 0, true, true),
+            nav_tab_indicator(SettingsTab::Providers, true, 0, true),
             NavTabIndicator::None
         );
         assert_eq!(
-            nav_tab_indicator(SettingsTab::Harness, true, 3, true, true),
+            nav_tab_indicator(SettingsTab::Harness, true, 3, true),
             NavTabIndicator::MatchBadge(3)
         );
         assert_eq!(
-            nav_tab_indicator(SettingsTab::Providers, true, 1, false, true),
+            nav_tab_indicator(SettingsTab::Providers, true, 1, true),
             NavTabIndicator::MatchBadge(1)
         );
     }
