@@ -961,7 +961,7 @@ impl PermissionEngine {
     /// Resolves `path` for a tool, defaulting missing/empty `path` to the first
     /// trusted root for `list_dir`, `glob`, and `grep`.
     fn resolve_tool_path(&self, tool: &str, args: &serde_json::Value) -> Option<PathResolution> {
-        if crate::harness::mcp::is_mcp_tool(tool) {
+        if crate::harness::mcp::is_mcp_tool(tool) || tool == "update_plan" {
             return None;
         }
         let raw = args
@@ -1014,6 +1014,11 @@ impl PermissionEngine {
         if tool == "manage_suggestions" {
             return args.get("pack")?.as_str().map(str::to_owned);
         }
+        if tool == "update_plan" {
+            return crate::harness::plan::parse_turn_plan(args)
+                .ok()
+                .map(|_| "plan".to_string());
+        }
         if tool == "read_skill" {
             let name = match args.get("name") {
                 None | Some(serde_json::Value::Null) => "*".to_string(),
@@ -1053,6 +1058,9 @@ impl PermissionEngine {
     /// (`query`/`url`) without requiring trusted folders. Returns `false` when
     /// the target is invalid or escapes the roots (the caller must deny).
     pub fn canonicalize_args(&self, tool: &str, args: &mut serde_json::Value) -> bool {
+        if tool == "update_plan" {
+            return crate::harness::plan::parse_turn_plan(args).is_ok();
+        }
         let mut ok = true;
         if let Some(obj) = args.as_object_mut() {
             if tool == "web_search" {
@@ -1228,6 +1236,15 @@ impl PermissionEngine {
             return Decision::Ask;
         }
 
+        // In-memory UI checklist with zero disk, network, or shell side effects.
+        // Explicit Deny and Ask rules still win; otherwise allow without prompting.
+        if tool == "update_plan" {
+            return match best_non_deny {
+                Some((rule, _)) if rule.effect == Effect::Ask => Decision::Ask,
+                _ => Decision::Allow,
+            };
+        }
+
         // Guarded shell syntax and destructive commands force one-time approval
         // when YOLO is off, even over Allow rules. YOLO skips this guard, while
         // explicit Ask/Deny rules, trust boundaries and restore consent still win.
@@ -1276,7 +1293,10 @@ impl PermissionEngine {
 
     /// True when `grant(tool, args, scope)` can actually mint a rule.
     pub fn can_grant(&self, tool: &str, args: &serde_json::Value, scope: Scope) -> bool {
-        if tool == "manage_suggestions" || (tool == "bash" && scope == Scope::Always) {
+        if tool == "manage_suggestions"
+            || tool == "update_plan"
+            || (tool == "bash" && scope == Scope::Always)
+        {
             return false;
         }
         let canonical = match self.resolve_tool_path(tool, args) {
@@ -1312,8 +1332,12 @@ impl PermissionEngine {
         args: &serde_json::Value,
         scope: Scope,
     ) -> Option<Rule> {
-        // Never persist a blanket `Always` allow rule for shell execution.
-        if tool == "manage_suggestions" || (tool == "bash" && scope == Scope::Always) {
+        // Never persist a blanket `Always` allow rule for shell execution,
+        // profile suggestion edits, or ephemeral plan updates.
+        if tool == "manage_suggestions"
+            || tool == "update_plan"
+            || (tool == "bash" && scope == Scope::Always)
+        {
             return None;
         }
         let canonical = match self.resolve_tool_path(tool, args) {
@@ -2020,4 +2044,40 @@ fn read_skill_canonicalizes_and_honors_deny_ask_yolo() {
     assert!(engine.canonicalize_args("read_skill", &mut list_args));
     assert!(engine.has_required_primary_arg("read_skill", &list_args));
     assert_eq!(engine.decide("read_skill", &list_args), Decision::Allow);
+}
+
+#[cfg(test)]
+#[test]
+fn update_plan_allows_by_default_and_honors_deny_precedence() {
+    let mut engine = PermissionEngine::new(Vec::new(), Vec::new());
+    let mut bad = serde_json::json!({"steps": []});
+    assert!(!engine.canonicalize_args("update_plan", &mut bad));
+    assert!(!engine.has_required_primary_arg("update_plan", &bad));
+    assert_eq!(engine.decide("update_plan", &bad), Decision::Deny);
+
+    let mut valid = serde_json::json!({
+        "status": "Inspecting code",
+        "steps": [{"step": "Read files", "status": "in_progress"}]
+    });
+    assert!(engine.canonicalize_args("update_plan", &mut valid));
+    assert!(engine.has_required_primary_arg("update_plan", &valid));
+    assert_eq!(engine.decide("update_plan", &valid), Decision::Allow);
+    assert!(!engine.can_grant("update_plan", &valid, Scope::Session));
+    assert!(!engine.can_grant("update_plan", &valid, Scope::Always));
+    assert!(
+        engine
+            .grant_rule("update_plan", &valid, Scope::Session)
+            .is_none()
+    );
+    assert!(
+        engine
+            .grant_rule("update_plan", &valid, Scope::Always)
+            .is_none()
+    );
+
+    engine.add_session_rule(Rule::new("update_plan", "*", Effect::Ask));
+    assert_eq!(engine.decide("update_plan", &valid), Decision::Ask);
+
+    engine.add_session_rule(Rule::new("update_plan", "*", Effect::Deny));
+    assert_eq!(engine.decide("update_plan", &valid), Decision::Deny);
 }

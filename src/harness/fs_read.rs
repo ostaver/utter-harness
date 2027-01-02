@@ -345,7 +345,12 @@ impl Tool for ReadFileTool {
         } else {
             format!("{} lines", scan.count)
         };
-        Ok(ToolResult::ok(truncate_output(&out, MAX_OUTPUT_CHARS)).with_summary(summary))
+        let mut result =
+            ToolResult::ok(truncate_output(&out, MAX_OUTPUT_CHARS)).with_summary(summary);
+        if scan.count > 0 {
+            result = result.with_line_range(offset, offset + scan.count - 1);
+        }
+        Ok(result)
     }
 }
 
@@ -1238,6 +1243,34 @@ mod tests {
         assert!(result.is_error);
         assert_eq!(result.summary.as_deref(), Some("timed out"));
         assert!(result.content.contains("list_dir timed out"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_reports_exact_inclusive_line_range_and_omits_empty() {
+        let dir = setup_tree();
+        std::fs::write(dir.join("five.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        let ctx = ctx_for(&dir);
+
+        let full = ReadFileTool
+            .execute(&json!({"path": "five.txt"}), &ctx)
+            .unwrap();
+        assert!(!full.is_error);
+        assert_eq!(full.line_range, Some((1, 5)));
+
+        let slice = ReadFileTool
+            .execute(&json!({"path": "five.txt", "offset": 2, "limit": 3}), &ctx)
+            .unwrap();
+        assert!(!slice.is_error);
+        assert_eq!(slice.line_range, Some((2, 4)));
+
+        let empty = ReadFileTool
+            .execute(&json!({"path": "empty.txt"}), &ctx)
+            .unwrap();
+        assert!(!empty.is_error);
+        assert_eq!(empty.line_range, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(super) const TOOL_GUIDANCE: &str = concat!(
-    "\n\nFor multi-step tool work, include a short user-facing progress update in the assistant content alongside the first tool calls and when a finding changes the next step. State the goal or a verified finding, not private reasoning. Avoid narrating each call. Keep the final answer self-contained.",
+    "\n\nFor multi-step tasks (3+ actions or distinct phases), call `update_plan` early with a concise checklist (3–7 steps, marking the active step `in_progress` and setting a short present-participle `status` line describing what you are doing) and update steps to `completed` as you finish them; skip `update_plan` for quick single-step replies. When calling `bash`, pass a short `description` summarizing what the command does (e.g. 'check git status and recent commits'). Include a brief user-facing progress update only when a finding changes the next step. State verified findings, not private reasoning. Keep the final answer self-contained.",
     "\n\nFor web research, use web search (supports `domains`, `exclude_domains`, `recency`, `provider`) for discovery and `web_fetch` to read pages, APIs, RSS feeds, `llms.txt`, or developer/community links (GitHub, Reddit, Wikipedia, arXiv, Crates.io, npm, PyPI, Hacker News, Stack Exchange, YouTube) directly — never shell out to `curl` for web pages. Batch independent `web_search` or `web_fetch` calls in the same turn so they run in parallel, use `web_fetch`'s `query`/`offset`/`extract_links` parameters on large pages, and cite clickable `[Title](URL)` sources."
 );
 
@@ -164,6 +164,8 @@ impl UtterApp {
             if self.generations[&chat_id].work_started.is_none() {
                 self.cancel_tail_glide();
                 self.messages_scroll.set_follow_mode(FollowMode::Tail);
+                self.live_work_scroll
+                    .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
             }
         }
         cx.notify();

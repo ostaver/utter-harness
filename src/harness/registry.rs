@@ -91,6 +91,12 @@ pub struct ToolResult {
     pub summary: Option<String>,
     /// Optional unified diff for the UI card (edit/write).
     pub diff: Option<String>,
+    /// 1-based inclusive `(start, end)` line range read by `read_file`.
+    pub line_range: Option<(usize, usize)>,
+    /// Process exit code for shell commands.
+    pub exit_code: Option<i32>,
+    /// Structured task plan snapshot for `update_plan`.
+    pub plan: Option<crate::models::TurnPlan>,
     /// Target path touched by a write/edit tool (for backup restore UI).
     pub target_path: Option<String>,
     /// Backup path saved under `backups_dir()` (for one-click revert).
@@ -108,6 +114,9 @@ impl ToolResult {
             is_error: false,
             summary: None,
             diff: None,
+            line_range: None,
+            exit_code: None,
+            plan: None,
             target_path: None,
             backup_path: None,
             pre_write_hash: None,
@@ -121,6 +130,9 @@ impl ToolResult {
             is_error: true,
             summary: None,
             diff: None,
+            line_range: None,
+            exit_code: None,
+            plan: None,
             target_path: None,
             backup_path: None,
             pre_write_hash: None,
@@ -135,6 +147,21 @@ impl ToolResult {
 
     pub fn with_diff(mut self, diff: impl Into<String>) -> Self {
         self.diff = Some(diff.into());
+        self
+    }
+
+    pub fn with_line_range(mut self, start: usize, end: usize) -> Self {
+        self.line_range = Some((start, end));
+        self
+    }
+
+    pub fn with_exit_code(mut self, code: i32) -> Self {
+        self.exit_code = Some(code);
+        self
+    }
+
+    pub fn with_plan(mut self, plan: crate::models::TurnPlan) -> Self {
+        self.plan = Some(plan);
         self
     }
 
@@ -243,6 +270,7 @@ pub fn default_registry() -> Registry {
     reg.register(Box::new(crate::harness::suggestions::SuggestionsTool));
     reg.register(Box::new(crate::harness::web::WebSearchTool));
     reg.register(Box::new(crate::harness::web::WebFetchTool));
+    reg.register(Box::new(crate::harness::plan::UpdatePlanTool));
     reg
 }
 

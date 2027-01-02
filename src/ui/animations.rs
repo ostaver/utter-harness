@@ -36,7 +36,6 @@ pub(super) enum MotionCue {
     StarterFlight,
     Message,
     Paragraph,
-    ThinkingPanel,
     ChromeSelection,
     TabStrip,
     TabEnter,
@@ -59,6 +58,9 @@ pub(super) enum MotionCue {
     RegenFade,
     RegenSettle,
     PromptJumpPulse,
+    ActivityAccordion,
+    ActivityRow,
+    PlanCard,
 }
 
 impl MotionMode {
@@ -95,7 +97,6 @@ impl MotionMode {
             StarterFlight => (0.62, 0.26),
             Message => (0.32, 0.15),
             Paragraph => (0.52, 0.28),
-            ThinkingPanel => (0.34, 0.18),
             ChromeSelection => (0.30, 0.14),
             TabStrip => (0.28, 0.14),
             TabEnter => (0.26, 0.13),
@@ -118,6 +119,9 @@ impl MotionMode {
             RegenFade => (0.28, 0.14),
             RegenSettle => (0.34, 0.16),
             PromptJumpPulse => (0.65, 0.30),
+            ActivityAccordion => (0.26, 0.14),
+            ActivityRow => (0.22, 0.11),
+            PlanCard => (0.30, 0.15),
         };
         self.travel(full, balanced)
     }
@@ -1731,10 +1735,154 @@ impl ReplyReveal {
     }
 }
 
-pub(super) struct ThinkingPanel {
-    pub message: String,
+pub(super) struct AccordionTrack {
     pub track: MotionTrack,
     pub height: Rc<Cell<Pixels>>,
+}
+
+/// Crisp 2×2 chasing dot spinner for active plan steps (matching Utter's
+/// four-tile clockwise chasing light language). Stays legible and still in
+/// `MotionMode::None`.
+pub(super) fn render_plan_spinner(phase: f32, animated: bool, ink: Rgba) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let (sin, cos) = if animated {
+                (phase * TAU).sin_cos()
+            } else {
+                (0.35_f32, 0.85_f32)
+            };
+            let dot = 3.8_f32;
+            let gap = 2.4_f32;
+            let total = dot * 2.0 + gap;
+            let ox = f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - total) * 0.5;
+            let oy = f32::from(bounds.origin.y) + (f32::from(bounds.size.height) - total) * 0.5;
+            for (x, y, wave) in [
+                (0.0, 0.0, cos),
+                (dot + gap, 0.0, sin),
+                (dot + gap, dot + gap, -cos),
+                (0.0, dot + gap, -sin),
+            ] {
+                let alpha = if animated {
+                    (0.32 + 0.68 * (0.5 + 0.5 * wave)).clamp(0.24, 1.0)
+                } else {
+                    (0.46 + 0.44 * (0.5 + 0.5 * wave)).clamp(0.42, 0.92)
+                };
+                let rect = Bounds::new(point(px(ox + x), px(oy + y)), size(px(dot), px(dot)));
+                window.paint_quad(fill(rect, with_alpha(ink, alpha)).corner_radii(px(dot * 0.5)));
+            }
+        },
+    )
+    .size(px(14.0))
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+/// Samples the main stage background color at `screen_y` inside a window of
+/// height `viewport_h`, matching `render_stage_gradient` pixel-for-pixel on
+/// gradient themes (e.g. Obsidian) and crossfades, and returning `theme.bg`
+/// on solid themes.
+pub(super) fn stage_bg_at(theme: UtterTheme, screen_y: f32, viewport_h: f32) -> Rgba {
+    if !theme.has_gradient() {
+        return theme.bg;
+    }
+    let stage_top = 38.0_f32;
+    let stage_h = (viewport_h - stage_top - 10.0).max(1.0);
+    let frac = ((screen_y - stage_top) / stage_h).clamp(0.0, 1.0);
+    let scaled = frac * 4.0;
+    let idx = (scaled.floor() as usize).min(3);
+    let local_t = (scaled - idx as f32).clamp(0.0, 1.0);
+    let grad = hover_mix(theme.grad_stage[idx], theme.grad_stage[idx + 1], local_t);
+    hover_mix(theme.bg, grad, theme.gradient_strength.clamp(0.0, 1.0))
+}
+
+/// Minimal rounded vertical scrollbar thumb painted over the live activity feed
+/// when actions overflow the bounded scroll viewport. Reads `ScrollHandle`
+/// post-layout at paint time so Frame 1 and `MotionMode::None` stay in sync.
+pub(super) fn render_live_feed_scrollbar(
+    scroll: ScrollHandle,
+    hover_p: f32,
+    theme: UtterTheme,
+) -> AnyElement {
+    let thumb_color = with_alpha(
+        hover_mix(theme.muted, theme.fg, hover_p * 0.45),
+        0.24 + 0.26 * hover_p,
+    );
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let max_y = f32::from(scroll.max_offset().y).max(0.0);
+            let viewport_h = f32::from(scroll.bounds().size.height).max(0.0);
+            if max_y <= 4.0 || viewport_h <= 16.0 {
+                return;
+            }
+            let scroll_y = (-f32::from(scroll.offset().y)).clamp(0.0, max_y);
+            let pad_v = 4.0_f32;
+            let track_h = (f32::from(bounds.size.height) - pad_v * 2.0).max(16.0);
+            let content_h = viewport_h + max_y;
+            let thumb_h = ((viewport_h / content_h) * track_h).clamp(24.0, track_h);
+            let frac = (scroll_y / max_y).clamp(0.0, 1.0);
+            let thumb_y = f32::from(bounds.origin.y) + pad_v + frac * (track_h - thumb_h);
+            let w = 4.0_f32;
+            let thumb_x = f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - w) * 0.5;
+            let rect = Bounds::new(point(px(thumb_x), px(thumb_y)), size(px(w), px(thumb_h)));
+            window.paint_quad(fill(rect, thumb_color).corner_radii(px(w * 0.5)));
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+/// Soft vertical top/bottom edge fade over overflowing live activity rows.
+/// Reads live `ScrollHandle` geometry at paint time (working on Frame 1 and in
+/// `MotionMode::None`) and matches the Obsidian stage gradient seamlessly.
+pub(super) fn render_live_feed_edge_fade(
+    scroll: ScrollHandle,
+    top: bool,
+    theme: UtterTheme,
+) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let max_y = f32::from(scroll.max_offset().y).max(0.0);
+            if max_y <= 4.0 {
+                return;
+            }
+            let scroll_y = (-f32::from(scroll.offset().y)).clamp(0.0, max_y);
+            let distance = if top {
+                scroll_y
+            } else {
+                (max_y - scroll_y).max(0.0)
+            };
+            if distance <= 2.0 {
+                return;
+            }
+            let alpha = (distance / 24.0).clamp(0.0, 1.0);
+            let viewport_h = f32::from(window.viewport_size().height);
+            let sample_y = if top {
+                f32::from(bounds.top())
+            } else {
+                f32::from(bounds.bottom())
+            };
+            let bg = stage_bg_at(theme, sample_y, viewport_h);
+            let grad = if top {
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(with_alpha(bg, alpha), 0.0),
+                    linear_color_stop(with_alpha(bg, 0.0), 1.0),
+                )
+            } else {
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(with_alpha(bg, 0.0), 0.0),
+                    linear_color_stop(with_alpha(bg, alpha), 1.0),
+                )
+            };
+            window.paint_quad(fill(bounds, grad));
+        },
+    )
+    .size_full()
+    .into_any_element()
 }
 
 /// The live clock uses whole seconds; retain subsecond precision in the history.

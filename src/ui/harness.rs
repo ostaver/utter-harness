@@ -529,10 +529,11 @@ impl UtterApp {
         backdrop.child(panel).into_any_element()
     }
 
-    /// Whether a specific tool is allowed: web tools are always enabled, while
-    /// local workspace/shell tools follow `harness_enabled`.
+    /// Whether a specific tool is allowed: web tools and the in-memory
+    /// `update_plan` checklist are always enabled when tools are offered,
+    /// while local workspace/shell tools follow `harness_enabled`.
     pub fn tool_enabled_by_settings(&self, tool: &str) -> bool {
-        if crate::harness::web::is_web_tool(tool) {
+        if crate::harness::web::is_web_tool(tool) || tool == "update_plan" {
             true
         } else {
             self.settings.harness_enabled
@@ -540,10 +541,10 @@ impl UtterApp {
     }
 
     /// Wire-format tool schemas for the resolved provider protocol.
-    /// - Web tools are always enabled (ChatGPT `OpenAiResponses` gets OpenAI's
-    ///   native `web_search` with automatic fallback to local `web_search` in
-    ///   `api.rs` plus local `web_fetch`; API Key `ChatCompletions` gets local
-    ///   `web_search` and `web_fetch`).
+    /// - Web tools and `update_plan` are always enabled (ChatGPT `OpenAiResponses`
+    ///   gets OpenAI's native `web_search` with automatic fallback to local
+    ///   `web_search` in `api.rs` plus local `web_fetch`; API Key `ChatCompletions`
+    ///   gets local `web_search` and `web_fetch`).
     /// - Local file/shell tools are included when `harness_enabled` is on.
     pub fn tool_schemas_for_protocol(
         &self,
@@ -554,6 +555,8 @@ impl UtterApp {
         let mut schemas = shared_default_registry().wire_schemas_filtered(|name| {
             if crate::harness::web::is_web_tool(name) {
                 !(native_search && name == "web_search")
+            } else if name == "update_plan" {
+                true
             } else {
                 local
             }
@@ -727,10 +730,17 @@ impl UtterApp {
                             let web_cfg = this.env.build_web_runtime_config(&this.settings);
                             let mut jobs: Vec<(String, String, Value)> =
                                 Vec::with_capacity(ready.len());
+                            let animate_rows = this.settings.motion.animated();
+                            let now_row = Instant::now();
+                            let mut appeared_ids: Vec<String> = Vec::new();
                             if let Some(chat) = this.chat_mut(&chat_id) {
                                 for (call_id, tool_name, canonical) in ready {
                                     let msg_id = Uuid::new_v4().to_string();
                                     let card_summary = summarize_args(&tool_name, &canonical);
+                                    let card_desc = extract_tool_description(&tool_name, &canonical);
+                                    if animate_rows {
+                                        appeared_ids.push(msg_id.clone());
+                                    }
                                     chat.messages.push(Message {
                                         id: msg_id.clone(),
                                         role: Role::Tool,
@@ -752,6 +762,7 @@ impl UtterApp {
                                         tool_info: Some(ToolInfo {
                                             name: tool_name.clone(),
                                             args: card_summary,
+                                            description: card_desc,
                                             running: true,
                                             ..Default::default()
                                         }),
@@ -760,6 +771,10 @@ impl UtterApp {
                                 }
                                 chat.updated_at = chrono::Utc::now().timestamp_millis();
                             }
+                            for id in appeared_ids {
+                                this.activity_appeared_at.insert(id, now_row);
+                            }
+                            this.follow_live_work_tail(&chat_id, jobs.len());
                             cx.notify();
                             Some(Ok((jobs, roots, web_cfg)))
                         });
@@ -833,6 +848,9 @@ impl UtterApp {
                                                         info.running = false;
                                                         info.is_error = result.is_error;
                                                         info.summary = result.summary.clone();
+                                                        info.line_range = result.line_range;
+                                                        info.exit_code = result.exit_code;
+                                                        info.plan = result.plan.clone();
                                                         info.diff = result.diff.clone();
                                                         info.duration_ms = Some(duration_ms);
                                                         info.target_path =
@@ -934,7 +952,12 @@ impl UtterApp {
                     } else if json_invalid {
                         Some("invalid JSON arguments for tool call; pass a valid JSON object matching the tool schema".to_string())
                     } else if !in_root {
-                        if crate::harness::web::is_web_tool(&call.name) {
+                        if call.name == "update_plan" {
+                            let reason = crate::harness::plan::parse_turn_plan(&args)
+                                .err()
+                                .unwrap_or("invalid plan arguments");
+                            Some(format!("invalid plan: {reason}"))
+                        } else if crate::harness::web::is_web_tool(&call.name) {
                             Some("invalid URL or query for web tool (expected public http:// or https:// URL without credentials)".to_string())
                         } else {
                             Some("path or cwd is outside the configured trusted workspace folders (or no trusted folder is configured)".to_string())
@@ -947,11 +970,16 @@ impl UtterApp {
                         None
                     };
                     let card_summary = summarize_args(&call.name, &args);
+                    let card_desc = extract_tool_description(&call.name, &args);
                     let engine_roots = engine.roots().to_vec();
                     let lang = this.settings.language;
 
                     // Append the running card.
                     let tool_msg_id = Uuid::new_v4().to_string();
+                    if this.settings.motion.animated() {
+                        this.activity_appeared_at
+                            .insert(tool_msg_id.clone(), Instant::now());
+                    }
                     if let Some(chat) = this.chat_mut(&chat_id) {
                         chat.messages.push(Message {
                             id: tool_msg_id.clone(),
@@ -974,12 +1002,14 @@ impl UtterApp {
                             tool_info: Some(ToolInfo {
                                 name: call.name.clone(),
                                 args: card_summary,
+                                description: card_desc,
                                 running: true,
                                 ..Default::default()
                             }),
                         });
                         chat.updated_at = chrono::Utc::now().timestamp_millis();
                     }
+                    this.follow_live_work_tail(&chat_id, 1);
                     cx.notify();
                     Some((
                         decision,
@@ -1205,6 +1235,9 @@ impl UtterApp {
                                     info.running = false;
                                     info.is_error = result.is_error;
                                     info.summary = result.summary.clone();
+                                    info.line_range = result.line_range;
+                                    info.exit_code = result.exit_code;
+                                    info.plan = result.plan.clone();
                                     info.diff = result.diff.clone();
                                     info.duration_ms = Some(duration_ms);
                                     info.target_path = result.target_path.clone();
@@ -2997,8 +3030,34 @@ fn workspace_arg<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
 fn is_parallel_safe_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "web_search" | "web_fetch" | "read_file" | "list_dir" | "glob" | "grep" | "read_skill"
+        "web_search"
+            | "web_fetch"
+            | "read_file"
+            | "list_dir"
+            | "glob"
+            | "grep"
+            | "read_skill"
+            | "update_plan"
     )
+}
+
+/// Optional concise human-readable action description (e.g. `bash.description`).
+fn extract_tool_description(tool: &str, args: &Value) -> Option<String> {
+    if tool != "bash" {
+        return None;
+    }
+    let raw = args.get("description").and_then(Value::as_str)?;
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut chars = cleaned.chars();
+    let short: String = chars.by_ref().take(100).collect();
+    Some(if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    })
 }
 
 /// Appends synthetic `"cancelled by user"` `Role::Tool` replies for any
@@ -3138,7 +3197,11 @@ fn format_approval_preview(
             }
             out
         }
-        other if other == "manage_suggestions" || crate::harness::is_mcp_tool(other) => {
+        other
+            if other == "manage_suggestions"
+                || other == "update_plan"
+                || crate::harness::is_mcp_tool(other) =>
+        {
             let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
             crate::harness::executor::truncate_output(&pretty, 8_000)
         }
@@ -3153,6 +3216,17 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
     match tool {
         "read_file" => get("path").unwrap_or_default(),
         "read_skill" => get("name").unwrap_or_else(|| "list".to_string()),
+        "update_plan" => {
+            if let Some(status) = get("status").filter(|s| !s.trim().is_empty()) {
+                status
+            } else {
+                let count = args
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                format!("{count} steps")
+            }
+        }
         "manage_suggestions" => format!(
             "{} · {} {}",
             get("action").unwrap_or_default(),

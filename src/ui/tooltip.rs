@@ -7,6 +7,7 @@ pub(super) trait ControlHint {
     fn hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
     fn hint_text(self, label: impl Into<SharedString>, cx: &Context<UtterApp>) -> Self;
     fn modal_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self;
+    fn modal_hint_text(self, label: impl Into<SharedString>, cx: &Context<UtterApp>) -> Self;
 }
 
 impl ControlHint for Stateful<Div> {
@@ -21,6 +22,11 @@ impl ControlHint for Stateful<Div> {
 
     fn modal_hint(self, label: &'static str, cx: &Context<UtterApp>) -> Self {
         attach(self.aria_label(label), SharedString::from(label), true, cx)
+    }
+
+    fn modal_hint_text(self, label: impl Into<SharedString>, cx: &Context<UtterApp>) -> Self {
+        let label = label.into();
+        attach(self.aria_label(label.clone()), label, true, cx)
     }
 }
 

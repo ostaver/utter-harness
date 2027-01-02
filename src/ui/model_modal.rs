@@ -1,6 +1,6 @@
-//! Centered glass modal for browsing, searching, and switching models across
-//! all connected providers, adjusting reasoning effort, and disconnecting or
-//! signing out of providers.
+//! Anchored floating glass popover for browsing, searching, and switching
+//! models across all connected providers, choosing per-model thinking effort
+//! in a floating side submenu, and disconnecting or signing out of providers.
 
 use crate::assets::FONT_MONO;
 use crate::models::{MotionMode, ProviderMode, ProviderModel, is_loopback_provider};
@@ -12,16 +12,22 @@ use crate::theme::{
 use crate::ui::animations::{HOVER_CONTROL, HOVER_ICON, MotionCue, MotionTrack};
 use crate::ui::app::UtterApp;
 use crate::ui::settings::{SettingsTab, static_input_preview};
-use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::tooltip::ControlHint;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Instant;
 
-const EFFORT_OPTIONS: &[&str] = &["", "minimal", "low", "medium", "high", "xhigh", "max"];
-const FALLBACK_EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh"];
+const FALLBACK_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortSubmenuTarget {
+    pub connection: Connection,
+    pub model_id: String,
+    pub efforts: Vec<String>,
+}
+
 pub struct ModelModalState {
     pub open: bool,
     pub query: String,
@@ -30,7 +36,26 @@ pub struct ModelModalState {
     pub scroll: ScrollHandle,
     pub reveal_selection: bool,
     pub confirm_disconnect: Option<Connection>,
+    pub effort_target: Option<EffortSubmenuTarget>,
+    pub anchor: Rc<Cell<Bounds<Pixels>>>,
     pub(super) anim: Option<(MotionTrack, MotionCue)>,
+}
+
+impl Default for ModelModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            provider_filter: None,
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            reveal_selection: false,
+            confirm_disconnect: None,
+            effort_target: None,
+            anchor: Rc::new(Cell::new(Bounds::default())),
+            anim: None,
+        }
+    }
 }
 
 impl ModelModalState {
@@ -54,6 +79,7 @@ impl ModelModalState {
         self.selected = 0;
         self.reveal_selection = true;
         self.confirm_disconnect = None;
+        self.effort_target = None;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
         self.anim = mode.animated().then(|| {
             (
@@ -67,6 +93,7 @@ impl ModelModalState {
         let from = self.progress(now, mode);
         self.open = false;
         self.confirm_disconnect = None;
+        self.effort_target = None;
         self.anim = (mode.animated() && from > 0.0).then(|| {
             (
                 MotionTrack::retarget(None, from, 0.0, now, mode, MotionCue::PopoverOut),
@@ -103,6 +130,40 @@ impl ModelModalState {
     }
 }
 
+/// Picks the monochrome brand SVG icon for a model/provider (tinted via `text_color`).
+pub(super) fn provider_brand_icon(
+    is_chatgpt: bool,
+    is_local: bool,
+    base_url: &str,
+    model_id: &str,
+) -> &'static str {
+    if is_chatgpt {
+        return "icons/provider-openai.svg";
+    }
+    if is_local {
+        return "icons/monitor.svg";
+    }
+    let id = model_id.to_ascii_lowercase();
+    let base = base_url.to_ascii_lowercase();
+    if id.contains("claude") || base.contains("anthropic") {
+        "icons/provider-claude.svg"
+    } else if id.contains("gemini") || base.contains("googleapis.com") {
+        "icons/provider-gemini.svg"
+    } else if base.contains("openai.com")
+        || base.contains("chatgpt.com")
+        || id.starts_with("gpt-")
+        || id.starts_with("openai/")
+        || id.starts_with("o1")
+        || id.starts_with("o3")
+        || id.starts_with("o4")
+        || id.contains("codex")
+    {
+        "icons/provider-openai.svg"
+    } else {
+        "utter-swirl.svg"
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ConnectedProviderInfo {
     pub connection: Connection,
@@ -120,11 +181,47 @@ pub(super) struct ConnectedProviderInfo {
 pub(super) struct ModelModalEntry {
     pub connection: Connection,
     pub provider_label: String,
+    pub base_url: String,
+    pub is_chatgpt: bool,
+    pub is_local: bool,
     pub model_id: String,
     pub display_name: Option<String>,
     pub context_window: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub rates: Option<String>,
     pub reasoning: Option<bool>,
+    pub efforts: Vec<String>,
     pub is_custom: bool,
+}
+
+impl ModelModalEntry {
+    fn supports_effort(&self) -> bool {
+        if self.is_custom || self.reasoning == Some(false) {
+            return false;
+        }
+        self.reasoning == Some(true) || !self.efforts.is_empty()
+    }
+
+    fn effective_efforts(&self) -> Vec<String> {
+        if !self.supports_effort() {
+            return Vec::new();
+        }
+        if !self.efforts.is_empty() {
+            return self.efforts.clone();
+        }
+        FALLBACK_EFFORTS.iter().map(|&s| s.to_owned()).collect()
+    }
+
+    fn default_effort_hint(&self) -> Option<&str> {
+        if !self.supports_effort() {
+            return None;
+        }
+        if self.efforts.iter().any(|e| e == "medium") {
+            Some("medium")
+        } else {
+            self.efforts.first().map(String::as_str).or(Some("medium"))
+        }
+    }
 }
 
 fn is_subsequence(haystack: &str, needle: &str) -> bool {
@@ -229,11 +326,17 @@ fn short_host_detail(base_url: &str) -> Option<String> {
     })
 }
 
-fn modal_scrim(overlay: Rgba, progress: f32) -> Hsla {
-    with_alpha(overlay, overlay.a * progress.clamp(0.0, 1.0))
-}
-
 impl UtterApp {
+    pub(super) fn active_composer_brand_icon(&self) -> &'static str {
+        let sel = self.model_selection();
+        provider_brand_icon(
+            sel.mode == ProviderMode::ChatGpt,
+            sel.mode == ProviderMode::Local,
+            sel.base_url,
+            sel.model,
+        )
+    }
+
     pub(super) fn connected_providers_for_modal(&self) -> Vec<ConnectedProviderInfo> {
         let settings = &self.settings;
         let text = settings.language;
@@ -449,6 +552,11 @@ impl UtterApp {
                     .map(str::trim)
                     .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&m.id))
                     .map(str::to_owned);
+                let rates = m
+                    .metadata
+                    .pricing
+                    .and_then(|p| p.base_rates())
+                    .map(|(i, o)| format!("{i} / {o}"));
                 entries.push(ModelModalEntry {
                     connection: provider.connection.clone(),
                     provider_label: if is_subq {
@@ -456,10 +564,16 @@ impl UtterApp {
                     } else {
                         provider.label.clone()
                     },
+                    base_url: provider.base_url.clone(),
+                    is_chatgpt: provider.is_chatgpt && !is_subq,
+                    is_local: provider.is_local,
                     model_id: m.id,
                     display_name,
                     context_window: m.metadata.context_window.filter(|&w| w > 0),
+                    max_tokens: m.metadata.max_tokens.filter(|&w| w > 0),
+                    rates,
                     reasoning: m.metadata.reasoning,
+                    efforts: m.metadata.efforts,
                     is_custom: false,
                 });
             }
@@ -479,8 +593,6 @@ impl UtterApp {
             .filter(|f| providers.iter().any(|p| &p.connection == *f));
         let mut matched = filter_model_entries(all, filter, &self.model_modal.query);
 
-        // If the user typed a custom model ID not listed by an OpenAI-compatible/API/local
-        // gateway, let them select it directly on the filtered (or first API/local) provider.
         let query = self.model_modal.query.trim();
         if !query.is_empty()
             && !query.contains(char::is_whitespace)
@@ -495,10 +607,16 @@ impl UtterApp {
             matched.push(ModelModalEntry {
                 connection: target.connection.clone(),
                 provider_label: target.label.clone(),
+                base_url: target.base_url.clone(),
+                is_chatgpt: target.is_chatgpt,
+                is_local: target.is_local,
                 model_id: query.to_owned(),
                 display_name: None,
                 context_window: None,
+                max_tokens: None,
+                rates: None,
                 reasoning: None,
+                efforts: Vec::new(),
                 is_custom: true,
             });
         }
@@ -506,6 +624,10 @@ impl UtterApp {
     }
 
     pub fn open_model_modal(&mut self, cx: &mut Context<Self>) {
+        if self.model_modal.open {
+            self.close_model_modal(true, cx);
+            return;
+        }
         self.tab_context_menu = None;
         self.sidebar_chat_menu = None;
         self.approvals.opened = None;
@@ -526,8 +648,24 @@ impl UtterApp {
             .begin_open(Instant::now(), self.settings.motion);
         self.pending_model_modal_focus = true;
 
-        // Refresh connected providers that don't have a live catalog loaded yet.
+        // Pre-open the Thinking effort submenu for the active model when it supports reasoning.
         let connected = self.connected_providers_for_modal();
+        let entries = self.filtered_model_modal_entries(&connected);
+        let active_conn = self.chat_provider();
+        let active_model = self.effective_model().to_owned();
+        if let Some(entry) = entries
+            .iter()
+            .find(|e| e.connection == active_conn && e.model_id == active_model)
+            .filter(|e| e.supports_effort())
+        {
+            self.model_modal.effort_target = Some(EffortSubmenuTarget {
+                connection: entry.connection.clone(),
+                model_id: entry.model_id.clone(),
+                efforts: entry.effective_efforts(),
+            });
+        }
+
+        // Refresh connected providers that don't have a live catalog loaded yet.
         for provider in connected {
             if provider.needs_key {
                 continue;
@@ -566,6 +704,7 @@ impl UtterApp {
         self.model_modal.anim = None;
         self.model_modal.query.clear();
         self.model_modal.confirm_disconnect = None;
+        self.model_modal.effort_target = None;
         self.model_modal_input.update(cx, |ti, cx| ti.clear(cx));
         self.pending_model_modal_focus = false;
     }
@@ -582,6 +721,17 @@ impl UtterApp {
         cx.notify();
     }
 
+    pub(super) fn sync_model_modal_effort_target(&mut self, entries: &[ModelModalEntry]) {
+        self.model_modal.effort_target = entries
+            .get(self.model_modal.selected)
+            .filter(|e| e.supports_effort())
+            .map(|e| EffortSubmenuTarget {
+                connection: e.connection.clone(),
+                model_id: e.model_id.clone(),
+                efforts: e.effective_efforts(),
+            });
+    }
+
     pub(super) fn select_model_from_modal(
         &mut self,
         connection: Connection,
@@ -592,12 +742,32 @@ impl UtterApp {
         self.close_model_modal(true, cx);
     }
 
+    pub(super) fn select_model_and_effort_from_modal(
+        &mut self,
+        connection: Connection,
+        model_id: String,
+        effort: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_chat_model(connection, Some(model_id), cx);
+        self.set_chat_effort(&effort, cx);
+        self.close_model_modal(true, cx);
+    }
+
     pub(super) fn disconnect_provider(&mut self, connection: &Connection, cx: &mut Context<Self>) {
         if self.model_modal.provider_filter.as_ref() == Some(connection) {
             self.model_modal.provider_filter = None;
         }
         if self.model_modal.confirm_disconnect.as_ref() == Some(connection) {
             self.model_modal.confirm_disconnect = None;
+        }
+        if self
+            .model_modal
+            .effort_target
+            .as_ref()
+            .is_some_and(|t| &t.connection == connection)
+        {
+            self.model_modal.effort_target = None;
         }
 
         match connection {
@@ -772,31 +942,27 @@ impl UtterApp {
         }
     }
 
-    fn modal_effort_choices(&self) -> Vec<String> {
-        let selection = self.model_selection();
-        if let Some(meta) = selection.metadata(self.chat_models()) {
-            if meta.reasoning == Some(false) {
-                return Vec::new();
-            }
-            if !meta.efforts.is_empty() {
-                let mut opts = vec![String::new()];
-                for e in &meta.efforts {
-                    if !opts.iter().any(|existing| existing == e) {
-                        opts.push(e.clone());
-                    }
-                }
-                return opts;
-            }
+    fn model_info_tooltip(&self, entry: &ModelModalEntry) -> String {
+        let text = self.settings.language;
+        let mut parts = vec![format!("{} · {}", entry.provider_label, entry.model_id)];
+        if let Some(limit) = entry.context_window {
+            parts.push(format!(
+                "{}: {}",
+                text.context_window(),
+                crate::usage::format_compact_tokens(limit)
+            ));
         }
-        let current = self.effective_reasoning_effort();
-        let mut opts: Vec<String> = FALLBACK_EFFORTS.iter().map(|&s| s.to_owned()).collect();
-        if !current.is_empty()
-            && EFFORT_OPTIONS.contains(&current.as_str())
-            && !opts.iter().any(|e| e == &current)
-        {
-            opts.push(current);
+        if let Some(limit) = entry.max_tokens {
+            parts.push(format!(
+                "{}: {}",
+                text.model_output_limit(),
+                crate::usage::format_compact_tokens(limit)
+            ));
         }
-        opts
+        if let Some(rates) = entry.rates.as_deref() {
+            parts.push(format!("{}: {rates}", text.model_rates()));
+        }
+        parts.join("  ·  ")
     }
 
     pub fn render_model_modal(
@@ -806,15 +972,13 @@ impl UtterApp {
     ) -> impl IntoElement {
         let theme = self.theme();
         let text = self.settings.language;
+        let motion = self.settings.motion;
         let bw = theme.border_width();
         let modal_fill = theme.composer_card_bg();
         let caret = self.caret_on();
         let interactive = self.model_modal.open;
-        let raw_p = self
-            .model_modal
-            .progress(Instant::now(), self.settings.motion);
+        let raw_p = self.model_modal.progress(Instant::now(), motion);
         let (p, rise) = reveal(raw_p);
-        let travel = self.settings.motion.travel(14.0, 4.0);
 
         let providers = self.connected_providers_for_modal();
         let active_filter = self
@@ -832,61 +996,41 @@ impl UtterApp {
 
         let active_conn = self.chat_provider();
         let active_model = self.effective_model().to_owned();
-        let active_effort = self
-            .chat_pick()
-            .map_or(self.settings.reasoning_effort.as_str(), |p| {
-                p.effort.as_str()
-            })
-            .trim()
-            .to_owned();
+        let active_effort = self.effective_reasoning_effort();
         let has_chat_override = self.chat_pick().is_some();
-        let effort_choices = self.modal_effort_choices();
         let is_searching = !self.model_modal.query.trim().is_empty();
+
+        // Keep the effort submenu valid for the currently visible entries.
+        let effort_target = self.model_modal.effort_target.clone().filter(|t| {
+            !t.efforts.is_empty()
+                && entries
+                    .iter()
+                    .any(|e| e.connection == t.connection && e.model_id == t.model_id)
+        });
 
         let search_fp = ease_glide(self.model_modal_search_focus_anim);
         let search_view = if interactive {
             self.model_modal_input.update(cx, |ti, cx| {
-                ti.render_styled(theme, window, cx, px(30.0), typography::SM, caret)
+                ti.render_styled(theme, window, cx, px(26.0), typography::SM, caret)
                     .into_any_element()
             })
         } else {
-            static_input_preview(&self.model_modal_input, px(30.0), typography::SM, theme, cx)
+            static_input_preview(&self.model_modal_input, px(26.0), typography::SM, theme, cx)
         };
 
-        let hp_close = self.hover_p("mm:close", HOVER_ICON, cx);
         let hp_refresh = self.hover_p("mm:refresh", HOVER_ICON, cx);
-        let hp_providers = self.hover_p("mm:providers", HOVER_CONTROL, cx);
+        let hp_providers = self.hover_p("mm:providers", HOVER_ICON, cx);
         let hp_search_clear = self.hover_p("mm:search-clear", HOVER_ICON, cx);
         let hp_reset = self.hover_p("mm:reset-default", HOVER_CONTROL, cx);
 
-        let subtitle = if providers.is_empty() {
-            text.model_modal_no_providers().to_owned()
-        } else {
-            text.model_modal_subtitle(total_models, providers.len())
-        };
-
-        let kbd_hint = |key: &str| {
-            div()
-                .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded(radius::XS)
-                .bg(with_alpha(theme.surface_2, 0.85))
-                .font_family(FONT_MONO)
-                .text_size(typography::MICRO)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted)
-                .child(key.to_owned())
-        };
-
-        // Build provider filter pills when at least one provider is connected.
+        // Compact provider filter pills (shown when > 1 provider is connected)
         let mut filter_strip = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1p5()
+            .gap_1()
             .flex_shrink_0();
-        if !providers.is_empty() {
+        if providers.len() > 1 {
             let all_selected = active_filter.is_none();
             let hp_all = if all_selected {
                 0.0
@@ -898,31 +1042,32 @@ impl UtterApp {
                     .id("mm-filter-all")
                     .role(Role::Button)
                     .when(interactive, |el| el.cursor_pointer())
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(radius::MD)
+                    .px_2()
+                    .py_0p5()
+                    .rounded(radius::SM)
                     .border(px(bw))
                     .border_color(if all_selected {
-                        theme.subtle_inner_border(0.75)
+                        theme.subtle_inner_border(0.6)
                     } else {
                         hover_mix(
                             gpui::rgba(0x00000000),
-                            theme.subtle_inner_border(0.45),
+                            theme.subtle_inner_border(0.4),
                             hp_all,
                         )
                     })
                     .bg(if all_selected {
-                        theme.accent_soft
+                        theme.surface_2
                     } else {
                         hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp_all)
                     })
                     .text_size(typography::CAPTION)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(if all_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
                     .text_color(if all_selected {
-                        theme.accent_ink
+                        theme.fg
                     } else {
                         hover_mix(theme.muted, theme.fg, hp_all)
                     })
@@ -954,11 +1099,12 @@ impl UtterApp {
                 };
                 let conn_click = provider.connection.clone();
                 let hk_hover = hover_key.clone();
-                let dot_color = if provider.needs_key {
-                    theme.danger
-                } else {
-                    theme.accent
-                };
+                let icon_path = provider_brand_icon(
+                    provider.is_chatgpt,
+                    provider.is_local,
+                    &provider.base_url,
+                    "",
+                );
                 filter_strip = filter_strip.child(
                     div()
                         .id(("mm-filter-provider", idx))
@@ -966,25 +1112,29 @@ impl UtterApp {
                         .when(interactive, |el| el.cursor_pointer())
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_1()
-                        .rounded(radius::MD)
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(radius::SM)
                         .border(px(bw))
                         .border_color(if selected {
-                            theme.subtle_inner_border(0.75)
+                            theme.subtle_inner_border(0.6)
                         } else {
-                            hover_mix(gpui::rgba(0x00000000), theme.subtle_inner_border(0.45), hp)
+                            hover_mix(gpui::rgba(0x00000000), theme.subtle_inner_border(0.4), hp)
                         })
                         .bg(if selected {
-                            theme.accent_soft
+                            theme.surface_2
                         } else {
                             hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp)
                         })
                         .text_size(typography::CAPTION)
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .text_color(if selected {
-                            theme.accent_ink
+                            theme.fg
                         } else {
                             hover_mix(theme.muted, theme.fg, hp)
                         })
@@ -1009,13 +1159,23 @@ impl UtterApp {
                                 }),
                             )
                         })
-                        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                        .child(
+                            svg()
+                                .path(icon_path)
+                                .size(px(11.0))
+                                .flex_shrink_0()
+                                .text_color(if selected {
+                                    theme.accent_ink
+                                } else {
+                                    theme.muted
+                                }),
+                        )
                         .child(provider.label.clone()),
                 );
             }
         }
 
-        // Build scrollable body: either empty states, flat ranked search list, or grouped by provider.
+        // Scrollable model list
         let mut body_list = div()
             .id("model-modal-list")
             .track_scroll(&self.model_modal.scroll)
@@ -1024,8 +1184,8 @@ impl UtterApp {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_1()
-            .pr_1();
+            .gap_0p5()
+            .pr_0p5();
 
         if providers.is_empty() {
             let hp_connect = self.hover_p("mm:connect-empty", HOVER_CONTROL, cx);
@@ -1035,26 +1195,9 @@ impl UtterApp {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_2p5()
-                    .py_8()
-                    .px_4()
-                    .child(
-                        div()
-                            .size(px(36.0))
-                            .rounded(radius::MD)
-                            .border(px(bw))
-                            .border_color(theme.subtle_inner_border(0.0))
-                            .bg(theme.surface_2)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                svg()
-                                    .path("icons/key.svg")
-                                    .size(px(16.0))
-                                    .text_color(theme.accent_ink),
-                            ),
-                    )
+                    .gap_2()
+                    .py_6()
+                    .px_3()
                     .child(
                         div()
                             .text_size(typography::MD)
@@ -1064,9 +1207,8 @@ impl UtterApp {
                     )
                     .child(
                         div()
-                            .max_w(px(360.0))
                             .text_center()
-                            .text_size(typography::SM)
+                            .text_size(typography::CAPTION)
                             .line_height(typography::LEADING_SNUG)
                             .text_color(theme.muted)
                             .child(text.model_modal_no_providers_hint()),
@@ -1077,8 +1219,8 @@ impl UtterApp {
                             .role(Role::Button)
                             .when(interactive, |el| el.cursor_pointer())
                             .mt_1()
-                            .px_4()
-                            .py_2()
+                            .px_3()
+                            .py_1p5()
                             .rounded(radius::MD)
                             .bg(hover_mix(theme.accent, theme.accent_hover, hp_connect))
                             .shadow(theme.shadow_cta())
@@ -1110,11 +1252,10 @@ impl UtterApp {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .py_8()
+                    .py_6()
                     .child(
                         div()
-                            .text_size(typography::MD)
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(typography::SM)
                             .text_color(theme.muted)
                             .child(text.model_modal_no_matches()),
                     )
@@ -1123,13 +1264,13 @@ impl UtterApp {
                             .id("mm-clear-search-empty")
                             .role(Role::Button)
                             .when(interactive, |el| el.cursor_pointer())
-                            .px_3()
+                            .px_2p5()
                             .py_1()
-                            .rounded(radius::MD)
+                            .rounded(radius::SM)
                             .border(px(bw))
                             .border_color(theme.subtle_inner_border(hp_clear))
                             .bg(hover_mix(theme.surface, theme.surface_2, hp_clear))
-                            .text_size(typography::SM)
+                            .text_size(typography::CAPTION)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.fg)
                             .on_hover(cx.listener(|this, h: &bool, _, cx| {
@@ -1151,7 +1292,6 @@ impl UtterApp {
                     ),
             );
         } else if !is_searching {
-            // Grouped view by connected provider (with per-provider Disconnect / Sign out controls)
             let visible_providers: Vec<&ConnectedProviderInfo> = providers
                 .iter()
                 .filter(|p| active_filter.is_none_or(|f| &p.connection == f))
@@ -1169,7 +1309,16 @@ impl UtterApp {
                     theme,
                     cx,
                 );
-                body_list = body_list.child(div().when(p_idx > 0, |el| el.mt_2()).child(header_el));
+                body_list = body_list.child(
+                    div()
+                        .when(p_idx > 0, |el| {
+                            el.mt_1p5()
+                                .pt_1p5()
+                                .border_t(px(bw))
+                                .border_color(theme.subtle_inner_border(0.0))
+                        })
+                        .child(header_el),
+                );
                 list_child_count += 1;
 
                 let group_entries: Vec<(usize, &ModelModalEntry)> = entries
@@ -1194,9 +1343,9 @@ impl UtterApp {
                     };
                     body_list = body_list.child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .text_size(typography::SM)
+                            .px_2p5()
+                            .py_1p5()
+                            .text_size(typography::CAPTION)
                             .text_color(if provider.needs_key {
                                 theme.danger
                             } else {
@@ -1210,13 +1359,19 @@ impl UtterApp {
                         if row_idx == self.model_modal.selected {
                             selected_scroll_child = Some(list_child_count);
                         }
+                        let is_active = entry.connection == active_conn
+                            && entry.model_id == active_model
+                            && !entry.is_custom;
+                        let is_effort_targeted = effort_target.as_ref().is_some_and(|t| {
+                            t.connection == entry.connection && t.model_id == entry.model_id
+                        });
                         body_list = body_list.child(self.render_model_modal_row(
                             entry,
                             row_idx,
                             row_idx == self.model_modal.selected,
-                            entry.connection == active_conn
-                                && entry.model_id == active_model
-                                && !entry.is_custom,
+                            is_active,
+                            is_effort_targeted,
+                            &active_effort,
                             false,
                             interactive,
                             theme,
@@ -1227,18 +1382,23 @@ impl UtterApp {
                 }
             }
         } else {
-            // Flat search results across connected providers (showing provider badge on each row)
             for (row_idx, entry) in entries.iter().enumerate() {
                 if row_idx == self.model_modal.selected {
                     selected_scroll_child = Some(list_child_count);
                 }
+                let is_active = entry.connection == active_conn
+                    && entry.model_id == active_model
+                    && !entry.is_custom;
+                let is_effort_targeted = effort_target.as_ref().is_some_and(|t| {
+                    t.connection == entry.connection && t.model_id == entry.model_id
+                });
                 body_list = body_list.child(self.render_model_modal_row(
                     entry,
                     row_idx,
                     row_idx == self.model_modal.selected,
-                    entry.connection == active_conn
-                        && entry.model_id == active_model
-                        && !entry.is_custom,
+                    is_active,
+                    is_effort_targeted,
+                    &active_effort,
                     true,
                     interactive,
                     theme,
@@ -1255,56 +1415,329 @@ impl UtterApp {
             self.model_modal.scroll.scroll_to_item(scroll_idx);
         }
 
-        // Reasoning effort footer strip
-        let effort_row = (!effort_choices.is_empty()).then(|| {
-            let mut pills = div().flex().flex_wrap().items_center().gap_1();
-            for (idx, val) in effort_choices.iter().enumerate() {
-                let selected = active_effort.eq_ignore_ascii_case(val)
-                    || (val.is_empty()
-                        && (active_effort.is_empty()
-                            || active_effort.eq_ignore_ascii_case("auto")));
-                let hover_key = format!("mm:effort:{idx}");
-                let hp = if selected {
-                    0.0
-                } else {
-                    self.hover_p(&hover_key, HOVER_CONTROL, cx)
-                };
-                let label = if val.is_empty() {
-                    text.reasoning_auto()
-                } else {
-                    text.reasoning_effort_label(val)
-                };
-                let val_click = val.clone();
-                let hk_hover = hover_key.clone();
-                pills = pills.child(
+        // Left panel: Main Model card (same concentric glass border style)
+        let main_card = div()
+            .id("model-modal-bezel")
+            .occlude()
+            .when(interactive, |el| {
+                el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            })
+            .flex()
+            .flex_col()
+            .w(px(368.0))
+            .max_w(window.viewport_size().width - px(24.0))
+            .max_h(
+                (window.viewport_size().height - px(120.0))
+                    .max(px(240.0))
+                    .min(px(452.0)),
+            )
+            .p(spacing::XS)
+            .rounded(radius::COMPOSER_OUTER)
+            .border(px(bw))
+            .border_color(theme.composer_bezel_border(0.0))
+            .bg(theme.composer_bezel_bg())
+            .shadow(scale_shadows(&theme.shadow_lg(), p))
+            .child(
+                div()
+                    .id("model-modal")
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .rounded(radius::COMPOSER_INNER)
+                    .border(px(bw))
+                    .border_color(theme.composer_card_border(0.0))
+                    .bg(modal_fill)
+                    .shadow(theme.shadow_glass_card())
+                    .overflow_hidden()
+                    .px_2p5()
+                    .py_2p5()
+                    // 1px curved inner top glass sheen matching composer & permissions modal
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(radius::COMPOSER_INNER - px(bw))
+                            .shadow(theme.shadow_glass_top_sheen(0.0)),
+                    )
+                    // Header row: "Model" on left + Refresh / Providers icons on right
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_1p5()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(typography::SM)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.muted)
+                                            .child(text.model_modal_title()),
+                                    )
+                                    .when(has_chat_override, |row| {
+                                        row.child(
+                                            div()
+                                                .id("model-modal-reset-default")
+                                                .role(Role::Button)
+                                                .when(interactive, |el| el.cursor_pointer())
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(radius::XS)
+                                                .bg(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.surface_2,
+                                                    hp_reset,
+                                                ))
+                                                .text_size(typography::MICRO)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(hover_mix(
+                                                    theme.muted,
+                                                    theme.accent_ink,
+                                                    hp_reset,
+                                                ))
+                                                .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                    this.set_hover("mm:reset-default", *h, cx);
+                                                }))
+                                                .when(interactive, |el| {
+                                                    el.on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.set_chat_pick(None, cx);
+                                                        }),
+                                                    )
+                                                })
+                                                .child(text.settings_session_override_reset()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(!providers.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("model-modal-refresh")
+                                                .role(Role::Button)
+                                                .modal_hint(text.refresh_models(), cx)
+                                                .when(interactive, |el| el.cursor_pointer())
+                                                .flex()
+                                                .size(px(24.0))
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(radius::SM)
+                                                .bg(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.surface_2,
+                                                    hp_refresh,
+                                                ))
+                                                .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                    this.set_hover("mm:refresh", *h, cx);
+                                                }))
+                                                .when(interactive, |el| {
+                                                    el.on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.refresh_all_connected_catalogs(cx);
+                                                        }),
+                                                    )
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .path("icons/regenerate.svg")
+                                                        .size(px(12.5))
+                                                        .text_color(hover_mix(
+                                                            theme.muted,
+                                                            theme.fg,
+                                                            hp_refresh,
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("model-modal-manage-providers")
+                                            .role(Role::Button)
+                                            .modal_hint(text.model_modal_manage_providers(), cx)
+                                            .when(interactive, |el| el.cursor_pointer())
+                                            .flex()
+                                            .size(px(24.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(radius::SM)
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                hp_providers,
+                                            ))
+                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("mm:providers", *h, cx);
+                                            }))
+                                            .when(interactive, |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.close_model_modal(false, cx);
+                                                        this.open_settings(
+                                                            Some(SettingsTab::Providers),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                            })
+                                            .child(
+                                                svg()
+                                                    .path("icons/settings.svg")
+                                                    .size(px(12.5))
+                                                    .text_color(hover_mix(
+                                                        theme.muted,
+                                                        theme.fg,
+                                                        hp_providers,
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Compact search bar
+                    .when(!providers.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(radius::MD)
+                                .border(px(bw))
+                                .border_color(hover_mix(
+                                    theme.subtle_inner_border(0.1),
+                                    theme.accent,
+                                    search_fp * 0.65,
+                                ))
+                                .bg(theme.focus_fill(theme.code_bg, search_fp))
+                                .child(
+                                    svg()
+                                        .path("icons/search.svg")
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(hover_mix(
+                                            theme.muted,
+                                            theme.accent_ink,
+                                            search_fp,
+                                        )),
+                                )
+                                .child(div().flex_1().min_w_0().child(search_view))
+                                .when(is_searching, |row| {
+                                    row.child(
+                                        div()
+                                            .id("model-modal-search-clear")
+                                            .role(Role::Button)
+                                            .modal_hint(text.model_modal_clear_search(), cx)
+                                            .when(interactive, |el| el.cursor_pointer())
+                                            .flex()
+                                            .size(px(20.0))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(radius::SM)
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                hp_search_clear,
+                                            ))
+                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("mm:search-clear", *h, cx);
+                                            }))
+                                            .when(interactive, |el| {
+                                                el.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.model_modal.query.clear();
+                                                        this.model_modal.selected = 0;
+                                                        this.model_modal_input
+                                                            .update(cx, |ti, cx| ti.clear(cx));
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            })
+                                            .child(
+                                                svg()
+                                                    .path("icons/close.svg")
+                                                    .size(px(10.5))
+                                                    .text_color(hover_mix(
+                                                        theme.muted,
+                                                        theme.fg,
+                                                        hp_search_clear,
+                                                    )),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(providers.len() > 1, |el| el.child(filter_strip))
+                    .child(body_list),
+            );
+
+        // Right floating submenu: "Thinking effort" card (matching screenshot)
+        let effort_card = effort_target.map(|target| {
+            let is_target_active =
+                target.connection == active_conn && target.model_id == active_model;
+            let current_eff = if is_target_active {
+                active_effort.as_str()
+            } else {
+                ""
+            };
+            let mut options = div().flex().flex_col().gap_0p5();
+            for (idx, effort) in target.efforts.iter().enumerate() {
+                let is_selected = is_target_active
+                    && (current_eff.eq_ignore_ascii_case(effort)
+                        || (current_eff.is_empty() && effort == "medium"));
+                let hk = format!("mm:eff-opt:{idx}");
+                let hp = self.hover_p(&hk, HOVER_CONTROL, cx);
+                let hk_hover = hk.clone();
+                let conn_click = target.connection.clone();
+                let model_click = target.model_id.clone();
+                let eff_click = effort.clone();
+
+                options = options.child(
                     div()
-                        .id(("mm-effort", idx))
+                        .id(("mm-eff-opt", idx))
                         .role(Role::Button)
                         .when(interactive, |el| el.cursor_pointer())
-                        .px_2()
-                        .py_0p5()
-                        .rounded(radius::SM)
-                        .border(px(bw))
-                        .border_color(if selected {
-                            theme.subtle_inner_border(0.75)
-                        } else {
-                            hover_mix(gpui::rgba(0x00000000), theme.subtle_inner_border(0.4), hp)
-                        })
-                        .bg(if selected {
-                            theme.accent_soft
-                        } else {
-                            hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp)
-                        })
-                        .text_size(typography::CAPTION)
-                        .font_weight(if selected {
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(radius::MD)
+                        .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp))
+                        .text_size(typography::SM)
+                        .font_weight(if is_selected {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(if selected {
-                            theme.accent_ink
+                        .text_color(if is_selected {
+                            theme.fg
                         } else {
-                            hover_mix(theme.muted, theme.fg, hp)
+                            hover_mix(theme.muted, theme.fg, 0.65 + 0.35 * hp)
                         })
                         .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                             this.set_hover(&hk_hover, *h, cx);
@@ -1314,494 +1747,153 @@ impl UtterApp {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.set_chat_effort(&val_click, cx);
+                                    this.select_model_and_effort_from_modal(
+                                        conn_click.clone(),
+                                        model_click.clone(),
+                                        eff_click.clone(),
+                                        cx,
+                                    );
                                 }),
                             )
                         })
-                        .child(label),
+                        .child(text.reasoning_effort_full_label(effort))
+                        .when(is_selected, |row| {
+                            row.child(
+                                svg()
+                                    .path("icons/check.svg")
+                                    .size(px(13.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.fg),
+                            )
+                        }),
                 );
             }
-            pills
-        });
 
-        div()
-            .id("model-modal-backdrop")
-            .absolute()
-            .top(px(TITLEBAR_HEIGHT))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .when(interactive, |el| el.occlude())
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .bg(modal_scrim(theme.overlay, p))
-            .when(interactive, |el| {
-                el.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_model_modal(true, cx);
-                    }),
-                )
-            })
-            .child(
-                // Concentric outer glass bezel (matches Approval Modal & Composer)
-                div()
-                    .id("model-modal-bezel")
-                    .mt(px(rise * travel))
-                    .opacity(p)
-                    .when(interactive, |el| {
-                        el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    })
-                    .flex()
-                    .flex_col()
-                    .w(px(580.0))
-                    .max_w(relative(0.92))
-                    .h(
-                        (window.viewport_size().height - px(TITLEBAR_HEIGHT + 56.0))
-                            .max(px(320.0))
-                            .min(px(620.0)),
-                    )
-                    .p(spacing::XS)
-                    .rounded(radius::COMPOSER_OUTER)
-                    .border(px(bw))
-                    .border_color(theme.composer_bezel_border(0.0))
-                    .bg(theme.composer_bezel_bg())
-                    .shadow(scale_shadows(&theme.shadow_lg(), p))
-                    .child(
-                        div()
-                            .id("model-modal")
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .gap_3()
-                            .rounded(radius::COMPOSER_INNER)
-                            .border(px(bw))
-                            .border_color(theme.composer_card_border(0.0))
-                            .bg(modal_fill)
-                            .shadow(theme.shadow_glass_card())
-                            .overflow_hidden()
-                            .p_5()
-                            // Subtle 1px curved inner top glass sheen (matches composer & approval)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded(radius::COMPOSER_INNER - px(bw))
-                                    .shadow(theme.shadow_glass_top_sheen(0.0)),
-                            )
-                            // Header
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2p5()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size(px(34.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(radius::MD)
-                                                    .border(px(bw))
-                                                    .border_color(theme.subtle_inner_border(0.0))
-                                                    .bg(theme.surface_2)
-                                                    .child(
-                                                        svg()
-                                                            .path("utter-swirl.svg")
-                                                            .size(px(15.0))
-                                                            .text_color(theme.accent_ink),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(typography::TITLE)
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(theme.fg)
-                                                            .child(text.model_modal_title()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(typography::CAPTION)
-                                                            .text_color(theme.muted)
-                                                            .child(subtitle),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .flex_shrink_0()
-                                            .when(!providers.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .id("model-modal-refresh")
-                                                        .role(Role::Button)
-                                                        .modal_hint(text.refresh_models(), cx)
-                                                        .when(interactive, |el| {
-                                                            el.cursor_pointer()
-                                                        })
-                                                        .flex()
-                                                        .size(px(28.0))
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(radius::SM)
-                                                        .border(px(bw))
-                                                        .border_color(hover_mix(
-                                                            gpui::rgba(0x00000000),
-                                                            theme.subtle_inner_border(0.5),
-                                                            hp_refresh,
-                                                        ))
-                                                        .bg(hover_mix(
-                                                            gpui::rgba(0x00000000),
-                                                            theme.surface_2,
-                                                            hp_refresh,
-                                                        ))
-                                                        .on_hover(cx.listener(
-                                                            |this, h: &bool, _, cx| {
-                                                                this.set_hover(
-                                                                    "mm:refresh",
-                                                                    *h,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .when(interactive, |el| {
-                                                            el.on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(|this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.refresh_all_connected_catalogs(cx);
-                                                                }),
-                                                            )
-                                                        })
-                                                        .child(
-                                                            svg()
-                                                                .path("icons/regenerate.svg")
-                                                                .size(px(13.0))
-                                                                .text_color(hover_mix(
-                                                                    theme.muted,
-                                                                    theme.fg,
-                                                                    hp_refresh,
-                                                                )),
-                                                        ),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .id("model-modal-manage-providers")
-                                                    .role(Role::Button)
-                                                    .when(interactive, |el| el.cursor_pointer())
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .h(px(28.0))
-                                                    .px_2p5()
-                                                    .rounded(radius::SM)
-                                                    .border(px(bw))
-                                                    .border_color(theme.subtle_inner_border(
-                                                        hp_providers * 0.6,
-                                                    ))
-                                                    .bg(hover_mix(
-                                                        theme.surface,
-                                                        theme.surface_2,
-                                                        hp_providers,
-                                                    ))
-                                                    .text_size(typography::CAPTION)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(hover_mix(
-                                                        theme.muted,
-                                                        theme.fg,
-                                                        0.55 + 0.45 * hp_providers,
-                                                    ))
-                                                    .on_hover(cx.listener(
-                                                        |this, h: &bool, _, cx| {
-                                                            this.set_hover("mm:providers", *h, cx);
-                                                        },
-                                                    ))
-                                                    .when(interactive, |el| {
-                                                        el.on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.close_model_modal(false, cx);
-                                                                this.open_settings(
-                                                                    Some(SettingsTab::Providers),
-                                                                    cx,
-                                                                );
-                                                            }),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/settings.svg")
-                                                            .size(px(12.0))
-                                                            .text_color(hover_mix(
-                                                                theme.muted,
-                                                                theme.fg,
-                                                                0.55 + 0.45 * hp_providers,
-                                                            )),
-                                                    )
-                                                    .child(text.model_modal_manage_providers()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("model-modal-close")
-                                                    .role(Role::Button)
-                                                    .modal_hint(text.close_panel(), cx)
-                                                    .when(interactive, |el| el.cursor_pointer())
-                                                    .flex()
-                                                    .size(px(28.0))
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(radius::SM)
-                                                    .border(px(bw))
-                                                    .border_color(hover_mix(
-                                                        gpui::rgba(0x00000000),
-                                                        theme.subtle_inner_border(0.5),
-                                                        hp_close,
-                                                    ))
-                                                    .bg(hover_mix(
-                                                        gpui::rgba(0x00000000),
-                                                        theme.surface_2,
-                                                        hp_close,
-                                                    ))
-                                                    .on_hover(cx.listener(
-                                                        |this, h: &bool, _, cx| {
-                                                            this.set_hover("mm:close", *h, cx);
-                                                        },
-                                                    ))
-                                                    .when(interactive, |el| {
-                                                        el.on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.close_model_modal(true, cx);
-                                                            }),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/close.svg")
-                                                            .size(px(13.0))
-                                                            .text_color(hover_mix(
-                                                                theme.muted,
-                                                                theme.fg,
-                                                                hp_close,
-                                                            )),
-                                                    ),
-                                            ),
-                                    ),
-                            )
-                            // Search bar
-                            .when(!providers.is_empty(), |el| {
-                                el.child(
+            div()
+                .id("model-modal-effort-bezel")
+                .occlude()
+                .when(interactive, |el| {
+                    el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                })
+                .mt_8()
+                .flex()
+                .flex_col()
+                .w(px(196.0))
+                .p(spacing::XS)
+                .rounded(radius::COMPOSER_OUTER)
+                .border(px(bw))
+                .border_color(theme.composer_bezel_border(0.0))
+                .bg(theme.composer_bezel_bg())
+                .shadow(scale_shadows(&theme.shadow_lg(), p))
+                .child(
+                    div()
+                        .id("model-modal-effort-card")
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .rounded(radius::COMPOSER_INNER)
+                        .border(px(bw))
+                        .border_color(theme.composer_card_border(0.0))
+                        .bg(modal_fill)
+                        .shadow(theme.shadow_glass_card())
+                        .overflow_hidden()
+                        .p_2p5()
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(radius::COMPOSER_INNER - px(bw))
+                                .shadow(theme.shadow_glass_top_sheen(0.0)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_1p5()
+                                .py_0p5()
+                                .child(
                                     div()
-                                        .flex_shrink_0()
+                                        .text_size(typography::SM)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted)
+                                        .child(text.model_modal_thinking_effort()),
+                                )
+                                .child(
+                                    div()
+                                        .id("mm-effort-info")
+                                        .modal_hint(text.settings_reasoning_desc(), cx)
                                         .flex()
                                         .items_center()
-                                        .gap_2()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(radius::MD)
-                                        .border(px(bw))
-                                        .border_color(hover_mix(
-                                            theme.subtle_inner_border(0.15),
-                                            theme.accent,
-                                            search_fp * 0.7,
-                                        ))
-                                        .bg(theme.focus_fill(theme.code_bg, search_fp))
+                                        .justify_center()
+                                        .size(px(18.0))
                                         .child(
                                             svg()
-                                                .path("icons/search.svg")
-                                                .size(px(14.0))
-                                                .flex_shrink_0()
-                                                .text_color(hover_mix(
-                                                    theme.muted,
-                                                    theme.accent_ink,
-                                                    search_fp,
-                                                )),
-                                        )
-                                        .child(div().flex_1().min_w_0().child(search_view))
-                                        .when(is_searching, |row| {
-                                            row.child(
-                                                div()
-                                                    .id("model-modal-search-clear")
-                                                    .role(Role::Button)
-                                                    .modal_hint(text.model_modal_clear_search(), cx)
-                                                    .when(interactive, |el| el.cursor_pointer())
-                                                    .flex()
-                                                    .size(px(22.0))
-                                                    .flex_shrink_0()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(radius::SM)
-                                                    .bg(hover_mix(
-                                                        gpui::rgba(0x00000000),
-                                                        theme.surface_2,
-                                                        hp_search_clear,
-                                                    ))
-                                                    .on_hover(cx.listener(
-                                                        |this, h: &bool, _, cx| {
-                                                            this.set_hover(
-                                                                "mm:search-clear",
-                                                                *h,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .when(interactive, |el| {
-                                                        el.on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.model_modal.query.clear();
-                                                                this.model_modal.selected = 0;
-                                                                this.model_modal_input.update(
-                                                                    cx,
-                                                                    |ti, cx| ti.clear(cx),
-                                                                );
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/close.svg")
-                                                            .size(px(11.0))
-                                                            .text_color(hover_mix(
-                                                                theme.muted,
-                                                                theme.fg,
-                                                                hp_search_clear,
-                                                            )),
-                                                    ),
-                                            )
-                                        }),
-                                )
-                            })
-                            // Connected provider filter pills
-                            .when(providers.len() > 1, |el| el.child(filter_strip))
-                            // Scrollable model list
-                            .child(body_list)
-                            // Footer: reasoning effort selector + reset override + shortcuts
-                            .when(!providers.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .pt_2p5()
-                                        .border_t(px(bw))
-                                        .border_color(theme.subtle_inner_border(0.0))
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .when_some(effort_row, |row, pills| {
-                                                    row.child(
-                                                        div()
-                                                            .text_size(typography::CAPTION)
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(theme.muted)
-                                                            .child(text.reasoning_effort()),
-                                                    )
-                                                    .child(pills)
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .when(has_chat_override, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .id("model-modal-reset-default")
-                                                            .role(Role::Button)
-                                                            .when(interactive, |el| {
-                                                                el.cursor_pointer()
-                                                            })
-                                                            .px_2()
-                                                            .py_0p5()
-                                                            .rounded(radius::SM)
-                                                            .bg(hover_mix(
-                                                                gpui::rgba(0x00000000),
-                                                                theme.surface_2,
-                                                                hp_reset,
-                                                            ))
-                                                            .text_size(typography::CAPTION)
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(hover_mix(
-                                                                theme.muted,
-                                                                theme.accent_ink,
-                                                                hp_reset,
-                                                            ))
-                                                            .on_hover(cx.listener(
-                                                                |this, h: &bool, _, cx| {
-                                                                    this.set_hover(
-                                                                        "mm:reset-default",
-                                                                        *h,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .when(interactive, |el| {
-                                                                el.on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(|this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.set_chat_pick(None, cx);
-                                                                    }),
-                                                                )
-                                                            })
-                                                            .child(
-                                                                text.settings_session_override_reset(),
-                                                            ),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(kbd_hint("↑↓"))
-                                                        .child(kbd_hint("↵"))
-                                                        .child(kbd_hint("Esc")),
-                                                ),
+                                                .path("icons/info.svg")
+                                                .size(px(13.0))
+                                                .text_color(theme.muted),
                                         ),
-                                )
+                                ),
+                        )
+                        .child(options),
+                )
+        });
+
+        let popover_group = div()
+            .flex()
+            .items_start()
+            .gap_1p5()
+            .opacity(p)
+            .child(main_card)
+            .when_some(effort_card, |el, card| el.child(card));
+
+        let anchor_bounds = self.model_modal.anchor.get();
+        let has_anchor = anchor_bounds.size.width > px(1.0) && anchor_bounds.size.height > px(1.0);
+        let rise_offset = rise * motion.travel(6.0, 2.0);
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("model-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .when(interactive, |el| el.occlude())
+                    .when(interactive, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_model_modal(true, cx);
                             }),
-                    ),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_model_modal(true, cx);
+                            }),
+                        )
+                    }),
             )
+            .child(if has_anchor {
+                anchored()
+                    .attach(anchor_bounds, Anchor::TopLeft)
+                    .anchor(Anchor::BottomLeft)
+                    .offset(point(px(-8.0), px(-10.0 + rise_offset)))
+                    .snap_to_window_with_margin(px(12.0))
+                    .child(popover_group)
+                    .into_any_element()
+            } else {
+                div()
+                    .absolute()
+                    .left_6()
+                    .bottom(px(88.0 - rise_offset))
+                    .child(popover_group)
+                    .into_any_element()
+            })
     }
 
     fn render_model_modal_provider_header(
@@ -1815,18 +1907,17 @@ impl UtterApp {
     ) -> AnyElement {
         let text = self.settings.language;
         let bw = theme.border_width();
-        let icon_path = if provider.is_chatgpt {
-            "icons/sparkles.svg"
-        } else if provider.is_local {
-            "icons/monitor.svg"
-        } else {
-            "icons/key.svg"
-        };
+        let icon_path = provider_brand_icon(
+            provider.is_chatgpt,
+            provider.is_local,
+            &provider.base_url,
+            "",
+        );
 
         let right_controls: AnyElement = if provider.env_only {
             div()
                 .flex_shrink_0()
-                .px_2()
+                .px_1p5()
                 .py_0p5()
                 .rounded(radius::XS)
                 .bg(theme.surface_2)
@@ -1852,20 +1943,14 @@ impl UtterApp {
             div()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .flex_shrink_0()
-                .child(
-                    div()
-                        .text_size(typography::CAPTION)
-                        .text_color(theme.danger)
-                        .child(text.provider_disconnect_confirm(&provider.label)),
-                )
                 .child(
                     div()
                         .id(("mm-disc-yes", idx))
                         .role(Role::Button)
                         .when(interactive, |el| el.cursor_pointer())
-                        .px_2()
+                        .px_1p5()
                         .py_0p5()
                         .rounded(radius::SM)
                         .border(px(bw))
@@ -1879,7 +1964,7 @@ impl UtterApp {
                             with_alpha(theme.danger, 0.22).into(),
                             hp_yes,
                         ))
-                        .text_size(typography::CAPTION)
+                        .text_size(typography::MICRO)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.danger)
                         .on_hover(cx.listener(move |this, h: &bool, _, cx| {
@@ -1901,11 +1986,11 @@ impl UtterApp {
                         .id(("mm-disc-no", idx))
                         .role(Role::Button)
                         .when(interactive, |el| el.cursor_pointer())
-                        .px_2()
+                        .px_1p5()
                         .py_0p5()
                         .rounded(radius::SM)
                         .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp_no))
-                        .text_size(typography::CAPTION)
+                        .text_size(typography::MICRO)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hover_mix(theme.muted, theme.fg, hp_no))
                         .on_hover(cx.listener(move |this, h: &bool, _, cx| {
@@ -1939,7 +2024,7 @@ impl UtterApp {
                 .role(Role::Button)
                 .when(interactive, |el| el.cursor_pointer())
                 .flex_shrink_0()
-                .px_2()
+                .px_1p5()
                 .py_0p5()
                 .rounded(radius::SM)
                 .bg(hover_mix(
@@ -1947,7 +2032,7 @@ impl UtterApp {
                     with_alpha(theme.danger, 0.12).into(),
                     hp,
                 ))
-                .text_size(typography::CAPTION)
+                .text_size(typography::MICRO)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(hover_mix(theme.muted, theme.danger, hp))
                 .on_hover(cx.listener(move |this, h: &bool, _, cx| {
@@ -1973,7 +2058,7 @@ impl UtterApp {
             .justify_between()
             .gap_2()
             .px_2()
-            .py_1()
+            .py_0p5()
             .child(
                 div()
                     .flex()
@@ -1984,24 +2069,24 @@ impl UtterApp {
                     .child(
                         svg()
                             .path(icon_path)
-                            .size(px(12.0))
+                            .size(px(11.0))
                             .flex_shrink_0()
-                            .text_color(theme.accent_ink),
+                            .text_color(theme.muted),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(typography::CAPTION)
+                            .text_size(typography::MICRO)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg)
+                            .text_color(theme.muted)
                             .child(provider.label.clone()),
                     )
                     .when_some(provider.detail.as_ref(), |row, detail| {
                         row.child(
                             div()
                                 .truncate()
-                                .text_size(typography::CAPTION)
-                                .text_color(theme.muted)
+                                .text_size(typography::MICRO)
+                                .text_color(with_alpha(theme.muted, 0.72))
                                 .child(detail.clone()),
                         )
                     })
@@ -2026,41 +2111,63 @@ impl UtterApp {
         row_idx: usize,
         keyboard_selected: bool,
         is_active: bool,
+        is_effort_targeted: bool,
+        active_effort: &str,
         show_provider_badge: bool,
         interactive: bool,
         theme: UtterTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text = self.settings.language;
-        let bw = theme.border_width();
         let hover_key = format!("mm:row:{row_idx}");
         let hp = self.hover_p(&hover_key, HOVER_CONTROL, cx);
         let hk_hover = hover_key.clone();
         let conn = entry.connection.clone();
         let model_id = entry.model_id.clone();
+        let supports_effort = entry.supports_effort();
+        let efforts_for_hover = entry.effective_efforts();
+        let conn_hover = entry.connection.clone();
+        let model_hover = entry.model_id.clone();
 
-        let base_bg = if is_active {
-            theme.accent_soft
-        } else if keyboard_selected {
-            theme.surface_2
-        } else {
-            gpui::rgba(0x00000000)
-        };
+        let highlighted = is_active || is_effort_targeted || keyboard_selected;
         let row_bg = hover_mix(
-            base_bg,
-            if is_active {
-                theme.accent_soft
-            } else {
+            if highlighted {
                 theme.surface_2
+            } else {
+                gpui::rgba(0x00000000)
             },
+            theme.surface_2,
             hp,
         );
 
-        let title_text = if entry.is_custom {
+        let icon_path = provider_brand_icon(
+            entry.is_chatgpt,
+            entry.is_local,
+            &entry.base_url,
+            &entry.model_id,
+        );
+
+        let primary_label = if entry.is_custom {
             text.model_modal_use_custom(&entry.model_id, &entry.provider_label)
         } else {
-            entry.model_id.clone()
+            entry
+                .display_name
+                .clone()
+                .unwrap_or_else(|| entry.model_id.clone())
         };
+
+        let effort_label = if supports_effort {
+            let eff = if is_active && !active_effort.trim().is_empty() {
+                active_effort.trim()
+            } else {
+                entry.default_effort_hint().unwrap_or("medium")
+            };
+            Some(text.reasoning_effort_full_label(eff))
+        } else {
+            None
+        };
+
+        let info_tip = self.model_info_tooltip(entry);
 
         div()
             .id(("mm-row", row_idx))
@@ -2069,20 +2176,23 @@ impl UtterApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2p5()
+            .gap_2()
             .px_2p5()
-            .py_2()
+            .py_1p5()
             .rounded(radius::MD)
-            .border(px(bw))
-            .border_color(if is_active || keyboard_selected {
-                theme.subtle_inner_border(if is_active { 0.65 } else { 0.35 })
-            } else {
-                hover_mix(gpui::rgba(0x00000000), theme.subtle_inner_border(0.25), hp)
-            })
             .bg(row_bg)
             .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                 if *h {
                     this.model_modal.selected = row_idx;
+                    if supports_effort {
+                        this.model_modal.effort_target = Some(EffortSubmenuTarget {
+                            connection: conn_hover.clone(),
+                            model_id: model_hover.clone(),
+                            efforts: efforts_for_hover.clone(),
+                        });
+                    } else {
+                        this.model_modal.effort_target = None;
+                    }
                 }
                 this.set_hover(&hk_hover, *h, cx);
             }))
@@ -2103,63 +2213,59 @@ impl UtterApp {
                     .min_w_0()
                     .flex_1()
                     .child(
-                        div()
+                        svg()
+                            .path(icon_path)
                             .size(px(14.0))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(is_active, |el| {
-                                el.child(
-                                    svg()
-                                        .path("icons/check.svg")
-                                        .size(px(12.5))
-                                        .text_color(theme.accent_ink),
-                                )
-                            })
-                            .when(!is_active && entry.is_custom, |el| {
-                                el.child(
-                                    svg()
-                                        .path("icons/plus.svg")
-                                        .size(px(12.0))
-                                        .text_color(theme.accent_ink),
-                                )
+                            .text_color(if is_active {
+                                theme.accent_ink
+                            } else {
+                                hover_mix(theme.muted, theme.fg, 0.45 + 0.55 * hp)
                             }),
                     )
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .when(!entry.is_custom, |el| el.font_family(FONT_MONO))
-                                    .text_size(typography::SM)
-                                    .font_weight(if is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if is_active {
-                                        theme.accent_ink
-                                    } else {
-                                        theme.fg
-                                    })
-                                    .child(title_text),
-                            )
-                            .when_some(entry.display_name.as_ref(), |row, name| {
-                                row.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(typography::CAPTION)
-                                        .text_color(theme.muted)
-                                        .child(name.clone()),
-                                )
-                            }),
-                    ),
+                            .truncate()
+                            .text_size(typography::SM)
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                theme.fg
+                            } else {
+                                hover_mix(theme.muted, theme.fg, 0.72 + 0.28 * hp)
+                            })
+                            .child(primary_label),
+                    )
+                    .when_some(effort_label, |row, eff| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(typography::SM)
+                                .text_color(theme.muted)
+                                .child(eff),
+                        )
+                    })
+                    .when(!entry.is_custom, |row| {
+                        row.child(
+                            div()
+                                .id(("mm-row-info", row_idx))
+                                .modal_hint_text(info_tip, cx)
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.0))
+                                .child(
+                                    svg()
+                                        .path("icons/info.svg")
+                                        .size(px(12.0))
+                                        .text_color(with_alpha(theme.muted, 0.75)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2181,28 +2287,6 @@ impl UtterApp {
                                 .child(text.model_modal_custom_badge()),
                         )
                     })
-                    .when(entry.reasoning == Some(true), |row| {
-                        row.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(radius::XS)
-                                .bg(with_alpha(theme.accent_soft, 0.7))
-                                .text_size(typography::MICRO)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.accent_ink)
-                                .child(text.model_modal_reasoning_badge()),
-                        )
-                    })
-                    .when_some(entry.context_window, |row, limit| {
-                        row.child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(typography::CAPTION)
-                                .text_color(theme.muted)
-                                .child(crate::usage::format_compact_tokens(limit)),
-                        )
-                    })
                     .when(show_provider_badge, |row| {
                         row.child(
                             div()
@@ -2215,6 +2299,28 @@ impl UtterApp {
                                 .text_color(theme.muted)
                                 .child(entry.provider_label.clone()),
                         )
+                    })
+                    .when(supports_effort, |row| {
+                        row.child(
+                            svg()
+                                .path("icons/chevron-right.svg")
+                                .size(px(11.0))
+                                .flex_shrink_0()
+                                .text_color(if is_effort_targeted {
+                                    theme.fg.into()
+                                } else {
+                                    with_alpha(theme.muted, 0.72)
+                                }),
+                        )
+                    })
+                    .when(!supports_effort && is_active, |row| {
+                        row.child(
+                            svg()
+                                .path("icons/check.svg")
+                                .size(px(12.5))
+                                .flex_shrink_0()
+                                .text_color(theme.accent_ink),
+                        )
                     }),
             )
             .into_any_element()
@@ -2223,17 +2329,23 @@ impl UtterApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelModalEntry, filter_model_entries, score_model_entry};
+    use super::{ModelModalEntry, filter_model_entries, provider_brand_icon, score_model_entry};
     use crate::provider::Connection;
 
     fn entry(conn: Connection, provider: &str, id: &str, name: Option<&str>) -> ModelModalEntry {
         ModelModalEntry {
             connection: conn,
             provider_label: provider.to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            is_chatgpt: false,
+            is_local: false,
             model_id: id.to_owned(),
             display_name: name.map(str::to_owned),
             context_window: Some(128_000),
+            max_tokens: Some(16_384),
+            rates: None,
             reasoning: Some(true),
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
             is_custom: false,
         }
     }
@@ -2287,6 +2399,45 @@ mod tests {
         );
         assert!(score_model_entry(&row, "g62").is_some());
         assert!(score_model_entry(&row, "claude").is_none());
+    }
+
+    #[test]
+    fn provider_brand_icon_maps_chatgpt_openai_claude_gemini_and_local() {
+        assert_eq!(
+            provider_brand_icon(
+                true,
+                false,
+                "https://chatgpt.com/backend-api/codex",
+                "gpt-6.2-sol"
+            ),
+            "icons/provider-openai.svg"
+        );
+        assert_eq!(
+            provider_brand_icon(false, false, "https://api.openai.com/v1", "gpt-5.4"),
+            "icons/provider-openai.svg"
+        );
+        assert_eq!(
+            provider_brand_icon(
+                false,
+                false,
+                "https://openrouter.ai/api/v1",
+                "anthropic/claude-sonnet-4-5"
+            ),
+            "icons/provider-claude.svg"
+        );
+        assert_eq!(
+            provider_brand_icon(
+                false,
+                false,
+                "https://openrouter.ai/api/v1",
+                "google/gemini-2.5-pro"
+            ),
+            "icons/provider-gemini.svg"
+        );
+        assert_eq!(
+            provider_brand_icon(false, true, "http://localhost:11434/v1", "llama3"),
+            "icons/monitor.svg"
+        );
     }
 
     #[test]

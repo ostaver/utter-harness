@@ -136,7 +136,8 @@ labels! {
     model_rates => "model.rates", "USD per 1M tokens (input / output)";
     model_catalog_date => "model.catalog_date", "Offline catalog";
     model_no_selection => "model.no_selection", "No model selected";
-    model_modal_title => "model.modal.title", "Models";
+    model_modal_title => "model.modal.title", "Model";
+    model_modal_thinking_effort => "model.modal.thinking_effort", "Thinking effort";
     model_modal_search_placeholder => "model.modal.search_placeholder", "Search models or providers…";
     model_modal_all_providers => "model.modal.all_providers", "All";
     model_modal_manage_providers => "model.modal.manage_providers", "Providers";
@@ -148,7 +149,6 @@ labels! {
     model_modal_no_listed => "model.modal.no_listed", "No models listed yet.";
     model_modal_loading => "model.modal.loading", "Loading…";
     model_modal_custom_badge => "model.modal.custom_badge", "Custom";
-    model_modal_reasoning_badge => "model.modal.reasoning_badge", "Reasoning";
     provider_disconnect => "provider.disconnect", "Disconnect";
     provider_env_only_badge => "provider.env_only_badge", "From .env";
     provider_env_only_notice => "provider.env_only_notice", "This API key comes from .env or environment variables and can’t be removed here.";
@@ -361,6 +361,15 @@ labels! {
     work_live => "work.live", "Working";
     work_history => "work.history", "Work history";
     work_reasoning => "work.reasoning", "Model reasoning";
+    work_timed_out => "work.timed_out", "Timed out";
+    work_analyzing_verb => "work.verb.analyzing", "Analyzing";
+    work_analyzed_verb => "work.verb.analyzed", "Analyzed";
+    work_editing_verb => "work.verb.editing", "Editing";
+    work_edited_verb => "work.verb.edited", "Edited";
+    work_writing_verb => "work.verb.writing", "Writing";
+    work_written_verb => "work.verb.written", "Wrote";
+    work_expand_activity => "work.expand_activity", "Show activity";
+    work_collapse_activity => "work.collapse_activity", "Hide activity";
     done_thinking => "thinking.done", "Done thinking";
     no_response => "no.response", "No response received from the model.";
     slash_menu_title => "slash.menu_title", "Commands & Skills";
@@ -1002,54 +1011,12 @@ impl Language {
         )
     }
 
-    pub fn model_modal_subtitle(self, models: usize, providers: usize) -> String {
-        match (models, providers) {
-            (1, 1) => phrase!(
-                self,
-                "model.modal.subtitle.one_one",
-                "{models} model · {providers} connected provider",
-                models,
-                providers
-            ),
-            (1, _) => phrase!(
-                self,
-                "model.modal.subtitle.one_many",
-                "{models} model · {providers} connected providers",
-                models,
-                providers
-            ),
-            (_, 1) => phrase!(
-                self,
-                "model.modal.subtitle.many_one",
-                "{models} models · {providers} connected provider",
-                models,
-                providers
-            ),
-            _ => phrase!(
-                self,
-                "model.modal.subtitle.many_many",
-                "{models} models · {providers} connected providers",
-                models,
-                providers
-            ),
-        }
-    }
-
     pub fn model_modal_use_custom(self, model: &str, provider: &str) -> String {
         phrase!(
             self,
             "model.modal.use_custom",
             "Use “{model}” on {provider}",
             model,
-            provider
-        )
-    }
-
-    pub fn provider_disconnect_confirm(self, provider: &str) -> String {
-        phrase!(
-            self,
-            "provider.disconnect_confirm",
-            "Disconnect {provider}?",
             provider
         )
     }
@@ -1099,6 +1066,10 @@ impl Language {
         phrase!(self, "work.duration", "Worked for {duration}", duration)
     }
 
+    pub fn work_exited_code(self, code: i32) -> String {
+        phrase!(self, "work.exited_code", "Exited with code {code}", code)
+    }
+
     pub fn timeline_prompt_of(self, index: usize, total: usize) -> String {
         phrase!(
             self,
@@ -1119,7 +1090,7 @@ impl Language {
 
     pub fn activity_group(self, tool: &str, count: usize) -> String {
         match tool {
-            "read_file" => phrase!(self, "work.read_group", "Read {count} files", count),
+            "read_file" => phrase!(self, "work.read_group", "Analyzed {count} files", count),
             "list_dir" => phrase!(self, "work.list_group", "Listed {count} directories", count),
             "grep" | "glob" => phrase!(self, "work.search_group", "Ran {count} searches", count),
             "web_search" => phrase!(
@@ -1129,7 +1100,7 @@ impl Language {
                 count
             ),
             "web_fetch" => phrase!(self, "work.web_fetch_group", "Fetched {count} pages", count),
-            "edit" => phrase!(self, "work.edit_group", "Made {count} edits", count),
+            "edit" => phrase!(self, "work.edit_group", "Edited {count} files", count),
             "write_file" => phrase!(self, "work.write_group", "Wrote {count} files", count),
             "bash" => phrase!(self, "work.shell_group", "Ran {count} commands", count),
             _ => phrase!(
@@ -1144,8 +1115,8 @@ impl Language {
 
     pub fn activity_label(self, tool: &str, args: &str, running: bool) -> String {
         match (tool, running) {
-            ("read_file", true) => phrase!(self, "work.reading", "Reading {args}", args),
-            ("read_file", false) => phrase!(self, "work.read", "Read {args}", args),
+            ("read_file", true) => phrase!(self, "work.reading", "Analyzing {args}", args),
+            ("read_file", false) => phrase!(self, "work.read", "Analyzed {args}", args),
             ("list_dir", true) => phrase!(self, "work.listing", "Listing {args}", args),
             ("list_dir", false) => phrase!(self, "work.listed", "Listed {args}", args),
             ("glob" | "grep", true) => {
@@ -1172,6 +1143,14 @@ impl Language {
             ("write_file", false) => phrase!(self, "work.written", "Wrote {args}", args),
             ("bash" | "terminal", true) => phrase!(self, "work.running", "Running {args}", args),
             ("bash" | "terminal", false) => phrase!(self, "work.ran", "Ran {args}", args),
+            ("read_skill", true) => {
+                phrase!(self, "work.skill_loading", "Loading skill {args}", args)
+            }
+            ("read_skill", false) => {
+                phrase!(self, "work.skill_loaded", "Loaded skill {args}", args)
+            }
+            ("update_plan", true) => term!(self, "work.plan_updating", "Updating plan").into(),
+            ("update_plan", false) => term!(self, "work.plan_updated", "Updated plan").into(),
             _ => phrase!(self, "work.other", "{tool} {args}", tool, args),
         }
     }
@@ -2042,6 +2021,19 @@ impl Language {
             chars.to_string()
         };
         phrase!(self, "chars.short", "{count_s} ch", count_s)
+    }
+
+    pub fn reasoning_effort_full_label(self, effort: &str) -> &'static str {
+        match effort {
+            "" | "auto" => self.reasoning_auto(),
+            "minimal" => term!(self, "effort.full.minimal", "Minimal"),
+            "low" => term!(self, "effort.full.low", "Low"),
+            "medium" => term!(self, "effort.full.medium", "Medium"),
+            "high" => term!(self, "effort.full.high", "High"),
+            "xhigh" => term!(self, "effort.full.xhigh", "Extra High"),
+            "max" => term!(self, "effort.full.max", "Max"),
+            _ => term!(self, "effort.none", "None"),
+        }
     }
 
     pub fn reasoning_effort_label(self, effort: &str) -> &'static str {

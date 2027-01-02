@@ -261,7 +261,10 @@ impl UtterApp {
         self.approvals.opened = None;
         self.context_popover_opened = None;
         self.reply_reveal = None;
-        self.thinking_panel = None;
+        self.activity_accordions.clear();
+        self.activity_appeared_at.clear();
+        self.live_work_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
         self.timeline_hovered = None;
         self.timeline_last_hovered = None;
         self.timeline_hover_anim = 0.0;

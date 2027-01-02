@@ -6,6 +6,7 @@ pub mod fs_write;
 pub mod mcp;
 pub mod on_demand;
 pub mod permission;
+pub mod plan;
 pub mod registry;
 pub mod runtime_context;
 pub mod shell;

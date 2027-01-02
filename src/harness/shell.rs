@@ -548,9 +548,13 @@ pub(crate) fn run_terminal_command(
     };
     let summary = format!("exit {code}");
     if code != 0 {
-        ToolResult::err(body).with_summary(summary)
+        ToolResult::err(body)
+            .with_summary(summary)
+            .with_exit_code(code)
     } else {
-        ToolResult::ok(body).with_summary(summary)
+        ToolResult::ok(body)
+            .with_summary(summary)
+            .with_exit_code(code)
     }
 }
 
@@ -572,6 +576,7 @@ impl Tool for BashTool {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The command line to run" },
+                "description": { "type": "string", "description": "Optional short human-readable summary of what this command does (e.g. 'check git status and recent commits')" },
                 "cwd": { "type": "string", "description": "Working directory (default: workspace root; must be inside the workspace)" },
                 "timeout_s": { "type": "integer", "description": "Timeout in seconds (default 30, max 300)" }
             },
@@ -672,9 +677,13 @@ fn format_result(command: &str, code: i32, stdout: &str, stderr: &str) -> ToolRe
     let body = truncate_output(&out, MAX_OUTPUT_CHARS);
     let summary = format!("exit {code}");
     if code != 0 {
-        ToolResult::err(format!("$ {command}\nexit code: {code}\n{body}")).with_summary(summary)
+        ToolResult::err(format!("$ {command}\nexit code: {code}\n{body}"))
+            .with_summary(summary)
+            .with_exit_code(code)
     } else {
-        ToolResult::ok(format!("$ {command}\nexit code: {code}\n{body}")).with_summary(summary)
+        ToolResult::ok(format!("$ {command}\nexit code: {code}\n{body}"))
+            .with_summary(summary)
+            .with_exit_code(code)
     }
 }
 
@@ -1139,11 +1148,13 @@ fn resolve_cd_target_and_run_terminal_command_work() {
     let ok = run_terminal_command(ok_cmd, &dir, 15, &cancel);
     assert!(!ok.is_error, "unexpected error: {}", ok.content);
     assert_eq!(ok.summary.as_deref(), Some("exit 0"));
+    assert_eq!(ok.exit_code, Some(0));
     assert!(ok.content.contains("hello-term"));
 
     let fail = run_terminal_command("exit 7", &dir, 15, &cancel);
     assert!(fail.is_error);
     assert_eq!(fail.summary.as_deref(), Some("exit 7"));
+    assert_eq!(fail.exit_code, Some(7));
 
     let pre_cancelled = std::sync::atomic::AtomicBool::new(true);
     let cancelled = run_terminal_command(ok_cmd, &dir, 15, &pre_cancelled);

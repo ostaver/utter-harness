@@ -195,6 +195,33 @@ pub struct Message {
     pub tool_info: Option<ToolInfo>,
 }
 
+/// Lifecycle status for one step in an agent turn's structured checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// One checklist item inside a [`TurnPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStep {
+    pub step: String,
+    pub status: PlanStepStatus,
+}
+
+/// Structured multi-step plan emitted by the `update_plan` tool for a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<PlanStep>,
+}
+
 /// UI-rendering metadata for a harness tool round.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,6 +230,9 @@ pub struct ToolInfo {
     pub name: String,
     /// Human-readable argument summary (path, command, …).
     pub args: String,
+    /// Optional concise action description (e.g. `bash`'s `description` field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// `true` while the tool is still running.
     #[serde(default)]
     pub running: bool,
@@ -212,6 +242,19 @@ pub struct ToolInfo {
     /// Short result summary for the card header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// 1-based inclusive `(start, end)` line range read by `read_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<(usize, usize)>,
+    /// Process exit code for `bash` / `terminal` executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Structured turn checklist updated by `update_plan`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_display_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan: Option<TurnPlan>,
     /// Optional unified diff for edit/write results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,

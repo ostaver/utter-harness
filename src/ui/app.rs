@@ -735,7 +735,9 @@ pub struct UtterApp {
     pub input_focused_last_render: bool,
     pub message_appeared_at: HashMap<String, Instant>,
     pub(super) reply_reveal: Option<super::animations::ReplyReveal>,
-    pub(super) thinking_panel: Option<super::animations::ThinkingPanel>,
+    pub(super) activity_accordions: HashMap<String, super::animations::AccordionTrack>,
+    pub(super) activity_appeared_at: HashMap<String, Instant>,
+    pub(super) live_work_scroll: ScrollHandle,
     pub(super) activity_rows: super::thought_line::ActivityRows,
     pub(super) expanded_groups: HashSet<String>,
     pub collapsed_messages: HashSet<String>,
@@ -1346,14 +1348,16 @@ impl UtterApp {
                 }
                 TextInputEvent::ArrowUp if this.model_modal.open => {
                     let providers = this.connected_providers_for_modal();
-                    let count = this.filtered_model_modal_entries(&providers).len();
-                    this.model_modal.move_selection(true, count);
+                    let entries = this.filtered_model_modal_entries(&providers);
+                    this.model_modal.move_selection(true, entries.len());
+                    this.sync_model_modal_effort_target(&entries);
                     cx.notify();
                 }
                 TextInputEvent::ArrowDown if this.model_modal.open => {
                     let providers = this.connected_providers_for_modal();
-                    let count = this.filtered_model_modal_entries(&providers).len();
-                    this.model_modal.move_selection(false, count);
+                    let entries = this.filtered_model_modal_entries(&providers);
+                    this.model_modal.move_selection(false, entries.len());
+                    this.sync_model_modal_effort_target(&entries);
                     cx.notify();
                 }
                 TextInputEvent::Submit(_) if this.model_modal.open => {
@@ -1736,7 +1740,9 @@ impl UtterApp {
             input_focused_last_render: false,
             message_appeared_at: HashMap::new(),
             reply_reveal: None,
-            thinking_panel: None,
+            activity_accordions: HashMap::new(),
+            activity_appeared_at: HashMap::new(),
+            live_work_scroll: ScrollHandle::new(),
             activity_rows: Default::default(),
             expanded_groups: HashSet::new(),
             collapsed_messages: HashSet::new(),
@@ -2205,8 +2211,16 @@ impl UtterApp {
             .is_some_and(|toast| toast.clock.animating(now, motion));
 
         let revealing = self.advance_reply(now);
-        self.thinking_panel
-            .take_if(|panel| !decor_live || !panel.track.running(now, motion, ThinkingPanel));
+        if !decor_live {
+            self.activity_accordions.clear();
+            self.activity_appeared_at.clear();
+        } else {
+            self.activity_accordions
+                .retain(|_, acc| acc.track.running(now, motion, ActivityAccordion));
+            let row_span = motion.duration(PlanCard).max(motion.duration(ActivityRow));
+            self.activity_appeared_at
+                .retain(|_, at| now.saturating_duration_since(*at).as_secs_f32() < row_span);
+        }
         let regen_fading = self.active_generation().is_some_and(|run| {
             run.replace_id.is_some()
                 && now.saturating_duration_since(run.started).as_secs_f32()
@@ -2230,7 +2244,8 @@ impl UtterApp {
                         || composer_animating
                         || settings_animating
                         || revealing
-                        || self.thinking_panel.is_some()
+                        || !self.activity_accordions.is_empty()
+                        || !self.activity_appeared_at.is_empty()
                         || !self.message_appeared_at.is_empty()
                         || nav_animating
                         || empty_animating
@@ -2594,7 +2609,8 @@ impl UtterApp {
         self.snap_intro_motion();
         self.message_appeared_at.clear();
         self.reply_reveal = None;
-        self.thinking_panel = None;
+        self.activity_accordions.clear();
+        self.activity_appeared_at.clear();
         self.prompt_jump_highlight = None;
         self.timeline_pressed = None;
         self.timeline_click_ripple = None;
@@ -7131,15 +7147,17 @@ impl UtterApp {
             match ks.key.as_str() {
                 "up" => {
                     let providers = self.connected_providers_for_modal();
-                    let count = self.filtered_model_modal_entries(&providers).len();
-                    self.model_modal.move_selection(true, count);
+                    let entries = self.filtered_model_modal_entries(&providers);
+                    self.model_modal.move_selection(true, entries.len());
+                    self.sync_model_modal_effort_target(&entries);
                     cx.notify();
                     return;
                 }
                 "down" => {
                     let providers = self.connected_providers_for_modal();
-                    let count = self.filtered_model_modal_entries(&providers).len();
-                    self.model_modal.move_selection(false, count);
+                    let entries = self.filtered_model_modal_entries(&providers);
+                    self.model_modal.move_selection(false, entries.len());
+                    self.sync_model_modal_effort_target(&entries);
                     cx.notify();
                     return;
                 }

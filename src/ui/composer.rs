@@ -2356,10 +2356,15 @@ impl UtterApp {
             "" | "auto" => text.reasoning_auto(),
             value => text.reasoning_effort_label(value),
         };
+        let open = self.model_modal.open;
         let hover = self.hover_p("cmp:model", HOVER_CONTROL, cx);
-        let ink = hover_mix(theme.muted, theme.fg, 0.78 + 0.22 * hover);
+        let active_p = if open { 1.0 } else { hover };
+        let ink = hover_mix(theme.muted, theme.fg, 0.78 + 0.22 * active_p);
+        let anchor = self.model_modal.anchor.clone();
+        let brand_icon = self.active_composer_brand_icon();
         div()
             .id("composer-model")
+            .relative()
             .role(Role::Button)
             .hint_text(format!("{model} · {effort}"), cx)
             .when(keyboard_enabled, |el| el.tab_index(0))
@@ -2368,10 +2373,10 @@ impl UtterApp {
             .min_w_0()
             .h(px(28.0))
             .items_center()
-            .px_1()
-            .gap_1()
+            .px_1p5()
+            .gap_1p5()
             .rounded(radius::MD)
-            .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hover))
+            .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, active_p))
             .focus_visible(|s| {
                 s.bg(theme.accent_soft)
                     .shadow(theme.shadow_composer_focus())
@@ -2387,9 +2392,14 @@ impl UtterApp {
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .child(
+                canvas(move |rect, _, _| anchor.set(rect), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(
                 svg()
-                    .path("utter-swirl.svg")
-                    .size(px(12.0))
+                    .path(brand_icon)
+                    .size(px(13.0))
                     .flex_shrink_0()
                     .text_color(theme.accent),
             )
@@ -2404,7 +2414,11 @@ impl UtterApp {
             )
             .child(
                 svg()
-                    .path("icons/chevron-down.svg")
+                    .path(if open {
+                        "icons/chevron-up.svg"
+                    } else {
+                        "icons/chevron-down.svg"
+                    })
                     .size(px(10.0))
                     .flex_shrink_0()
                     .text_color(ink),
