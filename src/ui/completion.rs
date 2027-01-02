@@ -998,6 +998,17 @@ impl UtterApp {
                                         }
                                     }
                                     this.persist();
+                                    if !kick_tool_round && !(goal_active && success && !budget_hit) {
+                                        let chat_title = this
+                                            .chats
+                                            .iter()
+                                            .find(|c| c.id == chat_id)
+                                            .map(|c| c.title.as_str())
+                                            .unwrap_or("");
+                                        crate::notifications::notify_agent_finished(
+                                            chat_title, success,
+                                        );
+                                    }
                                     if kick_tool_round {
                                         this.run_tool_round(
                                             route.clone(),

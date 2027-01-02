@@ -14,6 +14,7 @@ mod harness;
 mod local;
 mod model_filter;
 mod models;
+mod notifications;
 mod perf;
 mod prediction;
 mod prediction_usage;
